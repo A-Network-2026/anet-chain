@@ -2,16 +2,15 @@ use std::net::SocketAddr;
 
 use anyhow::Result;
 use axum::{
-    extract::{Path, State as AxumState},
-    http::StatusCode,
-    response::{Html, IntoResponse},
+    extract::{Path, Query, State as AxumState},
+    http::{header::ACCEPT, HeaderMap, StatusCode},
+    response::{Html, IntoResponse, Redirect},
     routing::{get, post},
     Json, Router,
 };
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 
 use crate::{
-    block::Block,
     db,
     state::{self, AccountView, SharedState},
     transaction::TransactionRequest,
@@ -79,6 +78,11 @@ struct InvestorMetricsResponse {
     metrics: db::DashboardMetrics,
 }
 
+#[derive(Debug, Deserialize)]
+struct ExplorerSearchQuery {
+    q: String,
+}
+
 pub async fn run_server(state: SharedState, bind_addr: SocketAddr) -> Result<()> {
     let context = RpcContext { state };
 
@@ -98,6 +102,7 @@ pub async fn run_server(state: SharedState, bind_addr: SocketAddr) -> Result<()>
         .route("/explorer", get(explorer_dashboard))
         .route("/explorer/api", get(explorer_api))
         .route("/explorer/health", get(explorer_health))
+        .route("/explorer/search", get(explorer_search))
         .route("/explorer/colonies/:slug", get(explorer_colony))
         .route("/explorer/blocks", get(explorer_blocks))
         .route("/explorer/blocks/:height", get(explorer_block))
@@ -114,18 +119,31 @@ async fn root() -> impl IntoResponse {
     Html("<html><body><meta http-equiv=\"refresh\" content=\"0; url=/explorer\"></body></html>")
 }
 
-async fn health(AxumState(context): AxumState<RpcContext>) -> Json<HealthResponse> {
+async fn health(
+    headers: HeaderMap,
+    AxumState(context): AxumState<RpcContext>,
+) -> impl IntoResponse {
+    if request_prefers_html(&headers) {
+        return Redirect::to("/explorer/health").into_response();
+    }
+
     let state = context.state.read().await;
     Json(HealthResponse {
         status: "ok",
         chain_id: state.chain_id.clone(),
         latest_block_height: state.blocks.last().map(|block| block.block_height),
     })
+    .into_response()
 }
 
 async fn ready(
+    headers: HeaderMap,
     AxumState(context): AxumState<RpcContext>,
-) -> Result<Json<ReadinessResponse>, (StatusCode, Json<ApiError>)> {
+) -> Result<impl IntoResponse, (StatusCode, Json<ApiError>)> {
+    if request_prefers_html(&headers) {
+        return Ok(Redirect::to("/explorer/health").into_response());
+    }
+
     let genesis_accounts = {
         let state = context.state.read().await;
         state.accounts.len()
@@ -141,29 +159,56 @@ async fn ready(
         status: "ready",
         postgres: "ok",
         genesis_accounts,
-    }))
+    })
+    .into_response())
 }
 
-async fn get_blocks(AxumState(context): AxumState<RpcContext>) -> Json<Vec<Block>> {
+async fn get_blocks(
+    headers: HeaderMap,
+    AxumState(context): AxumState<RpcContext>,
+) -> impl IntoResponse {
+    if request_prefers_html(&headers) {
+        return Redirect::to("/explorer/blocks").into_response();
+    }
+
     let state = context.state.read().await;
-    Json(state.all_blocks())
+    Json(state.all_blocks()).into_response()
 }
 
 async fn get_block(
+    headers: HeaderMap,
     Path(id): Path<String>,
     AxumState(context): AxumState<RpcContext>,
-) -> Result<Json<Block>, (StatusCode, Json<ApiError>)> {
+) -> Result<impl IntoResponse, (StatusCode, Json<ApiError>)> {
+    if request_prefers_html(&headers) {
+        let state = context.state.read().await;
+        let explorer_target = state
+            .block_by_id(&id)
+            .map(|block| format!("/explorer/blocks/{}", block.block_height));
+        drop(state);
+
+        if let Some(explorer_target) = explorer_target {
+            return Ok(Redirect::to(&explorer_target).into_response());
+        }
+    }
+
     let state = context.state.read().await;
     state
         .block_by_id(&id)
         .map(Json)
+        .map(IntoResponse::into_response)
         .ok_or_else(|| not_found(format!("block {id} not found")))
 }
 
 async fn get_block_by_height(
+    headers: HeaderMap,
     Path(height): Path<u64>,
     AxumState(context): AxumState<RpcContext>,
-) -> Result<Json<Block>, (StatusCode, Json<ApiError>)> {
+) -> Result<impl IntoResponse, (StatusCode, Json<ApiError>)> {
+    if request_prefers_html(&headers) {
+        return Ok(Redirect::to(&format!("/explorer/blocks/{height}")).into_response());
+    }
+
     let state = context.state.read().await;
     state
         .blocks
@@ -171,17 +216,24 @@ async fn get_block_by_height(
         .find(|block| block.block_height == height)
         .cloned()
         .map(Json)
+        .map(IntoResponse::into_response)
         .ok_or_else(|| not_found(format!("block {height} not found")))
 }
 
 async fn get_account(
+    headers: HeaderMap,
     Path(address): Path<String>,
     AxumState(context): AxumState<RpcContext>,
-) -> Result<Json<AccountView>, (StatusCode, Json<ApiError>)> {
+) -> Result<impl IntoResponse, (StatusCode, Json<ApiError>)> {
+    if request_prefers_html(&headers) {
+        return Ok(Redirect::to(&format!("/explorer/accounts/{address}")).into_response());
+    }
+
     let state = context.state.read().await;
     state
         .account_view(&address)
         .map(Json)
+        .map(IntoResponse::into_response)
         .ok_or_else(|| not_found(format!("account {address} not found")))
 }
 
@@ -279,8 +331,13 @@ async fn get_full_account(
 }
 
 async fn get_investor_metrics(
+    headers: HeaderMap,
     AxumState(context): AxumState<RpcContext>,
-) -> Result<Json<InvestorMetricsResponse>, (StatusCode, Json<ApiError>)> {
+) -> Result<impl IntoResponse, (StatusCode, Json<ApiError>)> {
+    if request_prefers_html(&headers) {
+        return Ok(Redirect::to("/explorer/api").into_response());
+    }
+
     let summary = {
         let state = context.state.read().await;
         state.network_summary()
@@ -299,7 +356,8 @@ async fn get_investor_metrics(
         current_epoch_end: summary.current_epoch_end.to_rfc3339(),
         seconds_until_epoch_end: summary.seconds_until_epoch_end,
         metrics,
-    }))
+    })
+    .into_response())
 }
 
 async fn explorer_dashboard(AxumState(context): AxumState<RpcContext>) -> Html<String> {
@@ -755,6 +813,10 @@ async fn explorer_dashboard(AxumState(context): AxumState<RpcContext>) -> Html<S
             <span class="pill">Investor Metrics</span>
             <span class="pill">Colony Chat Signals</span>
         </div>
+        <form class="search-form" action="/explorer/search" method="get">
+            <input name="q" type="text" placeholder="Search block height, hash, or ANET wallet" required />
+            <button type="submit">Search</button>
+        </form>
     </div>
     <div class="hero-panel card">
         <div class="detail-kicker">Colony Status</div>
@@ -1260,6 +1322,71 @@ async fn explorer_health(AxumState(context): AxumState<RpcContext>) -> Html<Stri
     Html(layout("Explorer Health", &body))
 }
 
+async fn explorer_search(
+    Query(query): Query<ExplorerSearchQuery>,
+    AxumState(context): AxumState<RpcContext>,
+) -> Result<impl IntoResponse, (StatusCode, Json<ApiError>)> {
+    let needle = query.q.trim();
+    if needle.is_empty() {
+        return Ok(Redirect::to("/explorer").into_response());
+    }
+
+    let state = context.state.read().await;
+
+    if needle.chars().all(|ch| ch.is_ascii_digit()) {
+        if let Ok(height) = needle.parse::<u64>() {
+            if state.blocks.iter().any(|block| block.block_height == height) {
+                return Ok(Redirect::to(&format!("/explorer/blocks/{height}")).into_response());
+            }
+        }
+    }
+
+    let wallet = needle.to_uppercase();
+    if wallet.starts_with("ANET") && state.accounts.contains_key(&wallet) {
+        return Ok(Redirect::to(&format!("/explorer/accounts/{wallet}")).into_response());
+    }
+
+    if let Some(block) = state.block_by_id(needle) {
+        return Ok(Redirect::to(&format!("/explorer/blocks/{}", block.block_height)).into_response());
+    }
+
+    let summary = state.network_summary();
+    drop(state);
+
+    let body = format!(
+        r#"
+<section class="hero compact-hero">
+    <p class="eyebrow">Explorer Search</p>
+    <h1>No Match Found</h1>
+    <p class="hero-sub muted">The search term <strong>{needle}</strong> did not match a block height, block hash, or activated ANET wallet in the current node state.</p>
+    <div class="hero-tags">
+        <a class="pill pill-link" href="/explorer">Back To Dashboard</a>
+        <a class="pill pill-link" href="/explorer/blocks">Open Ledger</a>
+        <a class="pill pill-link" href="/explorer/api">Open API Portal</a>
+    </div>
+</section>
+<section class="card section-surface">
+    <div class="section-head"><div><p class="eyebrow">Try Again</p><h2>Search The Colony</h2></div><span class="muted">Use a block height, full block hash, or ANET wallet address.</span></div>
+    <form class="search-form" action="/explorer/search" method="get">
+        <input name="q" type="text" value="{needle}" placeholder="Search block height, hash, or ANET wallet" required />
+        <button type="submit">Search</button>
+    </form>
+    <div class="details details-strong" style="margin-top: 18px;">
+        <div><span>Chain ID</span><strong class="mono break-anywhere">{chain_id}</strong></div>
+        <div><span>Latest Block</span><strong class="mono">{latest_block}</strong></div>
+        <div><span>Epoch End</span><strong class="mono break-anywhere">{epoch_end}</strong></div>
+    </div>
+</section>
+"#,
+        needle = needle,
+        chain_id = summary.chain_id,
+        latest_block = summary.latest_block_height.map(|height| format!("#{height}")).unwrap_or_else(|| "Pending".to_owned()),
+        epoch_end = summary.current_epoch_end.to_rfc3339(),
+    );
+
+    Ok(Html(layout("Explorer Search", &body)).into_response())
+}
+
 async fn explorer_block(
     Path(height): Path<u64>,
     AxumState(context): AxumState<RpcContext>,
@@ -1554,6 +1681,10 @@ fn layout(title: &str, body: &str) -> String {
         .balance-stack {{ display: grid; grid-template-columns: repeat(auto-fit, minmax(280px, 1fr)); gap: 16px; margin: 24px 0; }}
         .highlight {{ background: linear-gradient(180deg, rgba(34,231,184,0.08), rgba(88,197,255,0.04)); border-color: rgba(34,231,184,0.22); }}
         .tx-form {{ display: grid; grid-template-columns: repeat(auto-fit, minmax(220px, 1fr)); gap: 14px; }}
+        .search-form {{ display: grid; grid-template-columns: minmax(0, 1fr) auto; gap: 12px; margin-top: 18px; width: 100%; max-width: 760px; }}
+        .search-form input {{ width: 100%; border: 1px solid var(--line); border-radius: 14px; background: rgba(4,10,18,0.86); color: var(--text); padding: 14px 16px; font: inherit; min-width: 0; }}
+        .search-form input:focus {{ outline: none; border-color: var(--line-strong); box-shadow: 0 0 0 3px rgba(88,197,255,0.12); }}
+        .search-form button {{ border: 1px solid var(--line); border-radius: 14px; padding: 12px 18px; font: inherit; cursor: pointer; min-height: 48px; font-weight: 700; background: linear-gradient(135deg, var(--accent-2), var(--accent)); color: #051019; box-shadow: 0 12px 30px rgba(88,197,255,0.18); }}
         .tx-form label {{ display: grid; gap: 8px; font-size: 12px; letter-spacing: 0.08em; text-transform: uppercase; color: var(--muted); min-width: 0; }}
         .tx-form input {{ width: 100%; border: 1px solid var(--line); border-radius: 14px; background: rgba(4,10,18,0.86); color: var(--text); padding: 14px 14px; font: inherit; min-width: 0; }}
         .tx-form input:focus {{ outline: none; border-color: var(--line-strong); box-shadow: 0 0 0 3px rgba(88,197,255,0.12); }}
@@ -1582,6 +1713,7 @@ fn layout(title: &str, body: &str) -> String {
             .hero-meta-grid {{ grid-template-columns: 1fr; }}
             .executive-grid {{ grid-template-columns: 1fr; }}
             .list-row, .tx-row {{ grid-template-columns: 1fr; }}
+            .search-form {{ grid-template-columns: 1fr; }}
             .metric, .balance-card strong {{ font-size: clamp(1.35rem, 8vw, 2rem); }}
             .account-actions {{ flex-direction: column; }}
         }}
@@ -1623,6 +1755,7 @@ fn layout(title: &str, body: &str) -> String {
                 <a class=\"{blocks_nav_class}\" href=\"/explorer/blocks\">Ant Ledger</a>
                 <a class=\"{api_nav_class}\" href=\"/explorer/api\">API</a>
                 <a class=\"{health_nav_class}\" href=\"/explorer/health\">Health</a>
+                <a href=\"/explorer/search?q=1\">Search</a>
             </nav>
             {body}
         </main>
@@ -1644,6 +1777,14 @@ fn layout(title: &str, body: &str) -> String {
 
 fn pretty_json<T: Serialize>(value: &T) -> String {
     serde_json::to_string_pretty(value).unwrap_or_else(|_| "{}".to_owned())
+}
+
+fn request_prefers_html(headers: &HeaderMap) -> bool {
+    headers
+        .get(ACCEPT)
+        .and_then(|value| value.to_str().ok())
+        .map(|value| value.contains("text/html"))
+        .unwrap_or(false)
 }
 
 fn nav_class(active: bool) -> &'static str {
