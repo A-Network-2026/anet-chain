@@ -1,0 +1,468 @@
+use std::{
+    collections::HashMap,
+    fs,
+    path::{Path, PathBuf},
+    sync::Arc,
+};
+
+use anyhow::{anyhow, Context, Result};
+use chrono::{DateTime, Utc};
+use serde::{Deserialize, Serialize};
+use tokio::sync::RwLock;
+
+use crate::{
+    activation::{GenesisConfig, ANTS_PER_ANET},
+    block::Block,
+    transaction::Transaction,
+};
+
+pub const SYSTEM_FEE_RESERVE_ADDRESS: &str = "__tpow_fee_reserve__";
+const MAX_MEMPOOL_TRANSACTIONS: usize = 10_000;
+
+pub type SharedState = Arc<RwLock<NodeState>>;
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct AccountState {
+    pub address: String,
+    pub ants_balance: u64,
+    pub sessions: u64,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct AccountView {
+    pub address: String,
+    pub ants_balance: u64,
+    pub anet_balance: String,
+    pub sessions: u64,
+    pub is_validator: bool,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct NetworkSummary {
+    pub chain_id: String,
+    pub total_ants: u64,
+    pub total_anet: String,
+    pub active_miners: usize,
+    pub latest_block_height: Option<u64>,
+    pub current_epoch_start: DateTime<Utc>,
+    pub current_epoch_end: DateTime<Utc>,
+    pub seconds_until_epoch_end: i64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct ChainStore {
+    chain_id: String,
+    genesis_time: DateTime<Utc>,
+    blocks: Vec<Block>,
+}
+
+#[derive(Debug)]
+pub struct NodeState {
+    pub chain_id: String,
+    pub genesis_time: DateTime<Utc>,
+    pub accounts: HashMap<String, AccountState>,
+    pub eligible_miners: Vec<String>,
+    pub mempool: Vec<Transaction>,
+    pub blocks: Vec<Block>,
+    pub chain_path: PathBuf,
+    pub epoch_seconds: u64,
+}
+
+impl NodeState {
+    pub fn from_genesis(genesis: GenesisConfig, chain_path: PathBuf, epoch_seconds: u64) -> Result<Self> {
+        let mut accounts = HashMap::new();
+        for account in genesis.accounts {
+            accounts.insert(
+                account.address.clone(),
+                AccountState {
+                    address: account.address,
+                    ants_balance: account.ants_balance,
+                    sessions: account.sessions,
+                },
+            );
+        }
+
+        let blocks = load_or_initialize_chain_store(&chain_path, &genesis.chain_id, genesis.genesis_time)?;
+        let mut eligible_miners = accounts
+            .values()
+            .filter(|account| account.sessions > 0)
+            .map(|account| account.address.clone())
+            .collect::<Vec<_>>();
+        eligible_miners.sort();
+        eligible_miners.dedup();
+
+        replay_blocks(&mut accounts, &blocks)?;
+
+        Ok(Self {
+            chain_id: genesis.chain_id,
+            genesis_time: genesis.genesis_time,
+            accounts,
+            eligible_miners,
+            mempool: Vec::new(),
+            blocks,
+            chain_path,
+            epoch_seconds,
+        })
+    }
+
+    pub fn replace_validators(&mut self, validators: Vec<String>) {
+        let mut validators = validators;
+        validators.sort();
+        validators.dedup();
+        self.eligible_miners = validators;
+        for validator in &self.eligible_miners {
+            self.accounts.entry(validator.clone()).or_insert(AccountState {
+                address: validator.clone(),
+                ants_balance: 0,
+                sessions: 0,
+            });
+        }
+    }
+
+    pub fn last_epoch_start(&self) -> Option<DateTime<Utc>> {
+        self.blocks.last().map(|block| block.epoch_start)
+    }
+
+    pub fn all_blocks(&self) -> Vec<Block> {
+        self.blocks.clone()
+    }
+
+    pub fn latest_blocks(&self, limit: usize) -> Vec<Block> {
+        self.blocks.iter().rev().take(limit).cloned().collect()
+    }
+
+    pub fn block_by_id(&self, id: &str) -> Option<Block> {
+        if let Ok(height) = id.parse::<u64>() {
+            return self
+                .blocks
+                .iter()
+                .find(|block| block.block_height == height)
+                .cloned();
+        }
+
+        self.blocks.iter().find(|block| block.hash == id).cloned()
+    }
+
+    pub fn account_view(&self, address: &str) -> Option<AccountView> {
+        self.accounts.get(address).map(|account| AccountView {
+            address: account.address.clone(),
+            ants_balance: account.ants_balance,
+            anet_balance: format_anet_fixed(account.ants_balance),
+            sessions: account.sessions,
+            is_validator: self.eligible_miners.iter().any(|miner| miner == address),
+        })
+    }
+
+    pub fn network_summary(&self) -> NetworkSummary {
+        let now = Utc::now();
+        let (current_epoch_start, current_epoch_end) = crate::consensus::current_epoch_window(now, self.epoch_seconds);
+        let total_ants = self.accounts.values().map(|account| account.ants_balance).sum();
+
+        NetworkSummary {
+            chain_id: self.chain_id.clone(),
+            total_ants,
+            total_anet: format_anet_fixed(total_ants),
+            active_miners: self.eligible_miners.len(),
+            latest_block_height: self.blocks.last().map(|block| block.block_height),
+            current_epoch_start,
+            current_epoch_end,
+            seconds_until_epoch_end: (current_epoch_end - now).num_seconds().max(0),
+        }
+    }
+
+    pub fn queue_transaction(&mut self, transaction: Transaction) -> Result<String> {
+        transaction.validate()?;
+
+        if self.mempool.len() >= MAX_MEMPOOL_TRANSACTIONS {
+            return Err(anyhow!("mempool is full"));
+        }
+
+        let sender = self
+            .accounts
+            .get(&transaction.from)
+            .ok_or_else(|| anyhow!("sender account not found in state"))?;
+
+        let transaction_id = transaction.id()?;
+        if self
+            .mempool
+            .iter()
+            .any(|queued| queued.id().map(|id| id == transaction_id).unwrap_or(false))
+        {
+            return Err(anyhow!("duplicate transaction already queued"));
+        }
+
+        let pending_outgoing = self
+            .mempool
+            .iter()
+            .filter(|tx| tx.from == transaction.from)
+            .try_fold(0_u64, |sum, tx| {
+                sum.checked_add(tx.total_debit()?)
+                    .ok_or_else(|| anyhow!("pending debit overflowed"))
+            })?;
+
+        let required = transaction.total_debit()?;
+        let available = sender
+            .ants_balance
+            .checked_sub(pending_outgoing)
+            .ok_or_else(|| anyhow!("sender has no spendable balance left"))?;
+
+        if available < required {
+            return Err(anyhow!("insufficient ANTS balance for transaction and fee"));
+        }
+
+        self.mempool.push(transaction);
+        Ok(transaction_id)
+    }
+
+    pub fn create_block(
+        &mut self,
+        epoch_start: DateTime<Utc>,
+        epoch_end: DateTime<Utc>,
+    ) -> Result<Block> {
+        let block_height = self.blocks.len() as u64;
+        let previous_hash = self
+            .blocks
+            .last()
+            .map(|block| block.hash.clone())
+            .unwrap_or_else(|| "GENESIS".to_owned());
+        let miners = self.eligible_miners.clone();
+        let transactions = std::mem::take(&mut self.mempool);
+
+        let block = Block::new(
+            block_height,
+            epoch_start,
+            epoch_end,
+            previous_hash,
+            transactions,
+            miners,
+        )?;
+
+        apply_block(&mut self.accounts, &block)?;
+
+        if !block.validate_hash()? {
+            return Err(anyhow!("generated block hash failed validation"));
+        }
+
+        self.blocks.push(block.clone());
+        self.persist()?;
+
+        tracing::info!(
+            block_height = block.block_height,
+            hash = %block.hash,
+            tx_count = block.transactions.len(),
+            miners = block.miners.len(),
+            total_fees_ants = block.total_fees_ants,
+            "created TPoW block"
+        );
+
+        Ok(block)
+    }
+
+    pub fn persist(&self) -> Result<()> {
+        if let Some(parent) = self.chain_path.parent() {
+            fs::create_dir_all(parent).with_context(|| {
+                format!("failed to create chain data directory {}", parent.display())
+            })?;
+        }
+
+        let chain_store = ChainStore {
+            chain_id: self.chain_id.clone(),
+            genesis_time: self.genesis_time,
+            blocks: self.blocks.clone(),
+        };
+        let encoded = serde_json::to_string_pretty(&chain_store)?;
+        write_atomic(&self.chain_path, &encoded)?;
+        Ok(())
+    }
+}
+
+pub fn bootstrap_chain_store(genesis: &GenesisConfig, chain_path: &Path) -> Result<()> {
+    load_or_initialize_chain_store(chain_path, &genesis.chain_id, genesis.genesis_time).map(|_| ())
+}
+
+fn load_or_initialize_chain_store(
+    chain_path: &Path,
+    chain_id: &str,
+    genesis_time: DateTime<Utc>,
+) -> Result<Vec<Block>> {
+    if chain_path.exists() {
+        let contents = fs::read_to_string(chain_path)
+            .with_context(|| format!("failed to read chain file at {}", chain_path.display()))?;
+        let chain: ChainStore = serde_json::from_str(&contents)
+            .with_context(|| format!("failed to parse chain file at {}", chain_path.display()))?;
+        if chain.chain_id != chain_id {
+            return Err(anyhow!(
+                "chain file {} belongs to chain_id {} instead of {}",
+                chain_path.display(),
+                chain.chain_id,
+                chain_id
+            ));
+        }
+        if chain.genesis_time != genesis_time {
+            return Err(anyhow!(
+                "chain file {} genesis_time does not match genesis.json",
+                chain_path.display()
+            ));
+        }
+        validate_block_sequence(&chain.blocks)?;
+        return Ok(chain.blocks);
+    }
+
+    if let Some(parent) = chain_path.parent() {
+        fs::create_dir_all(parent).with_context(|| {
+            format!("failed to create chain data directory {}", parent.display())
+        })?;
+    }
+
+    let encoded = serde_json::to_string_pretty(&ChainStore {
+        chain_id: chain_id.to_owned(),
+        genesis_time,
+        blocks: Vec::new(),
+    })?;
+    write_atomic(chain_path, &encoded)?;
+    Ok(Vec::new())
+}
+
+fn replay_blocks(accounts: &mut HashMap<String, AccountState>, blocks: &[Block]) -> Result<()> {
+    for block in blocks {
+        apply_block(accounts, block)?;
+    }
+
+    Ok(())
+}
+
+fn validate_block_sequence(blocks: &[Block]) -> Result<()> {
+    let mut previous_hash = "GENESIS".to_owned();
+    let mut previous_epoch_end = None;
+
+    for (index, block) in blocks.iter().enumerate() {
+        block.validate_structure()?;
+        if !block.validate_hash()? {
+            return Err(anyhow!("stored block {} failed hash validation", block.block_height));
+        }
+        if block.block_height != index as u64 {
+            return Err(anyhow!(
+                "stored block height {} is out of sequence at position {}",
+                block.block_height,
+                index
+            ));
+        }
+        if block.previous_hash != previous_hash {
+            return Err(anyhow!(
+                "stored block {} has invalid previous hash linkage",
+                block.block_height
+            ));
+        }
+        if let Some(previous_epoch_end) = previous_epoch_end {
+            if block.epoch_start < previous_epoch_end {
+                return Err(anyhow!(
+                    "stored block {} overlaps an earlier epoch",
+                    block.block_height
+                ));
+            }
+        }
+
+        previous_hash = block.hash.clone();
+        previous_epoch_end = Some(block.epoch_end);
+    }
+
+    Ok(())
+}
+
+fn apply_block(accounts: &mut HashMap<String, AccountState>, block: &Block) -> Result<()> {
+    for transaction in &block.transactions {
+        let sender = accounts
+            .get_mut(&transaction.from)
+            .ok_or_else(|| anyhow!("sender account not found while applying block"))?;
+        sender.ants_balance = sender
+            .ants_balance
+            .checked_sub(transaction.total_debit()?)
+            .ok_or_else(|| anyhow!("sender balance underflow while applying block"))?;
+
+        let recipient = accounts.entry(transaction.to.clone()).or_insert(AccountState {
+            address: transaction.to.clone(),
+            ants_balance: 0,
+            sessions: 0,
+        });
+        recipient.ants_balance = recipient
+            .ants_balance
+            .checked_add(transaction.amount_ants)
+            .ok_or_else(|| anyhow!("recipient balance overflow while applying block"))?;
+    }
+
+    distribute_fees(accounts, block)
+}
+
+fn distribute_fees(accounts: &mut HashMap<String, AccountState>, block: &Block) -> Result<()> {
+    if block.total_fees_ants == 0 {
+        return Ok(());
+    }
+
+    if block.miners.is_empty() {
+        let reserve = accounts
+            .entry(SYSTEM_FEE_RESERVE_ADDRESS.to_owned())
+            .or_insert(AccountState {
+                address: SYSTEM_FEE_RESERVE_ADDRESS.to_owned(),
+                ants_balance: 0,
+                sessions: 0,
+            });
+        reserve.ants_balance = reserve
+            .ants_balance
+            .checked_add(block.total_fees_ants)
+            .ok_or_else(|| anyhow!("fee reserve overflowed"))?;
+        return Ok(());
+    }
+
+    let remainder = block.total_fees_ants % block.miners.len() as u64;
+    for miner in &block.miners {
+        let account = accounts.entry(miner.clone()).or_insert(AccountState {
+            address: miner.clone(),
+            ants_balance: 0,
+            sessions: 0,
+        });
+        account.ants_balance = account
+            .ants_balance
+            .checked_add(block.fee_per_miner)
+            .ok_or_else(|| anyhow!("miner fee distribution overflowed"))?;
+    }
+
+    if remainder > 0 {
+        let reserve = accounts
+            .entry(SYSTEM_FEE_RESERVE_ADDRESS.to_owned())
+            .or_insert(AccountState {
+                address: SYSTEM_FEE_RESERVE_ADDRESS.to_owned(),
+                ants_balance: 0,
+                sessions: 0,
+            });
+        reserve.ants_balance = reserve
+            .ants_balance
+            .checked_add(remainder)
+            .ok_or_else(|| anyhow!("fee reserve overflowed"))?;
+    }
+
+    Ok(())
+}
+
+fn write_atomic(path: &Path, contents: &str) -> Result<()> {
+    let temp_path = path.with_extension("tmp");
+    fs::write(&temp_path, contents)
+        .with_context(|| format!("failed to write temporary file at {}", temp_path.display()))?;
+    if path.exists() {
+        fs::remove_file(path)
+            .with_context(|| format!("failed to replace existing file at {}", path.display()))?;
+    }
+    fs::rename(&temp_path, path).with_context(|| {
+        format!(
+            "failed to move temporary file {} into {}",
+            temp_path.display(),
+            path.display()
+        )
+    })?;
+    Ok(())
+}
+
+pub fn format_anet_fixed(ants: u64) -> String {
+    let whole = ants / ANTS_PER_ANET;
+    let fractional = ants % ANTS_PER_ANET;
+    format!("{whole}.{fractional:08}")
+}

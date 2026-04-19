@@ -1,0 +1,1520 @@
+use std::net::SocketAddr;
+
+use anyhow::Result;
+use axum::{
+    extract::{Path, State as AxumState},
+    http::StatusCode,
+    response::{Html, IntoResponse},
+    routing::{get, post},
+    Json, Router,
+};
+use serde::Serialize;
+
+use crate::{
+    block::Block,
+    db,
+    state::{self, AccountView, SharedState},
+    transaction::TransactionRequest,
+};
+
+#[derive(Clone)]
+struct RpcContext {
+    state: SharedState,
+}
+
+#[derive(Debug, Serialize)]
+struct ApiError {
+    error: String,
+}
+
+#[derive(Debug, Serialize)]
+struct TransactionAccepted {
+    transaction_id: String,
+    status: &'static str,
+}
+
+#[derive(Debug, Serialize)]
+struct Web2AccountResponse {
+    address: String,
+    sessions: u64,
+    ants_balance: u64,
+    is_eligible: bool,
+}
+
+#[derive(Debug, Serialize)]
+struct HybridOnchainView {
+    ants_balance: u64,
+}
+
+#[derive(Debug, Serialize)]
+struct HybridAccountResponse {
+    address: String,
+    onchain: HybridOnchainView,
+    web2: Web2AccountResponse,
+    status: &'static str,
+}
+
+#[derive(Debug, Serialize)]
+struct HealthResponse {
+    status: &'static str,
+    chain_id: String,
+    latest_block_height: Option<u64>,
+}
+
+#[derive(Debug, Serialize)]
+struct ReadinessResponse {
+    status: &'static str,
+    postgres: &'static str,
+    genesis_accounts: usize,
+}
+
+#[derive(Debug, Serialize)]
+struct InvestorMetricsResponse {
+    chain_id: String,
+    activated_supply_ants: u64,
+    activated_supply_anet: String,
+    latest_block_height: Option<u64>,
+    current_epoch_end: String,
+    seconds_until_epoch_end: i64,
+    metrics: db::DashboardMetrics,
+}
+
+pub async fn run_server(state: SharedState, bind_addr: SocketAddr) -> Result<()> {
+    let context = RpcContext { state };
+
+    let router = Router::new()
+        .route("/", get(root))
+        .route("/health", get(health))
+        .route("/ready", get(ready))
+        .route("/blocks", get(get_blocks))
+        .route("/blocks/:id", get(get_block))
+        .route("/blocks/height/:height", get(get_block_by_height))
+        .route("/accounts/:address", get(get_account))
+        .route("/transactions", post(post_transaction))
+        .route("/transaction", post(post_transaction))
+        .route("/web2/account/:address", get(get_web2_account))
+        .route("/account/full/:address", get(get_full_account))
+        .route("/stats/investor", get(get_investor_metrics))
+        .route("/explorer", get(explorer_dashboard))
+        .route("/explorer/colonies/:slug", get(explorer_colony))
+        .route("/explorer/blocks", get(explorer_blocks))
+        .route("/explorer/blocks/:height", get(explorer_block))
+        .route("/explorer/accounts/:address", get(explorer_account))
+        .with_state(context);
+
+    let listener = tokio::net::TcpListener::bind(bind_addr).await?;
+    tracing::info!(address = %bind_addr, "rpc server listening");
+    axum::serve(listener, router).await?;
+    Ok(())
+}
+
+async fn root() -> impl IntoResponse {
+    Html("<html><body><meta http-equiv=\"refresh\" content=\"0; url=/explorer\"></body></html>")
+}
+
+async fn health(AxumState(context): AxumState<RpcContext>) -> Json<HealthResponse> {
+    let state = context.state.read().await;
+    Json(HealthResponse {
+        status: "ok",
+        chain_id: state.chain_id.clone(),
+        latest_block_height: state.blocks.last().map(|block| block.block_height),
+    })
+}
+
+async fn ready(
+    AxumState(context): AxumState<RpcContext>,
+) -> Result<Json<ReadinessResponse>, (StatusCode, Json<ApiError>)> {
+    let genesis_accounts = {
+        let state = context.state.read().await;
+        state.accounts.len()
+    };
+
+    if db::connect().await.is_err() {
+        return Err(service_unavailable(format!(
+            "service is degraded: postgres unreachable, genesis_accounts_loaded={genesis_accounts}"
+        )));
+    }
+
+    Ok(Json(ReadinessResponse {
+        status: "ready",
+        postgres: "ok",
+        genesis_accounts,
+    }))
+}
+
+async fn get_blocks(AxumState(context): AxumState<RpcContext>) -> Json<Vec<Block>> {
+    let state = context.state.read().await;
+    Json(state.all_blocks())
+}
+
+async fn get_block(
+    Path(id): Path<String>,
+    AxumState(context): AxumState<RpcContext>,
+) -> Result<Json<Block>, (StatusCode, Json<ApiError>)> {
+    let state = context.state.read().await;
+    state
+        .block_by_id(&id)
+        .map(Json)
+        .ok_or_else(|| not_found(format!("block {id} not found")))
+}
+
+async fn get_block_by_height(
+    Path(height): Path<u64>,
+    AxumState(context): AxumState<RpcContext>,
+) -> Result<Json<Block>, (StatusCode, Json<ApiError>)> {
+    let state = context.state.read().await;
+    state
+        .blocks
+        .iter()
+        .find(|block| block.block_height == height)
+        .cloned()
+        .map(Json)
+        .ok_or_else(|| not_found(format!("block {height} not found")))
+}
+
+async fn get_account(
+    Path(address): Path<String>,
+    AxumState(context): AxumState<RpcContext>,
+) -> Result<Json<AccountView>, (StatusCode, Json<ApiError>)> {
+    let state = context.state.read().await;
+    state
+        .account_view(&address)
+        .map(Json)
+        .ok_or_else(|| not_found(format!("account {address} not found")))
+}
+
+async fn post_transaction(
+    AxumState(context): AxumState<RpcContext>,
+    Json(request): Json<TransactionRequest>,
+) -> Result<(StatusCode, Json<TransactionAccepted>), (StatusCode, Json<ApiError>)> {
+    let transaction = request.into_transaction().map_err(bad_request)?;
+    let mut state = context.state.write().await;
+    let transaction_id = state.queue_transaction(transaction).map_err(bad_request)?;
+
+    Ok((
+        StatusCode::ACCEPTED,
+        Json(TransactionAccepted {
+            transaction_id,
+            status: "queued",
+        }),
+    ))
+}
+
+async fn get_web2_account(
+    Path(address): Path<String>,
+) -> Result<Json<Web2AccountResponse>, (StatusCode, Json<ApiError>)> {
+    let client = db::connect().await.map_err(service_unavailable)?;
+    let account = db::load_web2_account(&client, &address)
+        .await
+        .map_err(service_unavailable)?;
+
+    account
+        .map(|account| {
+            Json(Web2AccountResponse {
+                address: account.address,
+                sessions: account.sessions,
+                ants_balance: account.ants_balance,
+                is_eligible: account.is_eligible,
+            })
+        })
+        .ok_or_else(|| not_found(format!("Ant Ledger account {address} not found")))
+}
+
+async fn get_full_account(
+    Path(address): Path<String>,
+    AxumState(context): AxumState<RpcContext>,
+) -> Result<Json<HybridAccountResponse>, (StatusCode, Json<ApiError>)> {
+    let onchain = {
+        let state = context.state.read().await;
+        state.account_view(&address)
+    };
+
+    let client = db::connect().await.map_err(service_unavailable)?;
+    let web2 = db::load_web2_account(&client, &address)
+        .await
+        .map_err(service_unavailable)?;
+
+    match (onchain, web2) {
+        (Some(onchain), Some(web2)) => Ok(Json(HybridAccountResponse {
+            address: address.clone(),
+            onchain: HybridOnchainView {
+                ants_balance: onchain.ants_balance,
+            },
+            web2: Web2AccountResponse {
+                address: web2.address,
+                sessions: web2.sessions,
+                ants_balance: web2.ants_balance,
+                is_eligible: web2.is_eligible,
+            },
+            status: "ACTIVATED",
+        })),
+        (None, Some(web2)) => Ok(Json(HybridAccountResponse {
+            address: address.clone(),
+            onchain: HybridOnchainView { ants_balance: 0 },
+            web2: Web2AccountResponse {
+                address: web2.address,
+                sessions: web2.sessions,
+                ants_balance: web2.ants_balance,
+                is_eligible: web2.is_eligible,
+            },
+            status: "NOT_ACTIVATED",
+        })),
+        (Some(onchain), None) => Ok(Json(HybridAccountResponse {
+            address: address.clone(),
+            onchain: HybridOnchainView {
+                ants_balance: onchain.ants_balance,
+            },
+            web2: Web2AccountResponse {
+                address,
+                sessions: 0,
+                ants_balance: 0,
+                is_eligible: false,
+            },
+            status: "ACTIVATED",
+        })),
+        (None, None) => Err(not_found("account not found".to_owned())),
+    }
+}
+
+async fn get_investor_metrics(
+    AxumState(context): AxumState<RpcContext>,
+) -> Result<Json<InvestorMetricsResponse>, (StatusCode, Json<ApiError>)> {
+    let summary = {
+        let state = context.state.read().await;
+        state.network_summary()
+    };
+
+    let client = db::connect().await.map_err(service_unavailable)?;
+    let metrics = db::load_dashboard_metrics(&client)
+        .await
+        .map_err(service_unavailable)?;
+
+    Ok(Json(InvestorMetricsResponse {
+        chain_id: summary.chain_id,
+        activated_supply_ants: summary.total_ants,
+        activated_supply_anet: summary.total_anet,
+        latest_block_height: summary.latest_block_height,
+        current_epoch_end: summary.current_epoch_end.to_rfc3339(),
+        seconds_until_epoch_end: summary.seconds_until_epoch_end,
+        metrics,
+    }))
+}
+
+async fn explorer_dashboard(AxumState(context): AxumState<RpcContext>) -> Html<String> {
+    let (summary, latest_blocks) = {
+        let state = context.state.read().await;
+        (state.network_summary(), state.latest_blocks(8))
+    };
+
+    let dashboard_metrics = match db::connect().await {
+        Ok(client) => db::load_dashboard_metrics(&client).await.ok(),
+        Err(_) => None,
+    };
+
+    let blocks_html = if latest_blocks.is_empty() {
+        "<p class=\"muted\">No blocks have been created yet.</p>".to_owned()
+    } else {
+        latest_blocks
+            .iter()
+            .map(|block| {
+                format!(
+                    "<a class=\"list-row\" href=\"/explorer/blocks/{height}\"><span>Block #{height}</span><span>{tx_count} tx</span><span>{fees} ANTS fees</span></a>",
+                    height = block.block_height,
+                    tx_count = format_integer(block.transactions.len() as u64),
+                    fees = format_integer(block.total_fees_ants),
+                )
+            })
+            .collect::<Vec<_>>()
+            .join("")
+    };
+
+    let hero_metrics_html = if let Some(metrics) = dashboard_metrics.as_ref() {
+        format!(
+            r#"
+        <div>
+            <span>Accumulated Work</span>
+            <strong>{accumulated_anet} ANET</strong>
+        </div>
+        <div>
+            <span>Worldwide Workers</span>
+            <strong>{worldwide_workers}</strong>
+        </div>
+        <div>
+            <span>Sessions To Halving</span>
+            <strong>{sessions_left}</strong>
+        </div>
+        <div>
+            <span>Colony Groups In Use</span>
+            <strong>{group_participants} ants across {group_rooms} rooms</strong>
+        </div>
+"#,
+            accumulated_anet = state::format_anet_fixed(metrics.total_accumulated_ants),
+            worldwide_workers = format!(
+                "{} real miners in {} countries",
+                format_integer(metrics.total_real_miners),
+                format_integer(metrics.country_count)
+            ),
+            sessions_left = format_integer(metrics.remaining_sessions_to_halving),
+            group_participants = format_integer(metrics.total_group_participants),
+            group_rooms = format_integer(metrics.total_colony_rooms),
+        )
+    } else {
+        format!(
+            r#"
+        <div>
+            <span>Consensus</span>
+            <strong>6 Hour Worker Epoch</strong>
+        </div>
+        <div>
+            <span>Activated Supply</span>
+            <strong>{total_anet} ANET</strong>
+        </div>
+        <div>
+            <span>Current Window</span>
+            <strong>{countdown}</strong>
+        </div>
+        <div>
+            <span>Epoch End</span>
+            <strong class=\"break-anywhere\">{epoch_end}</strong>
+        </div>
+"#,
+            total_anet = summary.total_anet,
+            countdown = seconds_to_countdown(summary.seconds_until_epoch_end),
+            epoch_end = summary.current_epoch_end.to_rfc3339(),
+        )
+    };
+
+    let investor_cards_html = if let Some(metrics) = dashboard_metrics.as_ref() {
+        format!(
+            r#"
+    <article class="card stat-card-pro spotlight-card">
+        <div class="detail-kicker">Total ANTS Accumulated</div>
+        <p class="metric mono">{accumulated_anet} ANET</p>
+        <p class="metric-note break-anywhere">{accumulated_ants} ANTS mined, worked, and accumulated across the production colony economy.</p>
+    </article>
+    <article class="card stat-card-pro spotlight-card">
+        <div class="detail-kicker">Activated On-Chain Supply</div>
+        <p class="metric mono">{activated_anet} ANET</p>
+        <p class="metric-note break-anywhere">{activated_ants} ANTS already settled into the Layer 1 activated ledger.</p>
+    </article>
+    <article class="card stat-card-pro spotlight-card">
+        <div class="detail-kicker">Worldwide Worker Base</div>
+        <p class="metric mono">{real_miners}</p>
+        <p class="metric-note">Real miners with completed sessions. {verified_workers} verified workers across {countries} countries.</p>
+    </article>
+    <article class="card stat-card-pro spotlight-card">
+        <div class="detail-kicker">Live Mining Activity</div>
+        <p class="metric mono">{active_miners}</p>
+        <p class="metric-note">Workers mining now. {online_users} ants online and {eligible_users} workers already halving-eligible.</p>
+    </article>
+    <article class="card stat-card-pro spotlight-card">
+        <div class="detail-kicker">Sessions To Next Halving</div>
+        <p class="metric mono">{sessions_left}</p>
+        <p class="metric-note">Stage {stage}/{max_stage}. {progress}% through the current {halving_interval}-session interval.</p>
+    </article>
+    <article class="card stat-card-pro spotlight-card">
+        <div class="detail-kicker">Colony Group Adoption</div>
+        <p class="metric mono">{group_participants}</p>
+        <p class="metric-note">Ants active in colony group chat. {group_rooms} rooms and {group_messages} messages tracked live.</p>
+    </article>
+"#,
+            accumulated_anet = state::format_anet_fixed(metrics.total_accumulated_ants),
+            accumulated_ants = format_integer(metrics.total_accumulated_ants),
+            activated_anet = summary.total_anet,
+            activated_ants = format_integer(summary.total_ants),
+            real_miners = format_integer(metrics.total_real_miners),
+            verified_workers = format_integer(metrics.total_workers),
+            countries = format_integer(metrics.country_count),
+            active_miners = format_integer(metrics.total_active_miners),
+            online_users = format_integer(metrics.users_online),
+            eligible_users = format_integer(metrics.total_eligible_users),
+            sessions_left = format_integer(metrics.remaining_sessions_to_halving),
+            stage = format_integer(metrics.halving_stage),
+            max_stage = format_integer(metrics.max_halving_stage),
+            progress = format_percent(metrics.next_halving_progress),
+            halving_interval = format_integer(metrics.halving_interval),
+            group_participants = format_integer(metrics.total_group_participants),
+            group_rooms = format_integer(metrics.total_colony_rooms),
+            group_messages = format_integer(metrics.total_group_messages),
+        )
+    } else {
+        format!(
+            r#"
+    <article class="card stat-card-pro spotlight-card">
+        <div class="detail-kicker">Activated On-Chain Supply</div>
+        <p class="metric mono">{activated_anet} ANET</p>
+        <p class="metric-note break-anywhere">{activated_ants} ANTS already settled into the Layer 1 activated ledger.</p>
+    </article>
+    <article class="card stat-card-pro spotlight-card">
+        <div class="detail-kicker">Active Validators</div>
+        <p class="metric mono">{active_miners}</p>
+        <p class="metric-note">Eligible worker validators currently recognized by the colony state.</p>
+    </article>
+    <article class="card stat-card-pro spotlight-card">
+        <div class="detail-kicker">Latest Block</div>
+        <p class="metric mono">{latest_block}</p>
+        <p class="metric-note">Most recent finalized block height on the activated ledger.</p>
+    </article>
+    <article class="card stat-card-pro spotlight-card">
+        <div class="detail-kicker">Epoch Countdown</div>
+        <p class="metric mono" id="countdown" data-seconds="{seconds}">{countdown}</p>
+        <p class="metric-note break-anywhere">Epoch closes at {epoch_end}</p>
+    </article>
+"#,
+            activated_anet = summary.total_anet,
+            activated_ants = format_integer(summary.total_ants),
+            active_miners = format_integer(summary.active_miners as u64),
+            latest_block = summary
+                .latest_block_height
+                .map(|height| format!("#{height}"))
+                .unwrap_or_else(|| "Pending".to_owned()),
+            seconds = summary.seconds_until_epoch_end,
+            countdown = seconds_to_countdown(summary.seconds_until_epoch_end),
+            epoch_end = summary.current_epoch_end.to_rfc3339(),
+        )
+    };
+
+    let executive_panel_html = if let Some(metrics) = dashboard_metrics.as_ref() {
+        let activated_share = percentage(summary.total_ants, metrics.total_accumulated_ants.max(1));
+        let claimed_share = percentage(metrics.total_anet_claimed_ants, metrics.total_accumulated_ants.max(1));
+        let worker_activity_share = percentage(metrics.total_active_miners, metrics.total_workers.max(1));
+
+        format!(
+            r#"
+<section class="executive-band">
+    <article class="card executive-card">
+        <p class="eyebrow">Executive Supply View</p>
+        <h2>Capital Visibility</h2>
+        <p class="muted">A fast reading layer for investors covering mined work, activated supply, claimed value, and the live worker engine behind the colony.</p>
+        <div class="executive-stack">
+            <div class="executive-meter">
+                <div class="executive-head"><strong>Activated vs accumulated supply</strong><span>{activated_share}</span></div>
+                <div class="progress-track executive-track"><span style="width: {activated_share};"></span></div>
+            </div>
+            <div class="executive-meter">
+                <div class="executive-head"><strong>Claimed vs accumulated output</strong><span>{claimed_share}</span></div>
+                <div class="progress-track executive-track"><span style="width: {claimed_share};"></span></div>
+            </div>
+            <div class="executive-meter">
+                <div class="executive-head"><strong>Live worker activity</strong><span>{worker_activity_share}</span></div>
+                <div class="progress-track executive-track"><span style="width: {worker_activity_share};"></span></div>
+            </div>
+        </div>
+    </article>
+    <article class="card executive-card executive-chart-card">
+        <p class="eyebrow">Colony Engine</p>
+        <h2>Executive Signal Board</h2>
+        <div class="executive-grid">
+            <div><span>Real Miners</span><strong class="mono">{real_miners}</strong></div>
+            <div><span>Online Now</span><strong class="mono">{users_online}</strong></div>
+            <div><span>Countries</span><strong class="mono">{countries}</strong></div>
+            <div><span>Colony Groups</span><strong class="mono">{group_rooms}</strong></div>
+        </div>
+        <div class="hero-tags executive-tags">
+            <a class="pill pill-link" href="/stats/investor">Investor Metrics API</a>
+            <a class="pill pill-link" href="/explorer/colonies/{worker_slug}">Worker Colony Drilldown</a>
+        </div>
+    </article>
+</section>
+"#,
+            activated_share = format_percent(activated_share),
+            claimed_share = format_percent(claimed_share),
+            worker_activity_share = format_percent(worker_activity_share),
+            real_miners = format_integer(metrics.total_real_miners),
+            users_online = format_integer(metrics.users_online),
+            countries = format_integer(metrics.country_count),
+            group_rooms = format_integer(metrics.total_colony_rooms),
+            worker_slug = colony_slug("Worker Ants"),
+        )
+    } else {
+        String::new()
+    };
+
+    let strategic_sections_html = if let Some(metrics) = dashboard_metrics.as_ref() {
+        let country_rows_html = if metrics.top_countries.is_empty() {
+            "<p class=\"muted\">Worldwide worker distribution is not available yet.</p>".to_owned()
+        } else {
+            let max_workers = metrics
+                .top_countries
+                .iter()
+                .map(|row| row.workers)
+                .max()
+                .unwrap_or(1);
+
+            metrics
+                .top_countries
+                .iter()
+                .map(|row| {
+                    let width = if max_workers == 0 {
+                        0.0
+                    } else {
+                        ((row.workers as f64 / max_workers as f64) * 100.0).max(8.0)
+                    };
+
+                    format!(
+                        r#"
+        <div class="country-row">
+            <div class="country-meta">
+                <strong>{country}</strong>
+                <span>{workers} workers</span>
+            </div>
+            <div class="country-bar"><span style="width: {width:.2}%;"></span></div>
+        </div>
+"#,
+                        country = row.country,
+                        workers = format_integer(row.workers),
+                        width = width,
+                    )
+                })
+                .collect::<Vec<_>>()
+                .join("")
+        };
+
+        let preferred_groups = [
+            "Worker Ants",
+            "Queen Ant",
+            "Nurse Ants",
+            "Farmer Ants",
+            "Builder Ants",
+            "Scout Ants",
+            "Soldier Ants",
+        ];
+
+        let mut group_cards = preferred_groups
+            .iter()
+            .map(|label| {
+                let usage = metrics.group_usage.iter().find(|row| row.room_name == *label);
+                let room_count = usage.map(|row| row.room_count).unwrap_or(0);
+                let active_chat_ants = usage.map(|row| row.active_chat_ants).unwrap_or(0);
+                let message_count = usage.map(|row| row.message_count).unwrap_or(0);
+
+                format!(
+                    r#"
+        <a class="group-card link-card" href="/explorer/colonies/{slug}">
+            <p class="eyebrow">Colony Label</p>
+            <h3>{label}</h3>
+            <div class="group-meta">
+                <div><span>Rooms</span><strong class="mono">{room_count}</strong></div>
+                <div><span>Active Ants</span><strong class="mono">{active_chat_ants}</strong></div>
+                <div><span>Messages</span><strong class="mono">{message_count}</strong></div>
+            </div>
+        </a>
+"#,
+                    slug = colony_slug(label),
+                    label = label,
+                    room_count = format_integer(room_count),
+                    active_chat_ants = format_integer(active_chat_ants),
+                    message_count = format_integer(message_count),
+                )
+            })
+            .collect::<Vec<_>>();
+
+        group_cards.extend(
+            metrics
+                .group_usage
+                .iter()
+                .filter(|row| !preferred_groups.contains(&row.room_name.as_str()))
+                .map(|row| {
+                    format!(
+                        r#"
+        <a class="group-card link-card" href="/explorer/colonies/{slug}">
+            <p class="eyebrow">Colony Label</p>
+            <h3>{label}</h3>
+            <div class="group-meta">
+                <div><span>Rooms</span><strong class="mono">{room_count}</strong></div>
+                <div><span>Active Ants</span><strong class="mono">{active_chat_ants}</strong></div>
+                <div><span>Messages</span><strong class="mono">{message_count}</strong></div>
+            </div>
+        </a>
+"#,
+                        slug = colony_slug(&row.room_name),
+                        label = row.room_name,
+                        room_count = format_integer(row.room_count),
+                        active_chat_ants = format_integer(row.active_chat_ants),
+                        message_count = format_integer(row.message_count),
+                    )
+                }),
+        );
+
+        let group_cards_html = group_cards.join("");
+
+        format!(
+            r#"
+<section class="card section-surface">
+    <div class="section-head">
+        <div>
+            <p class="eyebrow">Investor Snapshot</p>
+            <h2>Supply, Halving, and Worker Economics</h2>
+        </div>
+        <span class="muted">Live production metrics tied to accumulated ANTS, verified worker activity, and the total-session halving schedule.</span>
+    </div>
+    <div class="progress-shell">
+        <div class="progress-head">
+            <strong>Next halving readiness</strong>
+            <span>{progress}% of the active interval completed</span>
+        </div>
+        <div class="progress-track"><span style="width: {progress_width};"></span></div>
+    </div>
+    <div class="details details-strong signal-grid">
+        <div>
+            <span>Total ANET Claimed</span>
+            <strong class="mono">{claimed_anet} ANET</strong>
+        </div>
+        <div>
+            <span>Current Reward / Session</span>
+            <strong class="mono">{current_reward} ANET</strong>
+        </div>
+        <div>
+            <span>Next Reward / Session</span>
+            <strong class="mono">{next_reward} ANET</strong>
+        </div>
+        <div>
+            <span>Registered Accounts</span>
+            <strong class="mono">{registered_accounts}</strong>
+        </div>
+        <div>
+            <span>Total Work Sessions</span>
+            <strong class="mono">{total_sessions}</strong>
+        </div>
+        <div>
+            <span>Converted Workers</span>
+            <strong class="mono">{converted_workers}</strong>
+        </div>
+        <div>
+            <span>Mining Status</span>
+            <strong>{mining_status}</strong>
+        </div>
+    </div>
+</section>
+<section class="grid grid-two">
+    <article class="card section-surface">
+        <div class="section-head">
+            <div>
+                <p class="eyebrow">Worldwide Reach</p>
+                <h2>Top Worker Regions</h2>
+            </div>
+            <span class="muted">Verified worker ants ranked by active country footprint.</span>
+        </div>
+        <div class="country-list">{country_rows_html}</div>
+    </article>
+    <article class="card section-surface">
+        <div class="section-head">
+            <div>
+                <p class="eyebrow">Colony Chat</p>
+                <h2>Group Label Adoption</h2>
+            </div>
+            <span class="muted">Live count of how many ants are using each in-app colony group label. Click a colony card for its dedicated drilldown.</span>
+        </div>
+        <div class="group-grid">{group_cards_html}</div>
+    </article>
+</section>
+"#,
+            progress = format_percent(metrics.next_halving_progress),
+            progress_width = format_percent(metrics.next_halving_progress),
+            claimed_anet = state::format_anet_fixed(metrics.total_anet_claimed_ants),
+            current_reward = state::format_anet_fixed(metrics.current_reward_per_session_ants),
+            next_reward = state::format_anet_fixed(metrics.next_reward_per_session_ants),
+            registered_accounts = format_integer(metrics.total_registered_accounts),
+            total_sessions = format_integer(metrics.total_sessions),
+            converted_workers = format_integer(metrics.total_converted_users),
+            mining_status = if metrics.is_mining_active {
+                "Mining Active"
+            } else {
+                "Mining Paused"
+            },
+            country_rows_html = country_rows_html,
+            group_cards_html = group_cards_html,
+        )
+    } else {
+        r#"
+<section class="card section-surface">
+    <div class="section-head">
+        <div>
+            <p class="eyebrow">Investor Snapshot</p>
+            <h2>Extended production metrics are temporarily unavailable</h2>
+        </div>
+        <span class="muted">The explorer is live, but the additional Web2 worker analytics source is not currently reachable from this node.</span>
+    </div>
+</section>
+"#
+        .to_owned()
+    };
+
+    let body = format!(
+        r#"
+<section class="hero hero-grid">
+    <div class="hero-copy">
+        <p class="eyebrow">ANET Ant Colony</p>
+        <h1>Colony Intelligence Dashboard</h1>
+        <p class="hero-sub muted">A detailed production view for investors and operators, combining activated Layer 1 supply, accumulated worker output, halving readiness, global worker reach, and live colony-group adoption.</p>
+        <div class="hero-tags">
+            <span class="pill">Genesis Activation</span>
+            <span class="pill">TPoW Consensus</span>
+            <span class="pill">Investor Metrics</span>
+            <span class="pill">Colony Chat Signals</span>
+        </div>
+    </div>
+    <div class="hero-panel card">
+        <div class="detail-kicker">Colony Status</div>
+        <div class="hero-stat mono break-anywhere">{chain_id}</div>
+        <div class="hero-meta-grid">
+            {hero_metrics_html}
+        </div>
+    </div>
+</section>
+<section class="grid grid-metrics">
+    {investor_cards_html}
+</section>
+{executive_panel_html}
+{strategic_sections_html}
+<section class="card section-surface">
+    <div class="section-head"><div><p class="eyebrow">Ant Ledger</p><h2>Latest Blocks</h2></div><a class="action-ghost" href="/explorer/blocks">View all</a></div>
+    <div class="list">{blocks_html}</div>
+</section>
+<section class="card section-surface">
+    <div class="section-head"><div><p class="eyebrow">Worker Transfer</p><h2>Transfer</h2></div><span class="muted">Submit an ANT-denominated transfer to the mempool for inclusion in the next worker epoch block.</span></div>
+    <form id="tx-form" class="tx-form">
+        <label><span>From Wallet</span><input id="tx-from" placeholder="ANET..." required /></label>
+        <label><span>To Wallet</span><input id="tx-to" placeholder="ANET..." required /></label>
+        <label><span>Amount (ANTS)</span><input id="tx-amount" type="number" min="1" step="1" placeholder="4882812" required /></label>
+        <label><span>Fee (ANTS)</span><input id="tx-fee" type="number" min="0" step="1" value="0" required /></label>
+        <label><span>Sender Seed Phrase</span><input id="tx-seed" type="password" placeholder="12-word wallet seed" required /></label>
+        <button type="submit">Queue Transaction</button>
+    </form>
+    <div id="tx-result" class="tx-result muted">Transactions remain in the mempool until the next TPoW block is created. This explorer currently uses seed-based sender authorization for testnet compatibility with existing ANET wallets.</div>
+</section>
+<script>
+    const countdownNode = document.getElementById('countdown');
+    let remaining = Number(countdownNode?.dataset.seconds || 0);
+    const tick = () => {{
+        const hours = String(Math.floor(remaining / 3600)).padStart(2, '0');
+        const minutes = String(Math.floor((remaining % 3600) / 60)).padStart(2, '0');
+        const seconds = String(remaining % 60).padStart(2, '0');
+        if (countdownNode) countdownNode.textContent = `${{hours}}:${{minutes}}:${{seconds}}`;
+        if (remaining > 0) remaining -= 1;
+    }};
+    tick();
+    setInterval(tick, 1000);
+
+    const params = new URLSearchParams(window.location.search);
+    const fromInput = document.getElementById('tx-from');
+    const toInput = document.getElementById('tx-to');
+    const amountInput = document.getElementById('tx-amount');
+    const feeInput = document.getElementById('tx-fee');
+    const seedInput = document.getElementById('tx-seed');
+    if (params.get('from')) fromInput.value = params.get('from');
+    if (params.get('to')) toInput.value = params.get('to');
+    if (params.get('amount_ants')) amountInput.value = params.get('amount_ants');
+    if (params.get('fee_ants')) feeInput.value = params.get('fee_ants');
+
+    const txForm = document.getElementById('tx-form');
+    const txResult = document.getElementById('tx-result');
+    txForm?.addEventListener('submit', async (event) => {{
+        event.preventDefault();
+        txResult.textContent = 'Submitting transfer to the colony mempool...';
+        txResult.className = 'tx-result muted';
+
+        try {{
+            const response = await fetch('/transactions', {{
+                method: 'POST',
+                headers: {{ 'Content-Type': 'application/json' }},
+                body: JSON.stringify({{
+                    from: fromInput.value.trim(),
+                    to: toInput.value.trim(),
+                    amount_ants: Number(amountInput.value || 0),
+                    fee_ants: Number(feeInput.value || 0),
+                    sender_seed: seedInput.value.trim()
+                }})
+            }});
+            const result = await response.json();
+            if (!response.ok) throw new Error(result.error || 'Transaction request failed');
+            txResult.innerHTML = `Queued transaction <strong>${{result.transaction_id}}</strong>.`;
+            txResult.className = 'tx-result ok';
+            seedInput.value = '';
+        }} catch (error) {{
+            txResult.textContent = error.message || 'Transaction request failed';
+            txResult.className = 'tx-result error';
+        }}
+    }});
+</script>
+"#,
+        chain_id = summary.chain_id,
+        hero_metrics_html = hero_metrics_html,
+        investor_cards_html = investor_cards_html,
+        executive_panel_html = executive_panel_html,
+        strategic_sections_html = strategic_sections_html,
+        blocks_html = blocks_html,
+    );
+
+    Html(layout("Explorer Dashboard", &body))
+}
+
+async fn explorer_colony(
+    Path(slug): Path<String>,
+    AxumState(context): AxumState<RpcContext>,
+) -> Result<Html<String>, (StatusCode, Json<ApiError>)> {
+    let summary = {
+        let state = context.state.read().await;
+        state.network_summary()
+    };
+
+    let client = db::connect().await.map_err(service_unavailable)?;
+    let metrics = db::load_dashboard_metrics(&client)
+        .await
+        .map_err(service_unavailable)?;
+
+    let selected_label = metrics
+        .group_usage
+        .iter()
+        .find(|row| colony_slug(&row.room_name) == slug)
+        .map(|row| row.room_name.clone())
+        .or_else(|| {
+            preferred_colony_labels()
+                .iter()
+                .find(|label| colony_slug(label) == slug)
+                .map(|label| (*label).to_owned())
+        })
+        .ok_or_else(|| not_found(format!("colony {slug} not found")))?;
+
+    let selected_usage = metrics
+        .group_usage
+        .iter()
+        .find(|row| row.room_name == selected_label)
+        .cloned()
+        .unwrap_or(db::ColonyGroupUsageRow {
+            room_name: selected_label.clone(),
+            room_count: 0,
+            active_chat_ants: 0,
+            message_count: 0,
+        });
+
+    let room_share = percentage(selected_usage.room_count, metrics.total_colony_rooms.max(1));
+    let participant_share = percentage(
+        selected_usage.active_chat_ants,
+        metrics.total_group_participants.max(1),
+    );
+    let message_share = percentage(selected_usage.message_count, metrics.total_group_messages.max(1));
+
+    let mut leaderboard_rows = metrics.group_usage.clone();
+    for label in preferred_colony_labels() {
+        if !leaderboard_rows.iter().any(|row| row.room_name == label) {
+            leaderboard_rows.push(db::ColonyGroupUsageRow {
+                room_name: label.to_owned(),
+                room_count: 0,
+                active_chat_ants: 0,
+                message_count: 0,
+            });
+        }
+    }
+    leaderboard_rows.sort_by(|left, right| {
+        right
+            .room_count
+            .cmp(&left.room_count)
+            .then(right.active_chat_ants.cmp(&left.active_chat_ants))
+            .then(left.room_name.cmp(&right.room_name))
+    });
+
+    let leaderboard_html = leaderboard_rows
+        .iter()
+        .map(|row| {
+            format!(
+                r#"
+        <a class="list-row" href="/explorer/colonies/{slug}"><span>{label}</span><span>{rooms} rooms</span><span>{ants} ants</span><span>{messages} messages</span></a>
+"#,
+                slug = colony_slug(&row.room_name),
+                label = row.room_name,
+                rooms = format_integer(row.room_count),
+                ants = format_integer(row.active_chat_ants),
+                messages = format_integer(row.message_count),
+            )
+        })
+        .collect::<Vec<_>>()
+        .join("");
+
+    let body = format!(
+        r#"
+<section class="hero compact-hero colony-hero">
+    <p class="eyebrow">Colony Drilldown</p>
+    <h1>{label}</h1>
+    <p class="hero-sub muted">A focused analytics view for this colony label, covering room adoption, active chat participation, message flow, and its relative share of the global community layer.</p>
+    <div class="hero-tags">
+        <a class="pill pill-link" href="/explorer">Back To Overview</a>
+        <a class="pill pill-link" href="/stats/investor">Investor Metrics API</a>
+    </div>
+</section>
+<section class="grid grid-metrics colony-metrics-grid">
+    <article class="card stat-card-pro spotlight-card">
+        <div class="detail-kicker">Colony Rooms</div>
+        <p class="metric mono">{rooms}</p>
+        <p class="metric-note">This label accounts for {room_share} of all tracked colony rooms.</p>
+    </article>
+    <article class="card stat-card-pro spotlight-card">
+        <div class="detail-kicker">Active Chat Ants</div>
+        <p class="metric mono">{ants}</p>
+        <p class="metric-note">This colony represents {participant_share} of all ants participating in tracked group chat.</p>
+    </article>
+    <article class="card stat-card-pro spotlight-card">
+        <div class="detail-kicker">Message Flow</div>
+        <p class="metric mono">{messages}</p>
+        <p class="metric-note">This colony produced {message_share} of all tracked group messages.</p>
+    </article>
+    <article class="card stat-card-pro spotlight-card">
+        <div class="detail-kicker">Network Context</div>
+        <p class="metric mono">{countries}</p>
+        <p class="metric-note">Global worker reach spans {countries} countries, while the colony engine is currently on block {latest_block}.</p>
+    </article>
+</section>
+<section class="card section-surface">
+    <div class="section-head">
+        <div>
+            <p class="eyebrow">Colony Position</p>
+            <h2>Share Of Global Community Activity</h2>
+        </div>
+        <span class="muted">These progress lanes compare this colony label against the total community footprint currently indexed by the investor dashboard.</span>
+    </div>
+    <div class="executive-stack">
+        <div class="executive-meter">
+            <div class="executive-head"><strong>Room Share</strong><span>{room_share}</span></div>
+            <div class="progress-track executive-track"><span style="width: {room_share};"></span></div>
+        </div>
+        <div class="executive-meter">
+            <div class="executive-head"><strong>Participant Share</strong><span>{participant_share}</span></div>
+            <div class="progress-track executive-track"><span style="width: {participant_share};"></span></div>
+        </div>
+        <div class="executive-meter">
+            <div class="executive-head"><strong>Message Share</strong><span>{message_share}</span></div>
+            <div class="progress-track executive-track"><span style="width: {message_share};"></span></div>
+        </div>
+    </div>
+    <div class="details details-strong signal-grid">
+        <div><span>Accumulated Colony Work</span><strong class="mono">{accumulated_anet} ANET</strong></div>
+        <div><span>Sessions To Halving</span><strong class="mono">{sessions_left}</strong></div>
+        <div><span>Active Workers Now</span><strong class="mono">{active_miners}</strong></div>
+        <div><span>Epoch Ends</span><strong class="mono break-anywhere">{epoch_end}</strong></div>
+    </div>
+</section>
+<section class="card section-surface">
+    <div class="section-head">
+        <div>
+            <p class="eyebrow">Colony Rankboard</p>
+            <h2>All Colony Labels</h2>
+        </div>
+        <span class="muted">Jump between labels to inspect their current community footprint.</span>
+    </div>
+    <div class="list">{leaderboard_html}</div>
+</section>
+"#,
+        label = selected_label,
+        rooms = format_integer(selected_usage.room_count),
+        room_share = format_percent(room_share),
+        ants = format_integer(selected_usage.active_chat_ants),
+        participant_share = format_percent(participant_share),
+        messages = format_integer(selected_usage.message_count),
+        message_share = format_percent(message_share),
+        countries = format_integer(metrics.country_count),
+        latest_block = summary
+            .latest_block_height
+            .map(|height| format!("#{height}"))
+            .unwrap_or_else(|| "Pending".to_owned()),
+        accumulated_anet = state::format_anet_fixed(metrics.total_accumulated_ants),
+        sessions_left = format_integer(metrics.remaining_sessions_to_halving),
+        active_miners = format_integer(metrics.total_active_miners),
+        epoch_end = summary.current_epoch_end.to_rfc3339(),
+        leaderboard_html = leaderboard_html,
+    );
+
+    Ok(Html(layout(&format!("Colony {}", selected_label), &body)))
+}
+
+async fn explorer_blocks(AxumState(context): AxumState<RpcContext>) -> Html<String> {
+    let state = context.state.read().await;
+    let blocks = state.all_blocks();
+
+    let rows = if blocks.is_empty() {
+        "<p class=\"muted\">No blocks yet.</p>".to_owned()
+    } else {
+        blocks
+            .iter()
+            .rev()
+            .map(|block| {
+                format!(
+                    "<a class=\"list-row\" href=\"/explorer/blocks/{height}\"><span>Block #{height}</span><span>{start}</span><span>{tx_count} tx</span><span>{fees} ANTS</span></a>",
+                    height = block.block_height,
+                    start = block.epoch_start.to_rfc3339(),
+                    tx_count = block.transactions.len(),
+                    fees = block.total_fees_ants,
+                )
+            })
+            .collect::<Vec<_>>()
+            .join("")
+    };
+
+    Html(layout(
+        "Explorer Blocks",
+        &format!(
+            r#"
+<section class="hero compact-hero">
+    <p class="eyebrow">Ant Ledger</p>
+    <h1>Block Ledger</h1>
+    <p class="hero-sub muted">A complete colony ledger view with block timestamps, ant-fee totals, and worker settlement activity.</p>
+</section>
+<section class="card section-surface">
+    <div class="section-head"><div><p class="eyebrow">Ledger</p><h2>All Blocks</h2></div><a class="action-ghost" href="/explorer">Colony overview</a></div>
+    <div class="list">{rows}</div>
+</section>
+"#,
+            rows = rows,
+        ),
+    ))
+}
+
+async fn explorer_block(
+    Path(height): Path<u64>,
+    AxumState(context): AxumState<RpcContext>,
+) -> Result<Html<String>, (StatusCode, Json<ApiError>)> {
+    let state = context.state.read().await;
+    let block = state
+        .blocks
+        .iter()
+        .find(|block| block.block_height == height)
+        .cloned()
+        .ok_or_else(|| not_found(format!("block {height} not found")))?;
+
+    let transactions = if block.transactions.is_empty() {
+        "<p class=\"muted\">No transactions were included in this epoch.</p>".to_owned()
+    } else {
+        block
+            .transactions
+            .iter()
+            .map(|tx| {
+                format!(
+                    "<div class=\"tx-row\"><strong>{from}</strong><span>{amount} ANTS</span><strong>{to}</strong><span>Fee {fee} ANTS</span></div>",
+                    from = tx.from,
+                    amount = tx.amount_ants,
+                    to = tx.to,
+                    fee = tx.fee_ants,
+                )
+            })
+            .collect::<Vec<_>>()
+            .join("")
+    };
+
+    Ok(Html(layout(
+        &format!("Block #{}", block.block_height),
+        &format!(
+            r#"
+<section class="hero compact-hero">
+    <p class="eyebrow">Worker Block</p>
+    <h1>Block #{height}</h1>
+    <p class="hero-sub muted">This block records worker settlement, validator participation, and all confirmed ANT-denominated transfers included at this height.</p>
+</section>
+<section class="card section-surface">
+    <div class="section-head"><div><p class="eyebrow">Block Header</p><h2>Overview</h2></div><a class="action-ghost" href="/explorer/blocks">Back to ledger</a></div>
+    <div class="details details-strong">
+        <div><span>Hash</span><strong class="mono break-anywhere">{hash}</strong></div>
+        <div><span>Previous Hash</span><strong class="mono break-anywhere">{previous}</strong></div>
+        <div><span>Epoch Start</span><strong class="break-anywhere">{start}</strong></div>
+        <div><span>Epoch End</span><strong class="break-anywhere">{end}</strong></div>
+        <div><span>Total Fees</span><strong class="mono break-anywhere">{fees} ANTS</strong></div>
+        <div><span>Fee Per Miner</span><strong class="mono break-anywhere">{fee_per_miner} ANTS</strong></div>
+        <div><span>Worker Validators</span><strong class="mono">{miner_count}</strong></div>
+    </div>
+</section>
+<section class="card section-surface"><div class="section-head"><div><p class="eyebrow">Transfers</p><h2>Worker Transactions</h2></div></div>{transactions}</section>
+"#,
+            height = block.block_height,
+            hash = block.hash,
+            previous = block.previous_hash,
+            start = block.epoch_start.to_rfc3339(),
+            end = block.epoch_end.to_rfc3339(),
+            fees = block.total_fees_ants,
+            fee_per_miner = block.fee_per_miner,
+            miner_count = block.miners.len(),
+            transactions = transactions,
+        ),
+    )))
+}
+
+async fn explorer_account(
+    Path(address): Path<String>,
+    AxumState(context): AxumState<RpcContext>,
+) -> Result<Html<String>, (StatusCode, Json<ApiError>)> {
+    let onchain = {
+        let state = context.state.read().await;
+        state.account_view(&address)
+    };
+
+    let client = db::connect().await.map_err(service_unavailable)?;
+    let web2 = db::load_web2_account(&client, &address)
+        .await
+        .map_err(service_unavailable)?;
+
+    if onchain.is_none() && web2.is_none() {
+        return Err(not_found(format!("account {address} not found")));
+    }
+
+    let onchain_ants = onchain.as_ref().map(|account| account.ants_balance).unwrap_or(0);
+    let web2_ants = web2.as_ref().map(|account| account.ants_balance).unwrap_or(0);
+    let sessions = web2.as_ref().map(|account| account.sessions).unwrap_or(0);
+    let status = if onchain.is_some() { "ACTIVATED" } else { "NOT_ACTIVATED" };
+    let phase = if onchain.is_some() { "Activated" } else { "Colony Phase" };
+    let pending_label = if onchain.is_some() { "Activated" } else { "Pending Genesis" };
+    let eligible = web2
+        .as_ref()
+        .map(|account| yes_no(account.is_eligible))
+        .unwrap_or("No");
+
+    Ok(Html(layout(
+        &format!("Account {}", address),
+        &format!(
+            r#"
+<section class="hero compact-hero">
+    <p class="eyebrow">Worker Account</p>
+    <h1>Account Overview</h1>
+    <p class="hero-sub muted break-anywhere">{address}</p>
+</section>
+<section class="card section-surface">
+    <div class="section-head"><div><p class="eyebrow">Worker State</p><h2>Wallet: {address}</h2></div><span class="pill">{status}</span></div>
+    <div class="account-actions">
+        <a class="action-link" href="/explorer?from={address}">Send From Worker Wallet</a>
+        <a class="action-ghost" href="/account/full/{address}">Worker JSON View</a>
+    </div>
+    <div class="balance-stack">
+        <div class="balance-card">
+            <span>On-Chain Balance</span>
+            <strong class="mono break-anywhere">{onchain_anet} ANET</strong>
+        </div>
+        <div class="balance-card highlight">
+            <span>Ant Work Ledger</span>
+            <strong class="mono break-anywhere">{web2_anet} ANET ({pending_label})</strong>
+        </div>
+    </div>
+    <div class="details details-strong">
+        <div><span>Work Sessions</span><strong class="mono">{sessions}</strong></div>
+        <div><span>Phase</span><strong>{phase}</strong></div>
+        <div><span>Ledger State</span><strong>{status}</strong></div>
+        <div><span>Validator Eligible</span><strong>{eligible}</strong></div>
+    </div>
+</section>
+"#,
+            address = address,
+            onchain_anet = state::format_anet_fixed(onchain_ants),
+            web2_anet = state::format_anet_fixed(web2_ants),
+            pending_label = pending_label,
+            sessions = sessions,
+            phase = phase,
+            status = status,
+            eligible = eligible,
+        ),
+    )))
+}
+
+fn bad_request(error: impl ToString) -> (StatusCode, Json<ApiError>) {
+    (
+        StatusCode::BAD_REQUEST,
+        Json(ApiError {
+            error: error.to_string(),
+        }),
+    )
+}
+
+fn not_found(message: String) -> (StatusCode, Json<ApiError>) {
+    (StatusCode::NOT_FOUND, Json(ApiError { error: message }))
+}
+
+fn service_unavailable(error: impl ToString) -> (StatusCode, Json<ApiError>) {
+    (
+        StatusCode::SERVICE_UNAVAILABLE,
+        Json(ApiError {
+            error: error.to_string(),
+        }),
+    )
+}
+
+fn layout(title: &str, body: &str) -> String {
+    format!(
+        "<!DOCTYPE html>
+<html lang=\"en\">
+<head>
+    <meta charset=\"utf-8\" />
+    <meta name=\"viewport\" content=\"width=device-width, initial-scale=1\" />
+    <title>{title}</title>
+    <link rel=\"preconnect\" href=\"https://fonts.googleapis.com\" />
+    <link rel=\"preconnect\" href=\"https://fonts.gstatic.com\" crossorigin />
+    <link href=\"https://fonts.googleapis.com/css2?family=Orbitron:wght@500;700;800&family=Space+Grotesk:wght@400;500;600;700&family=JetBrains+Mono:wght@400;500&display=swap\" rel=\"stylesheet\" />
+    <style>
+        :root {{
+            --bg: #050b12;
+            --bg-2: #091725;
+            --panel: rgba(10, 24, 39, 0.86);
+            --panel-strong: rgba(7, 17, 29, 0.96);
+            --line: rgba(88, 197, 255, 0.16);
+            --line-strong: rgba(88, 197, 255, 0.32);
+            --text: #eff6ff;
+            --muted: #9eb2c9;
+            --accent: #58c5ff;
+            --accent-2: #22e7b8;
+            --accent-3: #f59e0b;
+            --shadow: 0 24px 80px rgba(0, 0, 0, 0.4);
+        }}
+        * {{ box-sizing: border-box; }}
+        html {{ scroll-behavior: smooth; }}
+        body {{ margin: 0; font-family: 'Space Grotesk', sans-serif; background: linear-gradient(180deg, #07101a 0%, var(--bg) 100%); color: var(--text); overflow-x: hidden; }}
+        a {{ color: var(--text); text-decoration: none; }}
+        .bg-orb, .bg-orb-two, .bg-grid {{ position: fixed; inset: 0; pointer-events: none; z-index: 0; }}
+        .bg-orb {{ background: radial-gradient(circle at 18% 12%, rgba(34,231,184,0.13), transparent 24%), radial-gradient(circle at 82% 18%, rgba(88,197,255,0.16), transparent 28%); filter: blur(4px); animation: drift 18s ease-in-out infinite alternate; }}
+        .bg-orb-two {{ background: radial-gradient(circle at 50% 80%, rgba(167,139,250,0.09), transparent 24%), radial-gradient(circle at 30% 60%, rgba(88,197,255,0.08), transparent 22%); animation: drift-reverse 24s ease-in-out infinite alternate; }}
+        .bg-grid {{ background-image: linear-gradient(rgba(88,197,255,0.05) 1px, transparent 1px), linear-gradient(90deg, rgba(88,197,255,0.05) 1px, transparent 1px); background-size: 44px 44px; mask-image: linear-gradient(180deg, rgba(0,0,0,.55), transparent 90%); opacity: 0.36; }}
+        .viewport {{ max-width: 1380px; margin: 0 auto; padding: 22px 18px 80px; position: relative; z-index: 1; display: grid; grid-template-columns: 290px minmax(0, 1fr); gap: 20px; align-items: start; }}
+        .sidebar {{ position: sticky; top: 18px; min-height: calc(100vh - 36px); padding: 22px 18px; border-radius: 26px; border: 1px solid var(--line); background: rgba(4, 10, 18, 0.76); backdrop-filter: blur(18px); box-shadow: var(--shadow); }}
+        .brand-mark {{ width: 54px; height: 54px; border-radius: 18px; display: grid; place-items: center; background: linear-gradient(145deg, rgba(34,231,184,0.14), rgba(88,197,255,0.16)); border: 1px solid var(--line-strong); color: var(--accent); font-family: 'Orbitron', sans-serif; font-size: 1.15rem; font-weight: 800; }}
+        .brand-stack {{ display: flex; gap: 14px; align-items: center; margin-bottom: 24px; }}
+        .brand-copy strong {{ display: block; font-family: 'Orbitron', sans-serif; color: #fff; letter-spacing: 0.08em; font-size: 1rem; }}
+        .brand-copy span {{ display: block; margin-top: 4px; color: var(--muted); font-size: 0.88rem; }}
+        .sidebar-section {{ margin-top: 18px; }}
+        .sidebar-label {{ margin: 0 0 10px; color: var(--muted); font-size: 10px; font-weight: 700; letter-spacing: 0.14em; text-transform: uppercase; }}
+        .sidebar-nav {{ display: grid; gap: 10px; }}
+        .sidebar-link {{ display: flex; align-items: center; justify-content: space-between; gap: 10px; padding: 12px 14px; border-radius: 16px; border: 1px solid var(--line); background: rgba(255,255,255,0.03); color: var(--text); font-weight: 600; transition: transform .18s ease, border-color .18s ease, background .18s ease; }}
+        .sidebar-link:hover {{ transform: translateY(-1px); border-color: var(--line-strong); background: rgba(88,197,255,0.06); }}
+        .sidebar-link.active {{ border-color: rgba(34,231,184,0.38); background: linear-gradient(135deg, rgba(34,231,184,0.10), rgba(88,197,255,0.08)); }}
+        .sidebar-link span:last-child {{ color: var(--accent); font-size: 0.8rem; text-transform: uppercase; letter-spacing: 0.08em; }}
+        .sidebar-link.active span:last-child {{ color: var(--accent-2); }}
+        .sidebar-note {{ padding: 14px; border-radius: 18px; border: 1px solid var(--line); background: rgba(88,197,255,0.05); color: var(--muted); font-size: 0.92rem; line-height: 1.65; }}
+        .sidebar-note strong {{ display: block; margin-bottom: 6px; color: #fff; font-family: 'Orbitron', sans-serif; font-size: 0.92rem; letter-spacing: 0.05em; }}
+        .shell {{ min-width: 0; }}
+        .nav {{ display: flex; gap: 12px; flex-wrap: wrap; margin-bottom: 20px; padding: 14px 16px; border-radius: 20px; border: 1px solid var(--line); background: rgba(4, 10, 18, 0.72); backdrop-filter: blur(16px); box-shadow: var(--shadow); font-size: 13px; text-transform: uppercase; letter-spacing: 0.08em; }}
+        .nav a {{ padding: 10px 14px; border: 1px solid var(--line); border-radius: 999px; background: rgba(255,255,255,0.04); color: var(--accent); font-weight: 700; transition: border-color .18s ease, background .18s ease, color .18s ease; }}
+        .nav a.active {{ border-color: rgba(34,231,184,0.38); background: rgba(34,231,184,0.12); color: var(--accent-2); }}
+        .hero, .card {{ background: var(--panel); border: 1px solid var(--line); border-radius: 24px; padding: 24px; box-shadow: var(--shadow); margin-bottom: 20px; backdrop-filter: blur(18px); }}
+        .hero-grid {{ display: grid; grid-template-columns: minmax(0, 1.3fr) minmax(320px, 0.7fr); gap: 18px; align-items: stretch; }}
+        .compact-hero {{ padding: 28px 24px; }}
+        .hero-copy {{ display: flex; flex-direction: column; gap: 14px; justify-content: center; }}
+        .hero-panel {{ margin-bottom: 0; background: var(--panel-strong); }}
+        .hero h1 {{ margin: 0; font-family: 'Orbitron', sans-serif; font-size: clamp(2.1rem, 5vw, 4rem); line-height: 1.05; letter-spacing: 0.04em; color: #fff; background: linear-gradient(135deg, #ffffff 22%, var(--accent) 68%, var(--accent-2) 100%); -webkit-background-clip: text; -webkit-text-fill-color: transparent; background-clip: text; }}
+        .hero-sub {{ font-size: 1rem; max-width: 60ch; line-height: 1.7; margin: 0; }}
+        .hero-tags {{ display: flex; flex-wrap: wrap; gap: 10px; }}
+        .pill {{ display: inline-flex; align-items: center; gap: 8px; padding: 8px 12px; border-radius: 999px; border: 1px solid var(--line-strong); background: rgba(88,197,255,0.08); color: var(--accent); font-size: 12px; font-weight: 700; text-transform: uppercase; letter-spacing: 0.08em; }}
+        .hero-stat {{ font-family: 'Orbitron', sans-serif; font-size: clamp(1.2rem, 3vw, 2rem); color: #fff; margin: 8px 0 18px; }}
+        .hero-meta-grid {{ display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 14px; }}
+        .hero-meta-grid div, .details div, .balance-card {{ min-width: 0; }}
+        .hero-meta-grid span, .details span, .balance-card span, .detail-kicker {{ display: block; color: var(--muted); font-size: 11px; letter-spacing: 0.12em; text-transform: uppercase; margin-bottom: 8px; font-weight: 700; }}
+        .hero-meta-grid strong {{ display: block; color: var(--text); font-size: 0.96rem; line-height: 1.55; overflow-wrap: anywhere; }}
+        .grid {{ display: grid; grid-template-columns: repeat(auto-fit, minmax(240px, 1fr)); gap: 16px; margin-bottom: 20px; }}
+        .grid-metrics {{ align-items: stretch; }}
+        .grid-two {{ grid-template-columns: repeat(auto-fit, minmax(320px, 1fr)); }}
+        .stat-card-pro {{ display: flex; flex-direction: column; justify-content: space-between; min-height: 220px; }}
+        .spotlight-card {{ background: linear-gradient(180deg, rgba(255,255,255,0.04), rgba(88,197,255,0.03)); animation: rise .55s ease both; }}
+        .executive-band {{ display: grid; grid-template-columns: minmax(0, 1.15fr) minmax(320px, 0.85fr); gap: 16px; margin-bottom: 20px; }}
+        .executive-card {{ margin-bottom: 0; background: linear-gradient(180deg, rgba(255,255,255,0.05), rgba(6,16,28,0.92)); animation: rise .65s ease both; }}
+        .executive-chart-card {{ background: linear-gradient(145deg, rgba(34,231,184,0.06), rgba(88,197,255,0.10)); }}
+        .executive-stack {{ display: grid; gap: 16px; margin-top: 18px; }}
+        .executive-meter {{ display: grid; gap: 10px; }}
+        .executive-head {{ display: flex; justify-content: space-between; align-items: center; gap: 12px; flex-wrap: wrap; }}
+        .executive-head strong {{ font-size: 0.96rem; letter-spacing: 0.03em; }}
+        .executive-head span {{ color: var(--accent-2); font-family: 'JetBrains Mono', monospace; }}
+        .executive-track {{ height: 12px; }}
+        .executive-grid {{ display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 14px; margin: 20px 0; }}
+        .executive-grid div {{ padding: 16px; border: 1px solid var(--line); border-radius: 18px; background: rgba(255,255,255,0.04); }}
+        .executive-grid span {{ display: block; color: var(--muted); font-size: 11px; letter-spacing: 0.12em; text-transform: uppercase; margin-bottom: 8px; font-weight: 700; }}
+        .executive-grid strong {{ display: block; font-size: 1.3rem; color: #fff; }}
+        .executive-tags {{ margin-top: 8px; }}
+        .pill-link {{ transition: transform .18s ease, border-color .18s ease, background .18s ease; }}
+        .pill-link:hover {{ transform: translateY(-1px); border-color: rgba(34,231,184,0.38); background: rgba(34,231,184,0.12); color: var(--accent-2); }}
+        .metric {{ font-family: 'Orbitron', sans-serif; font-size: clamp(1.75rem, 4vw, 3rem); line-height: 1.05; margin: 10px 0 10px; color: #fff; overflow-wrap: anywhere; word-break: break-word; }}
+        .metric-note {{ color: var(--muted); font-size: 0.95rem; line-height: 1.6; margin: 0; overflow-wrap: anywhere; }}
+        .eyebrow {{ margin: 0 0 10px; color: var(--accent-2); text-transform: uppercase; letter-spacing: 0.12em; font-size: 11px; font-weight: 700; }}
+        .muted {{ color: var(--muted); }}
+        .section-surface {{ background: rgba(7, 17, 29, 0.92); }}
+        .section-head {{ display: flex; align-items: flex-start; justify-content: space-between; gap: 16px; margin-bottom: 18px; flex-wrap: wrap; }}
+        .section-head h2 {{ margin: 0; font-family: 'Orbitron', sans-serif; font-size: clamp(1.1rem, 2.2vw, 1.55rem); letter-spacing: 0.05em; color: #fff; }}
+        .list {{ display: grid; gap: 10px; }}
+        .list-row, .tx-row {{ display: grid; grid-template-columns: minmax(0, 1.1fr) minmax(120px, 0.9fr) minmax(100px, 0.6fr) minmax(120px, 0.8fr); gap: 12px; padding: 16px 18px; border-radius: 18px; border: 1px solid var(--line); background: rgba(255,255,255,0.03); transition: transform .18s ease, border-color .18s ease, background .18s ease; min-width: 0; }}
+        .list-row:hover, .tx-row:hover {{ transform: translateY(-1px); border-color: var(--line-strong); background: rgba(88,197,255,0.06); }}
+        .list-row span, .tx-row span, .list-row strong, .tx-row strong {{ min-width: 0; overflow-wrap: anywhere; word-break: break-word; }}
+        .details {{ display: grid; grid-template-columns: repeat(auto-fit, minmax(220px, 1fr)); gap: 14px; }}
+        .signal-grid {{ margin-top: 18px; }}
+        .details-strong div, .balance-card {{ padding: 18px; border: 1px solid var(--line); border-radius: 18px; background: rgba(255,255,255,0.04); box-shadow: inset 0 1px 0 rgba(255,255,255,0.04); }}
+        .details strong, .balance-card strong {{ display: block; color: #fff; font-size: clamp(1rem, 2.2vw, 1.5rem); line-height: 1.35; overflow-wrap: anywhere; word-break: break-word; }}
+        .progress-shell {{ padding: 18px; border: 1px solid var(--line); border-radius: 18px; background: rgba(255,255,255,0.03); }}
+        .progress-head {{ display: flex; align-items: center; justify-content: space-between; gap: 12px; flex-wrap: wrap; margin-bottom: 12px; }}
+        .progress-head strong {{ font-family: 'Orbitron', sans-serif; letter-spacing: 0.05em; }}
+        .progress-head span {{ color: var(--muted); font-size: 0.95rem; }}
+        .progress-track {{ width: 100%; height: 10px; border-radius: 999px; background: rgba(255,255,255,0.06); overflow: hidden; border: 1px solid var(--line); }}
+        .progress-track span {{ display: block; height: 100%; border-radius: 999px; background: linear-gradient(90deg, var(--accent-2), var(--accent)); box-shadow: 0 0 24px rgba(88,197,255,0.32); }}
+        .country-list {{ display: grid; gap: 14px; }}
+        .country-row {{ display: grid; gap: 10px; padding: 16px 18px; border-radius: 18px; border: 1px solid var(--line); background: rgba(255,255,255,0.03); }}
+        .country-meta {{ display: flex; align-items: center; justify-content: space-between; gap: 14px; flex-wrap: wrap; }}
+        .country-meta strong {{ font-size: 1rem; }}
+        .country-meta span {{ color: var(--muted); }}
+        .country-bar {{ height: 10px; border-radius: 999px; overflow: hidden; background: rgba(255,255,255,0.06); border: 1px solid var(--line); }}
+        .country-bar span {{ display: block; height: 100%; border-radius: 999px; background: linear-gradient(90deg, rgba(34,231,184,0.9), rgba(88,197,255,0.95)); }}
+        .group-grid {{ display: grid; grid-template-columns: repeat(auto-fit, minmax(220px, 1fr)); gap: 14px; }}
+        .group-card {{ padding: 18px; border-radius: 18px; border: 1px solid var(--line); background: rgba(255,255,255,0.03); }}
+        .link-card {{ transition: transform .18s ease, border-color .18s ease, background .18s ease; }}
+        .link-card:hover {{ transform: translateY(-1px); border-color: rgba(34,231,184,0.38); background: rgba(34,231,184,0.08); }}
+        .group-card h3 {{ margin: 0 0 14px; font-family: 'Orbitron', sans-serif; font-size: 1.1rem; letter-spacing: 0.04em; }}
+        .group-meta {{ display: grid; gap: 12px; }}
+        .group-meta div {{ padding-top: 12px; border-top: 1px solid rgba(88, 197, 255, 0.12); }}
+        .group-meta span {{ display: block; color: var(--muted); font-size: 11px; letter-spacing: 0.12em; text-transform: uppercase; margin-bottom: 6px; font-weight: 700; }}
+        .group-meta strong {{ display: block; color: #fff; font-size: 1.15rem; }}
+        .colony-hero {{ background: linear-gradient(145deg, rgba(34,231,184,0.06), rgba(88,197,255,0.12)); }}
+        .colony-metrics-grid .spotlight-card {{ min-height: 200px; }}
+        .balance-stack {{ display: grid; grid-template-columns: repeat(auto-fit, minmax(280px, 1fr)); gap: 16px; margin: 24px 0; }}
+        .highlight {{ background: linear-gradient(180deg, rgba(34,231,184,0.08), rgba(88,197,255,0.04)); border-color: rgba(34,231,184,0.22); }}
+        .tx-form {{ display: grid; grid-template-columns: repeat(auto-fit, minmax(220px, 1fr)); gap: 14px; }}
+        .tx-form label {{ display: grid; gap: 8px; font-size: 12px; letter-spacing: 0.08em; text-transform: uppercase; color: var(--muted); min-width: 0; }}
+        .tx-form input {{ width: 100%; border: 1px solid var(--line); border-radius: 14px; background: rgba(4,10,18,0.86); color: var(--text); padding: 14px 14px; font: inherit; min-width: 0; }}
+        .tx-form input:focus {{ outline: none; border-color: var(--line-strong); box-shadow: 0 0 0 3px rgba(88,197,255,0.12); }}
+        .tx-form button, .action-link, .action-ghost {{ border: 1px solid var(--line); border-radius: 14px; padding: 12px 16px; font: inherit; cursor: pointer; text-align: center; min-height: 48px; font-weight: 700; }}
+        .tx-form button, .action-link {{ background: linear-gradient(135deg, var(--accent-2), var(--accent)); color: #051019; box-shadow: 0 12px 30px rgba(88,197,255,0.18); }}
+        .action-ghost {{ display: inline-flex; align-items: center; justify-content: center; background: rgba(255,255,255,0.04); color: var(--text); }}
+        .tx-result {{ margin-top: 16px; padding: 14px 16px; border-radius: 16px; border: 1px solid var(--line); background: rgba(255,255,255,0.04); overflow-wrap: anywhere; }}
+        .tx-result.ok {{ border-color: rgba(34,231,184,0.38); background: rgba(34,231,184,0.08); color: #bff7e9; }}
+        .tx-result.error {{ border-color: rgba(248,113,113,0.32); background: rgba(248,113,113,0.08); color: #ffd8d8; }}
+        .account-actions {{ display: flex; gap: 12px; flex-wrap: wrap; margin: 16px 0; }}
+        .mono {{ font-family: 'JetBrains Mono', monospace; letter-spacing: -0.01em; }}
+        .break-anywhere {{ overflow-wrap: anywhere; word-break: break-word; }}
+        @keyframes rise {{ from {{ opacity: 0; transform: translateY(14px); }} to {{ opacity: 1; transform: translateY(0); }} }}
+        @keyframes drift {{ from {{ transform: translate3d(0, 0, 0) scale(1); }} to {{ transform: translate3d(1.5%, -1.5%, 0) scale(1.04); }} }}
+        @keyframes drift-reverse {{ from {{ transform: translate3d(0, 0, 0) scale(1); }} to {{ transform: translate3d(-1.8%, 1.2%, 0) scale(1.05); }} }}
+        @media (max-width: 1040px) {{
+            .viewport {{ grid-template-columns: 1fr; }}
+            .sidebar {{ position: relative; top: auto; min-height: auto; }}
+            .executive-band {{ grid-template-columns: 1fr; }}
+        }}
+        @media (max-width: 720px) {{
+            .viewport {{ padding: 14px 12px 42px; gap: 14px; }}
+            .nav {{ padding: 12px; }}
+            .hero, .card {{ padding: 18px; border-radius: 20px; }}
+            .hero-grid {{ grid-template-columns: 1fr; }}
+            .hero-meta-grid {{ grid-template-columns: 1fr; }}
+            .executive-grid {{ grid-template-columns: 1fr; }}
+            .list-row, .tx-row {{ grid-template-columns: 1fr; }}
+            .metric, .balance-card strong {{ font-size: clamp(1.35rem, 8vw, 2rem); }}
+            .account-actions {{ flex-direction: column; }}
+        }}
+    </style>
+</head>
+<body>
+    <div class=\"bg-orb\"></div>
+    <div class=\"bg-orb-two\"></div>
+    <div class=\"bg-grid\"></div>
+    <div class=\"viewport\">
+        <aside class=\"sidebar\">
+            <div class=\"brand-stack\">
+                <div class=\"brand-mark\">AN</div>
+                <div class=\"brand-copy\">
+                    <strong>A-Network</strong>
+                    <span>Ant colony explorer</span>
+                </div>
+            </div>
+            <div class=\"sidebar-section\">
+                <p class=\"sidebar-label\">Navigation</p>
+                <div class=\"sidebar-nav\">
+                    <a class=\"sidebar-link {dashboard_sidebar_class}\" href=\"/explorer\"><span>Colony Overview</span><span>Live</span></a>
+                    <a class=\"sidebar-link {blocks_sidebar_class}\" href=\"/explorer/blocks\"><span>Ant Ledger</span><span>Chain</span></a>
+                    <a class=\"sidebar-link {api_sidebar_class}\" href=\"/blocks\"><span>Ledger API</span><span>JSON</span></a>
+                    <a class=\"sidebar-link {health_sidebar_class}\" href=\"/health\"><span>Colony Health</span><span>RPC</span></a>
+                </div>
+            </div>
+            <div class=\"sidebar-section\">
+                <p class=\"sidebar-label\">Overview</p>
+                <div class=\"sidebar-note\">
+                    <strong>ANET Layer 1</strong>
+                    This explorer tracks the Ant Ledger in real time, including worker balances, block formation, validator readiness, and ANT-denominated transaction fees.
+                </div>
+            </div>
+        </aside>
+        <main class=\"shell\">
+            <nav class=\"nav\">
+                <a class=\"{dashboard_nav_class}\" href=\"/explorer\">Overview</a>
+                <a class=\"{blocks_nav_class}\" href=\"/explorer/blocks\">Ant Ledger</a>
+                <a class=\"{api_nav_class}\" href=\"/blocks\">API</a>
+            </nav>
+            {body}
+        </main>
+    </div>
+</body>
+</html>",
+        title = title,
+        body = body,
+        dashboard_sidebar_class = nav_class(title == "Explorer Dashboard"),
+        blocks_sidebar_class = nav_class(title == "Explorer Blocks" || title.starts_with("Block #")),
+        api_sidebar_class = nav_class(false),
+        health_sidebar_class = nav_class(false),
+        dashboard_nav_class = nav_class(title == "Explorer Dashboard"),
+        blocks_nav_class = nav_class(title == "Explorer Blocks" || title.starts_with("Block #")),
+        api_nav_class = nav_class(false),
+    )
+}
+
+fn nav_class(active: bool) -> &'static str {
+    if active { "active" } else { "" }
+}
+
+fn seconds_to_countdown(seconds: i64) -> String {
+    let safe = seconds.max(0);
+    let hours = safe / 3600;
+    let minutes = (safe % 3600) / 60;
+    let seconds = safe % 60;
+    format!("{hours:02}:{minutes:02}:{seconds:02}")
+}
+
+fn yes_no(value: bool) -> &'static str {
+    if value { "Yes" } else { "No" }
+}
+
+fn format_integer(value: u64) -> String {
+    let digits = value.to_string();
+    let mut formatted = String::with_capacity(digits.len() + digits.len() / 3);
+
+    for (index, ch) in digits.chars().rev().enumerate() {
+        if index != 0 && index % 3 == 0 {
+            formatted.push(',');
+        }
+        formatted.push(ch);
+    }
+
+    formatted.chars().rev().collect()
+}
+
+fn format_percent(value: f64) -> String {
+    format!("{:.2}%", value.clamp(0.0, 100.0))
+}
+
+fn percentage(value: u64, total: u64) -> f64 {
+    if total == 0 {
+        0.0
+    } else {
+        (value as f64 / total as f64) * 100.0
+    }
+}
+
+fn colony_slug(label: &str) -> String {
+    let mut slug = String::new();
+    let mut previous_was_dash = false;
+
+    for ch in label.chars() {
+        if ch.is_ascii_alphanumeric() {
+            slug.push(ch.to_ascii_lowercase());
+            previous_was_dash = false;
+        } else if !previous_was_dash {
+            slug.push('-');
+            previous_was_dash = true;
+        }
+    }
+
+    slug.trim_matches('-').to_owned()
+}
+
+fn preferred_colony_labels() -> [&'static str; 7] {
+    [
+        "Worker Ants",
+        "Queen Ant",
+        "Nurse Ants",
+        "Farmer Ants",
+        "Builder Ants",
+        "Scout Ants",
+        "Soldier Ants",
+    ]
+}

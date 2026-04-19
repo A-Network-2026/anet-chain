@@ -1,0 +1,15 @@
+services:
+  - type: web
+    name: anet-testnet
+    env: rust
+    plan: starter
+    healthCheckPath: /health
+    buildCommand: cargo build --release
+    startCommand: ./target/release/anet-testnet --bootstrap --start-node
+    envVars:
+      - key: PORT
+        value: 8080
+      - key: RUST_LOG
+        value: info
+      - key: PGSSLMODE
+        value: require

@@ -1,0 +1,159 @@
+use anyhow::{anyhow, Result};
+use chrono::{DateTime, Utc};
+use ripemd::Ripemd160;
+use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
+
+const ANET_ADDRESS_PREFIX: &str = "ANET";
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct Transaction {
+    pub from: String,
+    pub to: String,
+    pub amount_ants: u64,
+    pub fee_ants: u64,
+    pub timestamp: DateTime<Utc>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct TransactionRequest {
+    pub from: String,
+    pub to: String,
+    pub amount_ants: u64,
+    pub fee_ants: u64,
+    pub sender_seed: String,
+}
+
+impl TransactionRequest {
+    pub fn into_transaction(self) -> Result<Transaction> {
+        let from = self.from.trim().to_uppercase();
+        let to = self.to.trim().to_uppercase();
+        let sender_seed = self.sender_seed.trim().to_owned();
+
+        if sender_seed.is_empty() {
+            return Err(anyhow!(
+                "sender seed is required for testnet transaction authorization"
+            ));
+        }
+
+        let derived_sender = derive_address_from_seed(&sender_seed);
+        if derived_sender != from {
+            return Err(anyhow!(
+                "sender seed does not match the supplied ANET wallet"
+            ));
+        }
+
+        let tx = Transaction {
+            from,
+            to,
+            amount_ants: self.amount_ants,
+            fee_ants: self.fee_ants,
+            timestamp: Utc::now(),
+        };
+        tx.validate()?;
+        Ok(tx)
+    }
+}
+
+impl Transaction {
+    pub fn validate(&self) -> Result<()> {
+        if self.from.is_empty() {
+            return Err(anyhow!("transaction sender is required"));
+        }
+
+        if self.to.is_empty() {
+            return Err(anyhow!("transaction recipient is required"));
+        }
+
+        if self.from == self.to {
+            return Err(anyhow!("transaction sender and recipient must differ"));
+        }
+
+        if self.amount_ants == 0 {
+            return Err(anyhow!("transaction amount must be greater than zero"));
+        }
+
+        if !is_valid_anet_wallet(&self.from) {
+            return Err(anyhow!("transaction sender must be a valid ANET wallet"));
+        }
+
+        if !is_valid_anet_wallet(&self.to) {
+            return Err(anyhow!("transaction recipient must be a valid ANET wallet"));
+        }
+
+        Ok(())
+    }
+
+    pub fn id(&self) -> Result<String> {
+        let payload = serde_json::to_vec(self)?;
+        let mut hasher = Sha256::new();
+        hasher.update(payload);
+        Ok(hex::encode(hasher.finalize()))
+    }
+
+    pub fn total_debit(&self) -> Result<u64> {
+        self.amount_ants
+            .checked_add(self.fee_ants)
+            .ok_or_else(|| anyhow!("transaction total debit overflowed"))
+    }
+}
+
+fn derive_address_from_seed(seed: &str) -> String {
+    let private_key = hash_hex(seed);
+    let public_key = hash_hex(&private_key);
+
+    let mut hasher = Ripemd160::new();
+    hasher.update(public_key.as_bytes());
+    let wallet_hash = hex::encode_upper(hasher.finalize());
+    format!("{ANET_ADDRESS_PREFIX}{}", &wallet_hash[..36])
+}
+
+fn hash_hex(input: &str) -> String {
+    let mut hasher = Sha256::new();
+    hasher.update(input.as_bytes());
+    hex::encode(hasher.finalize())
+}
+
+fn is_valid_anet_wallet(address: &str) -> bool {
+    address.len() == 40
+        && address.starts_with(ANET_ADDRESS_PREFIX)
+        && address[4..].bytes().all(|byte| byte.is_ascii_hexdigit())
+        && address[4..].bytes().all(|byte| !byte.is_ascii_lowercase())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{derive_address_from_seed, TransactionRequest};
+
+    #[test]
+    fn accepts_matching_seed_authorization() {
+        let seed = "apple banana cat dog earth fire gold house ice jungle king lemon";
+        let from = derive_address_from_seed(seed);
+        let request = TransactionRequest {
+            from,
+            to: "ANET1234567890ABCDEF1234567890ABCDEF1234".to_owned(),
+            amount_ants: 100,
+            fee_ants: 1,
+            sender_seed: seed.to_owned(),
+        };
+
+        let transaction = request.into_transaction().expect("transaction should validate");
+        assert_eq!(transaction.amount_ants, 100);
+    }
+
+    #[test]
+    fn rejects_mismatched_seed_authorization() {
+        let request = TransactionRequest {
+            from: "ANET1234567890ABCDEF1234567890ABCDEF1234".to_owned(),
+            to: "ANETFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFF".to_owned(),
+            amount_ants: 100,
+            fee_ants: 1,
+            sender_seed: "apple banana cat dog earth fire gold house ice jungle king lemon".to_owned(),
+        };
+
+        let error = request.into_transaction().expect_err("transaction should fail");
+        assert!(error
+            .to_string()
+            .contains("sender seed does not match the supplied ANET wallet"));
+    }
+}

@@ -1,0 +1,591 @@
+use std::env;
+
+use anyhow::{anyhow, Context, Result};
+use native_tls::TlsConnector;
+use postgres_native_tls::MakeTlsConnector;
+use serde::Serialize;
+use tokio_postgres::{Client, NoTls};
+
+use crate::activation::ANTS_PER_SESSION;
+
+#[derive(Debug, Clone)]
+pub struct MiningAccountRow {
+    pub wallet_address: String,
+    pub sessions: u64,
+}
+
+#[derive(Debug, Clone)]
+pub struct Web2AccountRow {
+    pub address: String,
+    pub sessions: u64,
+    pub ants_balance: u64,
+    pub is_eligible: bool,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct DashboardCountryRow {
+    pub country: String,
+    pub workers: u64,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct ColonyGroupUsageRow {
+    pub room_name: String,
+    pub room_count: u64,
+    pub active_chat_ants: u64,
+    pub message_count: u64,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct DashboardMetrics {
+    pub total_accumulated_ants: u64,
+    pub total_anet_claimed_ants: u64,
+    pub total_registered_accounts: u64,
+    pub total_real_miners: u64,
+    pub total_workers: u64,
+    pub users_online: u64,
+    pub total_active_miners: u64,
+    pub total_eligible_users: u64,
+    pub total_converted_users: u64,
+    pub total_sessions: u64,
+    pub is_mining_active: bool,
+    pub halving_stage: u64,
+    pub max_halving_stage: u64,
+    pub halving_interval: u64,
+    pub remaining_sessions_to_halving: u64,
+    pub next_halving_progress: f64,
+    pub current_reward_per_session_ants: u64,
+    pub next_reward_per_session_ants: u64,
+    pub country_count: u64,
+    pub top_countries: Vec<DashboardCountryRow>,
+    pub total_colony_rooms: u64,
+    pub total_group_participants: u64,
+    pub total_group_messages: u64,
+    pub group_usage: Vec<ColonyGroupUsageRow>,
+}
+
+const HALVING_INTERVAL: u64 = 500_000;
+const MAX_HALVING_STAGE: u64 = 3;
+
+#[derive(Debug, Clone, Copy)]
+struct LedgerCapabilities {
+    has_ant_balance: bool,
+    has_ants_balance: bool,
+    has_is_banned: bool,
+    has_is_deleted: bool,
+    has_is_flagged: bool,
+    has_migration_wallet_address: bool,
+    has_ms_is_flagged: bool,
+    has_successful_sessions: bool,
+    has_total_sessions: bool,
+}
+
+pub async fn connect() -> Result<Client> {
+    let connection_string = database_connection_string()?;
+    let disable_ssl = env::var("PGSSLMODE")
+        .unwrap_or_default()
+        .eq_ignore_ascii_case("disable");
+
+    if disable_ssl {
+        let (client, connection) = tokio_postgres::connect(&connection_string, NoTls)
+            .await
+            .context("failed to connect to PostgreSQL without TLS")?;
+
+        tokio::spawn(async move {
+            if let Err(error) = connection.await {
+                tracing::error!(?error, "postgres connection task exited");
+            }
+        });
+
+        return Ok(client);
+    }
+
+    let tls = TlsConnector::builder()
+        .danger_accept_invalid_certs(true)
+        .build()
+        .context("failed to create TLS connector")?;
+    let tls = MakeTlsConnector::new(tls);
+    let (client, connection) = tokio_postgres::connect(&connection_string, tls)
+        .await
+        .context("failed to connect to PostgreSQL with TLS")?;
+
+    tokio::spawn(async move {
+        if let Err(error) = connection.await {
+            tracing::error!(?error, "postgres connection task exited");
+        }
+    });
+
+    Ok(client)
+}
+
+pub async fn load_genesis_accounts(client: &Client) -> Result<Vec<MiningAccountRow>> {
+    let capabilities = ledger_capabilities(client).await?;
+    let query = build_ledger_query(
+        &capabilities,
+        r#"
+        SELECT
+            wallet_address,
+            effective_sessions AS sessions
+        FROM ledger
+        WHERE wallet_address IS NOT NULL
+          AND is_deleted = false
+          AND effective_sessions > 0
+        ORDER BY wallet_address ASC
+        "#,
+    );
+
+    let rows = client
+        .query(&query, &[])
+        .await
+        .context("failed to load Ant Ledger accounts for Genesis Activation")?;
+
+    Ok(rows
+        .into_iter()
+        .map(|row| MiningAccountRow {
+            wallet_address: row.get::<_, String>(0),
+            sessions: row.get::<_, i64>(1).max(0) as u64,
+        })
+        .collect())
+}
+
+pub async fn load_eligible_validators(client: &Client) -> Result<Vec<String>> {
+    let capabilities = ledger_capabilities(client).await?;
+    let query = build_ledger_query(
+        &capabilities,
+        r#"
+        SELECT wallet_address
+        FROM ledger
+        WHERE wallet_address IS NOT NULL
+          AND is_deleted = false
+          AND is_banned = false
+          AND is_flagged = false
+          AND effective_sessions > 0
+        ORDER BY wallet_address ASC
+        "#,
+    );
+
+    let rows = client
+        .query(&query, &[])
+        .await
+        .context("failed to load eligible validators")?;
+
+    Ok(rows.into_iter().map(|row| row.get::<_, String>(0)).collect())
+}
+
+pub async fn load_web2_account(client: &Client, address: &str) -> Result<Option<Web2AccountRow>> {
+    let capabilities = ledger_capabilities(client).await?;
+    let query = build_ledger_query(
+        &capabilities,
+        &format!(
+            r#"
+        SELECT
+            wallet_address,
+            effective_sessions AS sessions,
+            GREATEST(stored_ants_balance, effective_sessions * {ants_per_session}::bigint) AS ants_balance,
+            (is_deleted = false AND is_banned = false AND is_flagged = false AND effective_sessions > 0) AS is_eligible
+        FROM ledger
+        WHERE wallet_address = $1
+        "#,
+            ants_per_session = crate::activation::ANTS_PER_SESSION,
+        ),
+    );
+
+    let row = client
+        .query_opt(&query, &[&address])
+        .await
+        .with_context(|| format!("failed to load Ant Ledger account for {address}"))?;
+
+    Ok(row.map(|row| {
+        let sessions = row.get::<_, i64>(1).max(0) as u64;
+        let ants_balance = row.get::<_, i64>(2).max(0) as u64;
+        Web2AccountRow {
+            address: row.get::<_, String>(0),
+            sessions,
+            ants_balance,
+            is_eligible: row.get::<_, bool>(3),
+        }
+    }))
+}
+
+pub async fn load_dashboard_metrics(client: &Client) -> Result<DashboardMetrics> {
+    let user_stats = client
+        .query_one(
+            r#"
+            SELECT
+                COUNT(*) FILTER (
+                    WHERE COALESCE(email_verified, FALSE) = TRUE
+                      AND COALESCE(successful_sessions, 0) > 0
+                )::bigint AS total_workers,
+                COUNT(*) FILTER (
+                    WHERE COALESCE(email_verified, FALSE) = TRUE
+                      AND COALESCE(successful_sessions, 0) > 0
+                      AND COALESCE(last_seen_at, NOW() - INTERVAL '100 years') > NOW() - INTERVAL '5 minutes'
+                )::bigint AS users_online,
+                COUNT(*) FILTER (
+                    WHERE COALESCE(email_verified, FALSE) = TRUE
+                      AND COALESCE(is_mining, FALSE) = TRUE
+                      AND COALESCE(session_end_time, NOW() - INTERVAL '1 second') > NOW()
+                      AND COALESCE(last_mining_start, NOW() - INTERVAL '100 years') > NOW() - INTERVAL '8 hours'
+                )::bigint AS total_active_miners,
+                COUNT(*) FILTER (
+                    WHERE COALESCE(email_verified, FALSE) = TRUE
+                      AND COALESCE(successful_sessions, 0) >= 1000
+                )::bigint AS total_eligible_users,
+                COUNT(*) FILTER (
+                    WHERE COALESCE(email_verified, FALSE) = TRUE
+                      AND COALESCE(claimed_anet, 0) > 0
+                )::bigint AS total_converted_users,
+                COALESCE(
+                    SUM(
+                        CASE
+                            WHEN COALESCE(email_verified, FALSE) = TRUE THEN GREATEST(COALESCE(successful_sessions, 0), COALESCE(total_sessions, 0))
+                            ELSE 0
+                        END
+                    ),
+                    0
+                )::bigint AS total_sessions
+            FROM users
+            WHERE COALESCE(is_deleted, FALSE) = FALSE
+            "#,
+            &[],
+        )
+        .await
+        .context("failed to load worker dashboard totals")?;
+
+    let registered = client
+        .query_one("SELECT COUNT(*)::bigint AS total_registered FROM users", &[])
+        .await
+        .context("failed to load registered worker account total")?;
+
+    let real_miners = client
+        .query_one(
+            r#"
+            SELECT COUNT(DISTINCT user_id)::bigint AS total_real_miners
+            FROM mining_sessions
+            WHERE is_completed = TRUE
+              AND COALESCE(status, '') = 'completed'
+            "#,
+            &[],
+        )
+        .await
+        .context("failed to load real miner total")?;
+
+    let network_stats = client
+        .query_opt(
+            &format!(
+                r#"
+                SELECT
+                    COALESCE(total_mined_ants, 0)::bigint AS total_mined_ants,
+                    ROUND(COALESCE(total_anet_distributed, 0) * {ants_per_anet})::bigint AS total_anet_claimed_ants,
+                    COALESCE(is_mining_active, FALSE) AS is_mining_active
+                FROM network_stats
+                LIMIT 1
+                "#,
+                ants_per_anet = crate::activation::ANTS_PER_ANET,
+            ),
+            &[],
+        )
+        .await
+        .context("failed to load network stats")?;
+
+    let country_rows = client
+        .query(
+            r#"
+            SELECT
+                COALESCE(NULLIF(TRIM(country), ''), 'Unknown') AS country,
+                COUNT(*)::bigint AS workers
+            FROM users
+            WHERE COALESCE(is_deleted, FALSE) = FALSE
+              AND COALESCE(email_verified, FALSE) = TRUE
+              AND COALESCE(successful_sessions, 0) > 0
+            GROUP BY 1
+            ORDER BY workers DESC, country ASC
+            "#,
+            &[],
+        )
+        .await
+        .context("failed to load country distribution")?;
+
+    let mut top_countries = country_rows
+        .iter()
+        .take(6)
+        .map(|row| DashboardCountryRow {
+            country: row.get::<_, String>(0),
+            workers: row.get::<_, i64>(1).max(0) as u64,
+        })
+        .collect::<Vec<_>>();
+    top_countries.shrink_to_fit();
+
+    let (total_colony_rooms, total_group_participants, total_group_messages, group_usage) =
+        if table_exists(client, "referral_chat_rooms").await?
+            && table_exists(client, "referral_group_messages").await?
+        {
+            let overview = client
+                .query_one(
+                    r#"
+                    SELECT
+                        COUNT(DISTINCT r.room_key)::bigint AS total_colony_rooms,
+                        COUNT(DISTINCT m.user_id)::bigint AS total_group_participants,
+                        COUNT(m.id)::bigint AS total_group_messages
+                    FROM referral_chat_rooms r
+                    LEFT JOIN referral_group_messages m
+                        ON m.room_key = r.room_key
+                    "#,
+                    &[],
+                )
+                .await
+                .context("failed to load colony group overview")?;
+
+            let usage = client
+                .query(
+                    r#"
+                    SELECT
+                        COALESCE(NULLIF(TRIM(r.room_name), ''), 'Worker Ants') AS room_name,
+                        COUNT(DISTINCT r.room_key)::bigint AS room_count,
+                        COUNT(DISTINCT m.user_id)::bigint AS active_chat_ants,
+                        COUNT(m.id)::bigint AS message_count
+                    FROM referral_chat_rooms r
+                    LEFT JOIN referral_group_messages m
+                        ON m.room_key = r.room_key
+                    GROUP BY 1
+                    ORDER BY room_count DESC, active_chat_ants DESC, room_name ASC
+                    "#,
+                    &[],
+                )
+                .await
+                .context("failed to load colony group usage")?;
+
+            (
+                overview.get::<_, i64>(0).max(0) as u64,
+                overview.get::<_, i64>(1).max(0) as u64,
+                overview.get::<_, i64>(2).max(0) as u64,
+                usage
+                    .into_iter()
+                    .map(|row| ColonyGroupUsageRow {
+                        room_name: row.get::<_, String>(0),
+                        room_count: row.get::<_, i64>(1).max(0) as u64,
+                        active_chat_ants: row.get::<_, i64>(2).max(0) as u64,
+                        message_count: row.get::<_, i64>(3).max(0) as u64,
+                    })
+                    .collect::<Vec<_>>(),
+            )
+        } else {
+            (0, 0, 0, Vec::new())
+        };
+
+    let total_sessions = user_stats.get::<_, i64>(5).max(0) as u64;
+    let halving_stage = (total_sessions / HALVING_INTERVAL).min(MAX_HALVING_STAGE);
+    let progress_sessions = if halving_stage >= MAX_HALVING_STAGE {
+        HALVING_INTERVAL
+    } else {
+        total_sessions % HALVING_INTERVAL
+    };
+    let remaining_sessions_to_halving = if halving_stage >= MAX_HALVING_STAGE {
+        0
+    } else {
+        HALVING_INTERVAL.saturating_sub(progress_sessions)
+    };
+    let next_halving_progress = if halving_stage >= MAX_HALVING_STAGE {
+        100.0
+    } else {
+        ((progress_sessions as f64 / HALVING_INTERVAL as f64) * 100.0 * 100.0).round() / 100.0
+    };
+    let current_reward_per_session_ants = ANTS_PER_SESSION / 2_u64.pow(halving_stage as u32);
+    let next_reward_per_session_ants = ANTS_PER_SESSION
+        / 2_u64.pow((halving_stage.min(MAX_HALVING_STAGE.saturating_sub(1)) + 1) as u32);
+
+    let total_accumulated_ants = network_stats
+        .as_ref()
+        .map(|row| row.get::<_, i64>(0).max(0) as u64)
+        .unwrap_or(0);
+    let total_anet_claimed_ants = network_stats
+        .as_ref()
+        .map(|row| row.get::<_, i64>(1).max(0) as u64)
+        .unwrap_or(0);
+    let is_mining_active = network_stats
+        .as_ref()
+        .map(|row| row.get::<_, bool>(2))
+        .unwrap_or(false);
+
+    Ok(DashboardMetrics {
+        total_accumulated_ants,
+        total_anet_claimed_ants,
+        total_registered_accounts: registered.get::<_, i64>(0).max(0) as u64,
+        total_real_miners: real_miners.get::<_, i64>(0).max(0) as u64,
+        total_workers: user_stats.get::<_, i64>(0).max(0) as u64,
+        users_online: user_stats.get::<_, i64>(1).max(0) as u64,
+        total_active_miners: user_stats.get::<_, i64>(2).max(0) as u64,
+        total_eligible_users: user_stats.get::<_, i64>(3).max(0) as u64,
+        total_converted_users: user_stats.get::<_, i64>(4).max(0) as u64,
+        total_sessions,
+        is_mining_active,
+        halving_stage,
+        max_halving_stage: MAX_HALVING_STAGE,
+        halving_interval: HALVING_INTERVAL,
+        remaining_sessions_to_halving,
+        next_halving_progress,
+        current_reward_per_session_ants,
+        next_reward_per_session_ants,
+        country_count: country_rows.len() as u64,
+        top_countries,
+        total_colony_rooms,
+        total_group_participants,
+        total_group_messages,
+        group_usage,
+    })
+}
+
+async fn ledger_capabilities(client: &Client) -> Result<LedgerCapabilities> {
+    Ok(LedgerCapabilities {
+        has_ant_balance: table_has_column(client, "users", "ant_balance").await?,
+        has_ants_balance: table_has_column(client, "users", "ants_balance").await?,
+        has_is_banned: table_has_column(client, "users", "is_banned").await?,
+        has_is_deleted: table_has_column(client, "users", "is_deleted").await?,
+        has_is_flagged: table_has_column(client, "users", "is_flagged").await?,
+        has_migration_wallet_address: table_has_column(client, "users", "migration_wallet_address").await?,
+        has_ms_is_flagged: table_has_column(client, "mining_sessions", "is_flagged").await?,
+        has_successful_sessions: table_has_column(client, "users", "successful_sessions").await?,
+        has_total_sessions: table_has_column(client, "users", "total_sessions").await?,
+    })
+}
+
+async fn table_has_column(client: &Client, table_name: &str, column_name: &str) -> Result<bool> {
+    const QUERY: &str = r#"
+        SELECT EXISTS (
+            SELECT 1
+            FROM information_schema.columns
+            WHERE table_schema = 'public'
+              AND table_name = $1
+              AND column_name = $2
+        )
+    "#;
+
+    let row = client
+        .query_one(QUERY, &[&table_name, &column_name])
+        .await
+        .with_context(|| format!("failed to inspect {table_name}.{column_name} schema"))?;
+    Ok(row.get::<_, bool>(0))
+}
+
+async fn table_exists(client: &Client, table_name: &str) -> Result<bool> {
+    const QUERY: &str = r#"
+        SELECT EXISTS (
+            SELECT 1
+            FROM information_schema.tables
+            WHERE table_schema = 'public'
+              AND table_name = $1
+        )
+    "#;
+
+    let row = client
+        .query_one(QUERY, &[&table_name])
+        .await
+        .with_context(|| format!("failed to inspect table {table_name}"))?;
+    Ok(row.get::<_, bool>(0))
+}
+
+fn build_ledger_query(capabilities: &LedgerCapabilities, selection_sql: &str) -> String {
+    let wallet_address_expr = if capabilities.has_migration_wallet_address {
+        "COALESCE(NULLIF(BTRIM(u.wallet_address), ''), NULLIF(BTRIM(u.migration_wallet_address), ''))"
+    } else {
+        "NULLIF(BTRIM(u.wallet_address), '')"
+    };
+    let total_sessions_expr = if capabilities.has_total_sessions {
+        "COALESCE(u.total_sessions, 0)::bigint"
+    } else {
+        "0::bigint"
+    };
+    let successful_sessions_expr = if capabilities.has_successful_sessions {
+        "COALESCE(u.successful_sessions, 0)::bigint"
+    } else {
+        "0::bigint"
+    };
+    let stored_ants_balance_expr = match (capabilities.has_ants_balance, capabilities.has_ant_balance) {
+        (true, true) => "GREATEST(COALESCE(u.ants_balance, 0)::bigint, COALESCE(u.ant_balance, 0)::bigint)",
+        (true, false) => "COALESCE(u.ants_balance, 0)::bigint",
+        (false, true) => "COALESCE(u.ant_balance, 0)::bigint",
+        (false, false) => "0::bigint",
+    };
+    let is_banned_expr = if capabilities.has_is_banned {
+        "COALESCE(u.is_banned, false)"
+    } else {
+        "false"
+    };
+    let is_deleted_expr = if capabilities.has_is_deleted {
+        "COALESCE(u.is_deleted, false)"
+    } else {
+        "false"
+    };
+    let is_flagged_expr = if capabilities.has_is_flagged {
+        "COALESCE(u.is_flagged, false)"
+    } else {
+        "false"
+    };
+    let completed_sessions_filter = if capabilities.has_ms_is_flagged {
+        "WHERE ms.is_completed = true AND COALESCE(ms.is_flagged, false) = false"
+    } else {
+        "WHERE ms.is_completed = true"
+    };
+
+    format!(
+        r#"
+        WITH session_counts AS (
+            SELECT
+                ms.user_id,
+                COUNT(ms.id) FILTER ({completed_sessions_filter})::bigint AS completed_sessions
+            FROM mining_sessions ms
+            GROUP BY ms.user_id
+        ),
+        ledger AS (
+            SELECT
+                u.id,
+                {wallet_address_expr} AS wallet_address,
+                {total_sessions_expr} AS total_sessions,
+                {successful_sessions_expr} AS successful_sessions,
+                COALESCE(sc.completed_sessions, 0)::bigint AS completed_sessions,
+                {stored_ants_balance_expr} AS stored_ants_balance,
+                {is_banned_expr} AS is_banned,
+                {is_deleted_expr} AS is_deleted,
+                {is_flagged_expr} AS is_flagged,
+                GREATEST(
+                    {total_sessions_expr},
+                    {successful_sessions_expr},
+                    COALESCE(sc.completed_sessions, 0)::bigint
+                ) AS effective_sessions
+            FROM users u
+            LEFT JOIN session_counts sc
+                ON u.id = sc.user_id
+        )
+        {selection_sql}
+        "#,
+        wallet_address_expr = wallet_address_expr,
+        total_sessions_expr = total_sessions_expr,
+        successful_sessions_expr = successful_sessions_expr,
+        completed_sessions_filter = completed_sessions_filter,
+        stored_ants_balance_expr = stored_ants_balance_expr,
+        is_banned_expr = is_banned_expr,
+        is_deleted_expr = is_deleted_expr,
+        is_flagged_expr = is_flagged_expr,
+        selection_sql = selection_sql,
+    )
+}
+
+fn database_connection_string() -> Result<String> {
+    if let Ok(url) = env::var("DATABASE_URL") {
+        return Ok(url);
+    }
+
+    let host = env::var("DB_HOST").context("DB_HOST is required when DATABASE_URL is not set")?;
+    let user = env::var("DB_USER").context("DB_USER is required when DATABASE_URL is not set")?;
+    let password = env::var("DB_PASS").context("DB_PASS is required when DATABASE_URL is not set")?;
+    let dbname = env::var("DB_NAME").context("DB_NAME is required when DATABASE_URL is not set")?;
+    let port = env::var("DB_PORT").unwrap_or_else(|_| "5432".to_owned());
+
+    if host.trim().is_empty() || user.trim().is_empty() || dbname.trim().is_empty() {
+        return Err(anyhow!("database connection settings are incomplete"));
+    }
+
+    Ok(format!(
+        "host={host} user={user} password={password} dbname={dbname} port={port}"
+    ))
+}
