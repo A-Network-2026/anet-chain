@@ -96,6 +96,8 @@ pub async fn run_server(state: SharedState, bind_addr: SocketAddr) -> Result<()>
         .route("/account/full/:address", get(get_full_account))
         .route("/stats/investor", get(get_investor_metrics))
         .route("/explorer", get(explorer_dashboard))
+        .route("/explorer/api", get(explorer_api))
+        .route("/explorer/health", get(explorer_health))
         .route("/explorer/colonies/:slug", get(explorer_colony))
         .route("/explorer/blocks", get(explorer_blocks))
         .route("/explorer/blocks/:height", get(explorer_block))
@@ -1068,6 +1070,196 @@ async fn explorer_blocks(AxumState(context): AxumState<RpcContext>) -> Html<Stri
     ))
 }
 
+async fn explorer_api(AxumState(context): AxumState<RpcContext>) -> Html<String> {
+    let (summary, latest_block, sample_account) = {
+        let state = context.state.read().await;
+        (
+            state.network_summary(),
+            state.blocks.last().cloned(),
+            state.accounts.keys().next().cloned(),
+        )
+    };
+
+    let account_endpoint = sample_account
+        .as_ref()
+        .map(|address| format!("/accounts/{address}"))
+        .unwrap_or_else(|| "/accounts/ANET...".to_owned());
+
+    let health_preview = pretty_json(&HealthResponse {
+        status: "ok",
+        chain_id: summary.chain_id.clone(),
+        latest_block_height: summary.latest_block_height,
+    });
+    let block_preview = latest_block
+        .as_ref()
+        .map(pretty_json)
+        .unwrap_or_else(|| "{\n  \"message\": \"No blocks yet\"\n}".to_owned());
+    let account_preview = sample_account
+        .as_ref()
+        .map(|address| {
+            pretty_json(&AccountView {
+                address: address.clone(),
+                ants_balance: 0,
+                anet_balance: state::format_anet_fixed(0),
+                sessions: 0,
+                is_validator: false,
+            })
+        })
+        .unwrap_or_else(|| {
+            "{\n  \"address\": \"ANET...\",\n  \"ants_balance\": 0,\n  \"anet_balance\": \"0.00000000\",\n  \"sessions\": 0,\n  \"is_validator\": false\n}"
+                .to_owned()
+        });
+
+    let body = format!(
+        r#"
+<section class="hero compact-hero">
+    <p class="eyebrow">ANET RPC</p>
+    <h1>Explorer API Portal</h1>
+    <p class="hero-sub muted">Machine-readable endpoints are still available, but this page presents them in an ANET explorer style instead of raw responses by default.</p>
+    <div class="hero-tags">
+        <a class="pill pill-link" href="/blocks">Raw Blocks JSON</a>
+        <a class="pill pill-link" href="/stats/investor">Investor Metrics JSON</a>
+        <a class="pill pill-link" href="/health">Health JSON</a>
+    </div>
+</section>
+<section class="grid grid-two">
+    <article class="card section-surface">
+        <div class="section-head">
+            <div><p class="eyebrow">Chain Data</p><h2>Explorer Endpoints</h2></div>
+            <span class="muted">Ethereum-style endpoint index, adapted to worker epochs and ANTS accounting.</span>
+        </div>
+        <div class="list">
+            <a class="list-row" href="/blocks"><span>GET /blocks</span><span>All blocks</span><span>Raw JSON</span><span>Ledger feed</span></a>
+            <a class="list-row" href="/explorer/blocks"><span>/explorer/blocks</span><span>Human view</span><span>Styled</span><span>Ledger explorer</span></a>
+            <a class="list-row" href="/stats/investor"><span>GET /stats/investor</span><span>Metrics</span><span>Raw JSON</span><span>Investor data</span></a>
+            <a class="list-row" href="{account_endpoint}"><span>{account_endpoint}</span><span>Wallet state</span><span>Raw JSON</span><span>Account endpoint</span></a>
+        </div>
+    </article>
+    <article class="card section-surface">
+        <div class="section-head">
+            <div><p class="eyebrow">Network State</p><h2>Runtime Snapshot</h2></div>
+            <span class="muted">Current chain identity and worker-epoch status.</span>
+        </div>
+        <div class="details details-strong">
+            <div><span>Chain ID</span><strong class="mono break-anywhere">{chain_id}</strong></div>
+            <div><span>Latest Block</span><strong class="mono">{latest_block}</strong></div>
+            <div><span>Epoch End</span><strong class="mono break-anywhere">{epoch_end}</strong></div>
+            <div><span>Activated Supply</span><strong class="mono">{activated_supply}</strong></div>
+        </div>
+        <div class="account-actions">
+            <a class="action-link" href="/explorer/health">Open Health Dashboard</a>
+            <a class="action-ghost" href="/ready">Raw Ready JSON</a>
+        </div>
+    </article>
+</section>
+<section class="grid grid-two">
+    <article class="card section-surface">
+        <div class="section-head"><div><p class="eyebrow">Sample</p><h2>Health Payload</h2></div><a class="action-ghost" href="/health">Open Raw</a></div>
+        <div class="tx-result"><pre class="mono break-anywhere">{health_preview}</pre></div>
+    </article>
+    <article class="card section-surface">
+        <div class="section-head"><div><p class="eyebrow">Sample</p><h2>Latest Block Payload</h2></div><a class="action-ghost" href="/blocks">Open Raw</a></div>
+        <div class="tx-result"><pre class="mono break-anywhere">{block_preview}</pre></div>
+    </article>
+</section>
+<section class="card section-surface">
+    <div class="section-head"><div><p class="eyebrow">Sample</p><h2>Account Payload</h2></div><a class="action-ghost" href="{account_endpoint}">Open Raw</a></div>
+    <div class="tx-result"><pre class="mono break-anywhere">{account_preview}</pre></div>
+</section>
+"#,
+        account_endpoint = account_endpoint,
+        chain_id = summary.chain_id,
+        latest_block = summary
+            .latest_block_height
+            .map(|height| format!("#{height}"))
+            .unwrap_or_else(|| "Pending".to_owned()),
+        epoch_end = summary.current_epoch_end.to_rfc3339(),
+        activated_supply = summary.total_anet,
+        health_preview = health_preview,
+        block_preview = block_preview,
+        account_preview = account_preview,
+    );
+
+    Html(layout("Explorer API", &body))
+}
+
+async fn explorer_health(AxumState(context): AxumState<RpcContext>) -> Html<String> {
+    let summary = {
+        let state = context.state.read().await;
+        state.network_summary()
+    };
+
+    let postgres_ready = db::connect().await.is_ok();
+    let health_preview = pretty_json(&HealthResponse {
+        status: "ok",
+        chain_id: summary.chain_id.clone(),
+        latest_block_height: summary.latest_block_height,
+    });
+    let readiness_preview = if postgres_ready {
+        pretty_json(&ReadinessResponse {
+            status: "ready",
+            postgres: "ok",
+            genesis_accounts: 0,
+        })
+    } else {
+        "{\n  \"status\": \"degraded\",\n  \"postgres\": \"unreachable\"\n}".to_owned()
+    };
+
+    let body = format!(
+        r#"
+<section class="hero compact-hero">
+    <p class="eyebrow">Node Monitor</p>
+    <h1>Colony Health Dashboard</h1>
+    <p class="hero-sub muted">A branded health and readiness screen for the ANET worker node, similar to a real chain explorer status page.</p>
+</section>
+<section class="grid grid-metrics">
+    <article class="card stat-card-pro spotlight-card">
+        <div class="detail-kicker">Chain ID</div>
+        <p class="metric mono break-anywhere">{chain_id}</p>
+        <p class="metric-note">Current worker-ledger identity.</p>
+    </article>
+    <article class="card stat-card-pro spotlight-card">
+        <div class="detail-kicker">Latest Block</div>
+        <p class="metric mono">{latest_block}</p>
+        <p class="metric-note">Most recent finalized epoch block.</p>
+    </article>
+    <article class="card stat-card-pro spotlight-card">
+        <div class="detail-kicker">Postgres Link</div>
+        <p class="metric mono">{postgres_state}</p>
+        <p class="metric-note">Database reachability for validator refresh and Web2 visibility.</p>
+    </article>
+    <article class="card stat-card-pro spotlight-card">
+        <div class="detail-kicker">Epoch Countdown</div>
+        <p class="metric mono">{countdown}</p>
+        <p class="metric-note break-anywhere">Current epoch closes at {epoch_end}.</p>
+    </article>
+</section>
+<section class="grid grid-two">
+    <article class="card section-surface">
+        <div class="section-head"><div><p class="eyebrow">Liveness</p><h2>Health Payload</h2></div><a class="action-ghost" href="/health">Open Raw</a></div>
+        <div class="tx-result"><pre class="mono break-anywhere">{health_preview}</pre></div>
+    </article>
+    <article class="card section-surface">
+        <div class="section-head"><div><p class="eyebrow">Dependencies</p><h2>Readiness Payload</h2></div><a class="action-ghost" href="/ready">Open Raw</a></div>
+        <div class="tx-result"><pre class="mono break-anywhere">{readiness_preview}</pre></div>
+    </article>
+</section>
+"#,
+        chain_id = summary.chain_id,
+        latest_block = summary
+            .latest_block_height
+            .map(|height| format!("#{height}"))
+            .unwrap_or_else(|| "Pending".to_owned()),
+        postgres_state = if postgres_ready { "ONLINE" } else { "DEGRADED" },
+        countdown = seconds_to_countdown(summary.seconds_until_epoch_end),
+        epoch_end = summary.current_epoch_end.to_rfc3339(),
+        health_preview = health_preview,
+        readiness_preview = readiness_preview,
+    );
+
+    Html(layout("Explorer Health", &body))
+}
+
 async fn explorer_block(
     Path(height): Path<u64>,
     AxumState(context): AxumState<RpcContext>,
@@ -1413,8 +1605,8 @@ fn layout(title: &str, body: &str) -> String {
                 <div class=\"sidebar-nav\">
                     <a class=\"sidebar-link {dashboard_sidebar_class}\" href=\"/explorer\"><span>Colony Overview</span><span>Live</span></a>
                     <a class=\"sidebar-link {blocks_sidebar_class}\" href=\"/explorer/blocks\"><span>Ant Ledger</span><span>Chain</span></a>
-                    <a class=\"sidebar-link {api_sidebar_class}\" href=\"/blocks\"><span>Ledger API</span><span>JSON</span></a>
-                    <a class=\"sidebar-link {health_sidebar_class}\" href=\"/health\"><span>Colony Health</span><span>RPC</span></a>
+                    <a class=\"sidebar-link {api_sidebar_class}\" href=\"/explorer/api\"><span>Ledger API</span><span>Portal</span></a>
+                    <a class=\"sidebar-link {health_sidebar_class}\" href=\"/explorer/health\"><span>Colony Health</span><span>Monitor</span></a>
                 </div>
             </div>
             <div class=\"sidebar-section\">
@@ -1429,7 +1621,8 @@ fn layout(title: &str, body: &str) -> String {
             <nav class=\"nav\">
                 <a class=\"{dashboard_nav_class}\" href=\"/explorer\">Overview</a>
                 <a class=\"{blocks_nav_class}\" href=\"/explorer/blocks\">Ant Ledger</a>
-                <a class=\"{api_nav_class}\" href=\"/blocks\">API</a>
+                <a class=\"{api_nav_class}\" href=\"/explorer/api\">API</a>
+                <a class=\"{health_nav_class}\" href=\"/explorer/health\">Health</a>
             </nav>
             {body}
         </main>
@@ -1440,12 +1633,17 @@ fn layout(title: &str, body: &str) -> String {
         body = body,
         dashboard_sidebar_class = nav_class(title == "Explorer Dashboard"),
         blocks_sidebar_class = nav_class(title == "Explorer Blocks" || title.starts_with("Block #")),
-        api_sidebar_class = nav_class(false),
-        health_sidebar_class = nav_class(false),
+        api_sidebar_class = nav_class(title == "Explorer API"),
+        health_sidebar_class = nav_class(title == "Explorer Health"),
         dashboard_nav_class = nav_class(title == "Explorer Dashboard"),
         blocks_nav_class = nav_class(title == "Explorer Blocks" || title.starts_with("Block #")),
-        api_nav_class = nav_class(false),
+        api_nav_class = nav_class(title == "Explorer API"),
+        health_nav_class = nav_class(title == "Explorer Health"),
     )
+}
+
+fn pretty_json<T: Serialize>(value: &T) -> String {
+    serde_json::to_string_pretty(value).unwrap_or_else(|_| "{}".to_owned())
 }
 
 fn nav_class(active: bool) -> &'static str {
