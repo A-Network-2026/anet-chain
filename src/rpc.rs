@@ -1171,6 +1171,28 @@ async fn explorer_api(AxumState(context): AxumState<RpcContext>) -> Html<String>
             "{\n  \"address\": \"ANET...\",\n  \"ants_balance\": 0,\n  \"anet_balance\": \"0.00000000\",\n  \"sessions\": 0,\n  \"is_validator\": false\n}"
                 .to_owned()
         });
+    let latest_validator_links = latest_block
+        .as_ref()
+        .map(|block| {
+            if block.miners.is_empty() {
+                "<p class=\"muted\">No validator wallets were recorded for the latest block.</p>".to_owned()
+            } else {
+                format!(
+                    "<div class=\"wallet-list\">{}</div>",
+                    block
+                        .miners
+                        .iter()
+                        .map(|address| wallet_pill(address))
+                        .collect::<Vec<_>>()
+                        .join("")
+                )
+            }
+        })
+        .unwrap_or_else(|| "<p class=\"muted\">No block validators are available yet.</p>".to_owned());
+    let sample_account_link = sample_account
+        .as_ref()
+        .map(|address| wallet_pill(address))
+        .unwrap_or_else(|| "<span class=\"pill\">No activated wallet yet</span>".to_owned());
 
     let body = format!(
         r#"
@@ -1222,11 +1244,15 @@ async fn explorer_api(AxumState(context): AxumState<RpcContext>) -> Html<String>
     <article class="card section-surface">
         <div class="section-head"><div><p class="eyebrow">Sample</p><h2>Latest Block Payload</h2></div><a class="action-ghost" href="/blocks">Open Raw</a></div>
         <div class="tx-result"><pre class="mono break-anywhere">{block_preview}</pre></div>
+        <div class="section-head" style="margin-top: 18px;"><div><p class="eyebrow">Linked Wallets</p><h2>Latest Validator Wallets</h2></div></div>
+        {latest_validator_links}
     </article>
 </section>
 <section class="card section-surface">
     <div class="section-head"><div><p class="eyebrow">Sample</p><h2>Account Payload</h2></div><a class="action-ghost" href="{account_endpoint}">Open Raw</a></div>
     <div class="tx-result"><pre class="mono break-anywhere">{account_preview}</pre></div>
+    <div class="section-head" style="margin-top: 18px;"><div><p class="eyebrow">Wallet Link</p><h2>Sample Activated Wallet</h2></div></div>
+    <div class="wallet-list">{sample_account_link}</div>
 </section>
 "#,
         account_endpoint = account_endpoint,
@@ -1240,6 +1266,8 @@ async fn explorer_api(AxumState(context): AxumState<RpcContext>) -> Html<String>
         health_preview = health_preview,
         block_preview = block_preview,
         account_preview = account_preview,
+        latest_validator_links = latest_validator_links,
+        sample_account_link = sample_account_link,
     );
 
     Html(layout("Explorer API", &body))
@@ -1408,14 +1436,27 @@ async fn explorer_block(
             .map(|tx| {
                 format!(
                     "<div class=\"tx-row\"><strong>{from}</strong><span>{amount} ANTS</span><strong>{to}</strong><span>Fee {fee} ANTS</span></div>",
-                    from = tx.from,
+                    from = wallet_link(&tx.from),
                     amount = tx.amount_ants,
-                    to = tx.to,
+                    to = wallet_link(&tx.to),
                     fee = tx.fee_ants,
                 )
             })
             .collect::<Vec<_>>()
             .join("")
+    };
+    let miner_wallets = if block.miners.is_empty() {
+        "<p class=\"muted\">No validator wallets were recorded for this block.</p>".to_owned()
+    } else {
+        format!(
+            "<div class=\"wallet-list\">{}</div>",
+            block
+                .miners
+                .iter()
+                .map(|address| wallet_pill(address))
+                .collect::<Vec<_>>()
+                .join("")
+        )
     };
 
     Ok(Html(layout(
@@ -1439,6 +1480,10 @@ async fn explorer_block(
         <div><span>Worker Validators</span><strong class="mono">{miner_count}</strong></div>
     </div>
 </section>
+<section class="card section-surface">
+    <div class="section-head"><div><p class="eyebrow">Validators</p><h2>Validator Wallets</h2></div><span class="muted">Every validator wallet is linked to its account profile.</span></div>
+    {miner_wallets}
+</section>
 <section class="card section-surface"><div class="section-head"><div><p class="eyebrow">Transfers</p><h2>Worker Transactions</h2></div></div>{transactions}</section>
 "#,
             height = block.block_height,
@@ -1449,6 +1494,7 @@ async fn explorer_block(
             fees = block.total_fees_ants,
             fee_per_miner = block.fee_per_miner,
             miner_count = block.miners.len(),
+            miner_wallets = miner_wallets,
             transactions = transactions,
         ),
     )))
@@ -1458,9 +1504,9 @@ async fn explorer_account(
     Path(address): Path<String>,
     AxumState(context): AxumState<RpcContext>,
 ) -> Result<Html<String>, (StatusCode, Json<ApiError>)> {
-    let onchain = {
+    let (onchain, blocks) = {
         let state = context.state.read().await;
-        state.account_view(&address)
+        (state.account_view(&address), state.all_blocks())
     };
 
     let client = db::connect().await.map_err(service_unavailable)?;
@@ -1482,6 +1528,51 @@ async fn explorer_account(
         .as_ref()
         .map(|account| yes_no(account.is_eligible))
         .unwrap_or("No");
+    let combined_ants = onchain_ants.saturating_add(web2_ants);
+    let session_ants = sessions.saturating_mul(crate::activation::ANTS_PER_SESSION);
+    let mut incoming_transfers = 0_u64;
+    let mut outgoing_transfers = 0_u64;
+    let mut total_received_ants = 0_u64;
+    let mut total_sent_ants = 0_u64;
+    let mut total_fees_paid_ants = 0_u64;
+    let mut validated_blocks = 0_u64;
+    let mut last_activity_at = None;
+
+    for block in &blocks {
+        let mut touched = false;
+
+        if block.miners.iter().any(|miner| miner == &address) {
+            validated_blocks = validated_blocks.saturating_add(1);
+            touched = true;
+        }
+
+        for tx in &block.transactions {
+            if tx.from == address {
+                outgoing_transfers = outgoing_transfers.saturating_add(1);
+                total_sent_ants = total_sent_ants.saturating_add(tx.amount_ants);
+                total_fees_paid_ants = total_fees_paid_ants.saturating_add(tx.fee_ants);
+                touched = true;
+            }
+            if tx.to == address {
+                incoming_transfers = incoming_transfers.saturating_add(1);
+                total_received_ants = total_received_ants.saturating_add(tx.amount_ants);
+                touched = true;
+            }
+        }
+
+        if touched {
+            last_activity_at = Some(block.epoch_end.to_rfc3339());
+        }
+    }
+
+    let current_role = if onchain.as_ref().map(|account| account.is_validator).unwrap_or(false) {
+        "ACTIVE VALIDATOR"
+    } else if web2.as_ref().map(|account| account.is_eligible).unwrap_or(false) {
+        "ELIGIBLE WORKER"
+    } else {
+        "STANDARD WORKER"
+    };
+    let last_activity_label = last_activity_at.unwrap_or_else(|| "No on-chain activity yet".to_owned());
 
     Ok(Html(layout(
         &format!("Account {}", address),
@@ -1504,26 +1595,56 @@ async fn explorer_account(
             <strong class="mono break-anywhere">{onchain_anet} ANET</strong>
         </div>
         <div class="balance-card highlight">
-            <span>Ant Work Ledger</span>
+            <span>Session-Based Balance</span>
             <strong class="mono break-anywhere">{web2_anet} ANET ({pending_label})</strong>
+        </div>
+        <div class="balance-card">
+            <span>Combined Footprint</span>
+            <strong class="mono break-anywhere">{combined_anet} ANET</strong>
         </div>
     </div>
     <div class="details details-strong">
         <div><span>Work Sessions</span><strong class="mono">{sessions}</strong></div>
+        <div><span>Session Reward Base</span><strong class="mono">{session_reward} ANTS</strong></div>
+        <div><span>Session-Derived Work</span><strong class="mono">{session_anet} ANET</strong></div>
         <div><span>Phase</span><strong>{phase}</strong></div>
         <div><span>Ledger State</span><strong>{status}</strong></div>
         <div><span>Validator Eligible</span><strong>{eligible}</strong></div>
+        <div><span>Current Role</span><strong>{current_role}</strong></div>
+    </div>
+</section>
+<section class="card section-surface">
+    <div class="section-head"><div><p class="eyebrow">Chain Activity</p><h2>Wallet Activity Detail</h2></div><span class="muted">Session-derived work, transfer flow, and validator participation for this wallet.</span></div>
+    <div class="details details-strong">
+        <div><span>Incoming Transfers</span><strong class="mono">{incoming_transfers}</strong></div>
+        <div><span>Outgoing Transfers</span><strong class="mono">{outgoing_transfers}</strong></div>
+        <div><span>Total Received</span><strong class="mono break-anywhere">{received_anet} ANET</strong></div>
+        <div><span>Total Sent</span><strong class="mono break-anywhere">{sent_anet} ANET</strong></div>
+        <div><span>Total Fees Paid</span><strong class="mono break-anywhere">{fees_anet} ANET</strong></div>
+        <div><span>Validated Blocks</span><strong class="mono">{validated_blocks}</strong></div>
+        <div><span>Last Chain Activity</span><strong class="mono break-anywhere">{last_activity}</strong></div>
     </div>
 </section>
 "#,
             address = address,
             onchain_anet = state::format_anet_fixed(onchain_ants),
             web2_anet = state::format_anet_fixed(web2_ants),
+            combined_anet = state::format_anet_fixed(combined_ants),
             pending_label = pending_label,
             sessions = sessions,
+            session_reward = format_integer(crate::activation::ANTS_PER_SESSION),
+            session_anet = state::format_anet_fixed(session_ants),
             phase = phase,
             status = status,
             eligible = eligible,
+            current_role = current_role,
+            incoming_transfers = format_integer(incoming_transfers),
+            outgoing_transfers = format_integer(outgoing_transfers),
+            received_anet = state::format_anet_fixed(total_received_ants),
+            sent_anet = state::format_anet_fixed(total_sent_ants),
+            fees_anet = state::format_anet_fixed(total_fees_paid_ants),
+            validated_blocks = format_integer(validated_blocks),
+            last_activity = last_activity_label,
         ),
     )))
 }
@@ -1671,6 +1792,11 @@ fn layout(title: &str, body: &str) -> String {
         .group-card {{ padding: 18px; border-radius: 18px; border: 1px solid var(--line); background: rgba(255,255,255,0.03); }}
         .link-card {{ transition: transform .18s ease, border-color .18s ease, background .18s ease; }}
         .link-card:hover {{ transform: translateY(-1px); border-color: rgba(34,231,184,0.38); background: rgba(34,231,184,0.08); }}
+        .wallet-list {{ display: flex; flex-wrap: wrap; gap: 10px; }}
+        .wallet-pill {{ display: inline-flex; align-items: center; gap: 8px; padding: 10px 14px; border-radius: 999px; border: 1px solid var(--line-strong); background: rgba(88,197,255,0.06); color: var(--accent); font-weight: 700; font-size: 0.92rem; min-width: 0; max-width: 100%; overflow-wrap: anywhere; word-break: break-word; transition: transform .18s ease, border-color .18s ease, background .18s ease, color .18s ease; }}
+        .wallet-pill:hover, .address-link:hover {{ transform: translateY(-1px); border-color: rgba(34,231,184,0.38); background: rgba(34,231,184,0.12); color: var(--accent-2); }}
+        .address-link {{ color: var(--accent); text-decoration: underline transparent; text-underline-offset: 0.18em; transition: color .18s ease, text-decoration-color .18s ease; }}
+        .address-link:hover {{ text-decoration-color: currentColor; }}
         .group-card h3 {{ margin: 0 0 14px; font-family: 'Orbitron', sans-serif; font-size: 1.1rem; letter-spacing: 0.04em; }}
         .group-meta {{ display: grid; gap: 12px; }}
         .group-meta div {{ padding-top: 12px; border-top: 1px solid rgba(88, 197, 255, 0.12); }}
@@ -1692,6 +1818,7 @@ fn layout(title: &str, body: &str) -> String {
         .tx-form button, .action-link {{ background: linear-gradient(135deg, var(--accent-2), var(--accent)); color: #051019; box-shadow: 0 12px 30px rgba(88,197,255,0.18); }}
         .action-ghost {{ display: inline-flex; align-items: center; justify-content: center; background: rgba(255,255,255,0.04); color: var(--text); }}
         .tx-result {{ margin-top: 16px; padding: 14px 16px; border-radius: 16px; border: 1px solid var(--line); background: rgba(255,255,255,0.04); overflow-wrap: anywhere; }}
+        .tx-result pre {{ margin: 0; white-space: pre-wrap; overflow-wrap: anywhere; word-break: break-word; max-width: 100%; }}
         .tx-result.ok {{ border-color: rgba(34,231,184,0.38); background: rgba(34,231,184,0.08); color: #bff7e9; }}
         .tx-result.error {{ border-color: rgba(248,113,113,0.32); background: rgba(248,113,113,0.08); color: #ffd8d8; }}
         .account-actions {{ display: flex; gap: 12px; flex-wrap: wrap; margin: 16px 0; }}
@@ -1777,6 +1904,20 @@ fn layout(title: &str, body: &str) -> String {
 
 fn pretty_json<T: Serialize>(value: &T) -> String {
     serde_json::to_string_pretty(value).unwrap_or_else(|_| "{}".to_owned())
+}
+
+fn wallet_link(address: &str) -> String {
+    format!(
+        "<a class=\"address-link mono break-anywhere\" href=\"/explorer/accounts/{address}\">{address}</a>",
+        address = address,
+    )
+}
+
+fn wallet_pill(address: &str) -> String {
+    format!(
+        "<a class=\"wallet-pill mono break-anywhere\" href=\"/explorer/accounts/{address}\">{address}</a>",
+        address = address,
+    )
 }
 
 fn request_prefers_html(headers: &HeaderMap) -> bool {
