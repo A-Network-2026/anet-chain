@@ -1240,12 +1240,12 @@ async fn explorer_api(AxumState(context): AxumState<RpcContext>) -> Html<String>
     <article class="card section-surface">
         <div class="section-head"><div><p class="eyebrow">Sample</p><h2>Health Payload</h2></div><a class="action-ghost" href="/health">Open Raw</a></div>
         <div class="tx-result"><pre class="mono break-anywhere">{health_preview}</pre></div>
+        <div class="section-head" style="margin-top: 18px;"><div><p class="eyebrow">Linked Wallets</p><h2>Latest Validator Wallets</h2></div></div>
+        {latest_validator_links}
     </article>
     <article class="card section-surface">
         <div class="section-head"><div><p class="eyebrow">Sample</p><h2>Latest Block Payload</h2></div><a class="action-ghost" href="/blocks">Open Raw</a></div>
         <div class="tx-result"><pre class="mono break-anywhere">{block_preview}</pre></div>
-        <div class="section-head" style="margin-top: 18px;"><div><p class="eyebrow">Linked Wallets</p><h2>Latest Validator Wallets</h2></div></div>
-        {latest_validator_links}
     </article>
 </section>
 <section class="card section-surface">
