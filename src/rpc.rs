@@ -1223,12 +1223,13 @@ async fn explorer_api(AxumState(context): AxumState<RpcContext>) -> Html<String>
     <article class="card section-surface">
         <div class="section-head">
             <div><p class="eyebrow">Network State</p><h2>Runtime Snapshot</h2></div>
-            <span class="muted">Current chain identity and worker-epoch status.</span>
+            <span class="muted">Current chain identity and fast transfer-block status.</span>
         </div>
         <div class="details details-strong">
             <div><span>Chain ID</span><strong class="mono break-anywhere">{chain_id}</strong></div>
             <div><span>Latest Block</span><strong class="mono">{latest_block}</strong></div>
-            <div><span>Epoch End</span><strong class="mono break-anywhere">{epoch_end}</strong></div>
+            <div><span>Transfer Block End</span><strong class="mono break-anywhere">{epoch_end}</strong></div>
+            <div><span>Transfer Cadence</span><strong class="mono">{epoch_label}</strong></div>
             <div><span>Activated Supply</span><strong class="mono">{activated_supply}</strong></div>
         </div>
         <div class="account-actions">
@@ -1263,6 +1264,7 @@ async fn explorer_api(AxumState(context): AxumState<RpcContext>) -> Html<String>
             .map(|height| format!("#{height}"))
             .unwrap_or_else(|| "Pending".to_owned()),
         epoch_end = summary.current_epoch_end.to_rfc3339(),
+        epoch_label = format_transfer_epoch_label(summary.epoch_seconds),
         activated_supply = summary.total_anet,
         health_preview = health_preview,
         block_preview = block_preview,
@@ -1301,18 +1303,18 @@ async fn explorer_health(AxumState(context): AxumState<RpcContext>) -> Html<Stri
 <section class="hero compact-hero">
     <p class="eyebrow">Node Monitor</p>
     <h1>Colony Health Dashboard</h1>
-    <p class="hero-sub muted">A branded health and readiness screen for the ANET worker node, similar to a real chain explorer status page.</p>
+    <p class="hero-sub muted">A branded health and readiness screen for the ANET node. Fast Layer 1 transfer blocks run independently from the 6-hour Web2 mining session model.</p>
 </section>
 <section class="grid grid-metrics">
     <article class="card stat-card-pro spotlight-card">
         <div class="detail-kicker">Chain ID</div>
         <p class="metric mono break-anywhere">{chain_id}</p>
-        <p class="metric-note">Current worker-ledger identity.</p>
+        <p class="metric-note">Current Layer 1 ledger identity.</p>
     </article>
     <article class="card stat-card-pro spotlight-card">
         <div class="detail-kicker">Latest Block</div>
         <p class="metric mono">{latest_block}</p>
-        <p class="metric-note">Most recent finalized epoch block.</p>
+        <p class="metric-note">Most recent finalized transfer block.</p>
     </article>
     <article class="card stat-card-pro spotlight-card">
         <div class="detail-kicker">Postgres Link</div>
@@ -1320,9 +1322,14 @@ async fn explorer_health(AxumState(context): AxumState<RpcContext>) -> Html<Stri
         <p class="metric-note">Database reachability for validator refresh and Web2 visibility.</p>
     </article>
     <article class="card stat-card-pro spotlight-card">
-        <div class="detail-kicker">Epoch Countdown</div>
+        <div class="detail-kicker">Next Transfer Block</div>
         <p class="metric mono">{countdown}</p>
-        <p class="metric-note break-anywhere">Current epoch closes at {epoch_end}.</p>
+        <p class="metric-note break-anywhere">Current transfer block closes at {epoch_end}. Web2 miners still complete 6-hour sessions off-chain.</p>
+    </article>
+    <article class="card stat-card-pro spotlight-card">
+        <div class="detail-kicker">Transfer Cadence</div>
+        <p class="metric mono">{epoch_label}</p>
+        <p class="metric-note">Current Layer 1 block timing for wallet-to-wallet transfers.</p>
     </article>
 </section>
 <section class="grid grid-two">
@@ -1344,6 +1351,7 @@ async fn explorer_health(AxumState(context): AxumState<RpcContext>) -> Html<Stri
         postgres_state = if postgres_ready { "ONLINE" } else { "DEGRADED" },
         countdown = seconds_to_countdown(summary.seconds_until_epoch_end),
         epoch_end = summary.current_epoch_end.to_rfc3339(),
+        epoch_label = format_transfer_epoch_label(summary.epoch_seconds),
         health_preview = health_preview,
         readiness_preview = readiness_preview,
     );
