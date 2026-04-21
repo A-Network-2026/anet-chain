@@ -98,7 +98,12 @@ impl NodeState {
             );
         }
 
-        let blocks = load_or_initialize_chain_store(&chain_path, &genesis.chain_id, genesis.genesis_time)?;
+        let blocks = load_or_initialize_chain_store(
+            &chain_path,
+            &genesis.chain_id,
+            genesis.genesis_time,
+            epoch_seconds,
+        )?;
         let mut eligible_miners = accounts
             .values()
             .filter(|account| account.sessions > 0)
@@ -386,18 +391,25 @@ impl NodeState {
 }
 
 pub fn bootstrap_chain_store(genesis: &GenesisConfig, chain_path: &Path) -> Result<()> {
-    load_or_initialize_chain_store(chain_path, &genesis.chain_id, genesis.genesis_time).map(|_| ())
+    load_or_initialize_chain_store(
+        chain_path,
+        &genesis.chain_id,
+        genesis.genesis_time,
+        crate::consensus::DEFAULT_EPOCH_SECONDS,
+    )
+    .map(|_| ())
 }
 
 fn load_or_initialize_chain_store(
     chain_path: &Path,
     chain_id: &str,
     genesis_time: DateTime<Utc>,
+    epoch_seconds: u64,
 ) -> Result<Vec<Block>> {
     if chain_path.exists() {
         let contents = fs::read_to_string(chain_path)
             .with_context(|| format!("failed to read chain file at {}", chain_path.display()))?;
-        let chain: ChainStore = serde_json::from_str(&contents)
+        let mut chain: ChainStore = serde_json::from_str(&contents)
             .with_context(|| format!("failed to parse chain file at {}", chain_path.display()))?;
         if chain.chain_id != chain_id {
             return Err(anyhow!(
@@ -413,6 +425,12 @@ fn load_or_initialize_chain_store(
                 chain_path.display()
             ));
         }
+
+        if chain.blocks.is_empty() {
+            chain.blocks.push(genesis_anchor_block(genesis_time, epoch_seconds)?);
+            persist_chain_store(chain_path, &chain)?;
+        }
+
         validate_block_sequence(&chain.blocks)?;
         return Ok(chain.blocks);
     }
@@ -423,13 +441,31 @@ fn load_or_initialize_chain_store(
         })?;
     }
 
-    let encoded = serde_json::to_string_pretty(&ChainStore {
+    let chain_store = ChainStore {
         chain_id: chain_id.to_owned(),
         genesis_time,
-        blocks: Vec::new(),
-    })?;
-    write_atomic(chain_path, &encoded)?;
-    Ok(Vec::new())
+        blocks: vec![genesis_anchor_block(genesis_time, epoch_seconds)?],
+    };
+    persist_chain_store(chain_path, &chain_store)?;
+    Ok(chain_store.blocks)
+}
+
+fn genesis_anchor_block(genesis_time: DateTime<Utc>, epoch_seconds: u64) -> Result<Block> {
+    let (_, epoch_end) = crate::consensus::current_epoch_window(genesis_time, epoch_seconds);
+    Block::new(
+        0,
+        genesis_time,
+        epoch_end,
+        "GENESIS".to_owned(),
+        Vec::new(),
+        0,
+        Vec::new(),
+    )
+}
+
+fn persist_chain_store(chain_path: &Path, chain_store: &ChainStore) -> Result<()> {
+    let encoded = serde_json::to_string_pretty(chain_store)?;
+    write_atomic(chain_path, &encoded)
 }
 
 fn replay_blocks(accounts: &mut HashMap<String, AccountState>, blocks: &[Block]) -> Result<()> {
