@@ -499,6 +499,26 @@ async fn explorer_dashboard(AxumState(context): AxumState<RpcContext>) -> Html<S
             group_messages = format_integer(metrics.total_group_messages),
         )
     } else {
+        let latest_block_card = summary
+            .latest_block_height
+            .map(|height| {
+                format!(
+                    r#"<a class="card stat-card-pro spotlight-card card-link" href="/explorer/blocks/{height}">
+        <div class="detail-kicker">Latest Block</div>
+        <p class="metric mono">#{height}</p>
+        <p class="metric-note">Most recent finalized block height on the activated ledger.</p>
+    </a>"#,
+                )
+            })
+            .unwrap_or_else(|| {
+                r#"<article class="card stat-card-pro spotlight-card">
+        <div class="detail-kicker">Latest Block</div>
+        <p class="metric mono">Pending</p>
+        <p class="metric-note">Most recent finalized block height on the activated ledger.</p>
+    </article>"#
+                    .to_owned()
+            });
+
         format!(
             r#"
     <article class="card stat-card-pro spotlight-card">
@@ -511,11 +531,7 @@ async fn explorer_dashboard(AxumState(context): AxumState<RpcContext>) -> Html<S
         <p class="metric mono">{active_miners}</p>
         <p class="metric-note">Eligible worker validators currently recognized by the colony state.</p>
     </article>
-    <article class="card stat-card-pro spotlight-card">
-        <div class="detail-kicker">Latest Block</div>
-        <p class="metric mono">{latest_block}</p>
-        <p class="metric-note">Most recent finalized block height on the activated ledger.</p>
-    </article>
+    {latest_block_card}
     <article class="card stat-card-pro spotlight-card">
         <div class="detail-kicker">Next Transfer Block</div>
         <p class="metric mono" id="countdown" data-seconds="{seconds}">{countdown}</p>
@@ -525,10 +541,7 @@ async fn explorer_dashboard(AxumState(context): AxumState<RpcContext>) -> Html<S
             activated_anet = summary.total_anet,
             activated_ants = format_integer(summary.total_ants),
             active_miners = format_integer(summary.active_miners as u64),
-            latest_block = summary
-                .latest_block_height
-                .map(|height| format!("#{height}"))
-                .unwrap_or_else(|| "Pending".to_owned()),
+            latest_block_card = latest_block_card,
             seconds = summary.seconds_until_epoch_end,
             countdown = seconds_to_countdown(summary.seconds_until_epoch_end),
             epoch_end = summary.current_epoch_end.to_rfc3339(),
@@ -1298,6 +1311,26 @@ async fn explorer_health(AxumState(context): AxumState<RpcContext>) -> Html<Stri
         "{\n  \"status\": \"degraded\",\n  \"postgres\": \"unreachable\"\n}".to_owned()
     };
 
+    let latest_block_card = summary
+        .latest_block_height
+        .map(|height| {
+            format!(
+                r#"<a class="card stat-card-pro spotlight-card card-link" href="/explorer/blocks/{height}">
+        <div class="detail-kicker">Latest Block</div>
+        <p class="metric mono">#{height}</p>
+        <p class="metric-note">Most recent finalized transfer block.</p>
+    </a>"#,
+            )
+        })
+        .unwrap_or_else(|| {
+            r#"<article class="card stat-card-pro spotlight-card">
+        <div class="detail-kicker">Latest Block</div>
+        <p class="metric mono">Pending</p>
+        <p class="metric-note">Most recent finalized transfer block.</p>
+    </article>"#
+                .to_owned()
+        });
+
     let body = format!(
         r#"
 <section class="hero compact-hero">
@@ -1311,11 +1344,7 @@ async fn explorer_health(AxumState(context): AxumState<RpcContext>) -> Html<Stri
         <p class="metric mono break-anywhere">{chain_id}</p>
         <p class="metric-note">Current Layer 1 ledger identity.</p>
     </article>
-    <article class="card stat-card-pro spotlight-card">
-        <div class="detail-kicker">Latest Block</div>
-        <p class="metric mono">{latest_block}</p>
-        <p class="metric-note">Most recent finalized transfer block.</p>
-    </article>
+    {latest_block_card}
     <article class="card stat-card-pro spotlight-card">
         <div class="detail-kicker">Postgres Link</div>
         <p class="metric mono">{postgres_state}</p>
@@ -1344,10 +1373,7 @@ async fn explorer_health(AxumState(context): AxumState<RpcContext>) -> Html<Stri
 </section>
 "#,
         chain_id = summary.chain_id,
-        latest_block = summary
-            .latest_block_height
-            .map(|height| format!("#{height}"))
-            .unwrap_or_else(|| "Pending".to_owned()),
+    latest_block_card = latest_block_card,
         postgres_state = if postgres_ready { "ONLINE" } else { "DEGRADED" },
         countdown = seconds_to_countdown(summary.seconds_until_epoch_end),
         epoch_end = summary.current_epoch_end.to_rfc3339(),
@@ -1754,6 +1780,7 @@ fn layout(title: &str, body: &str) -> String {
         .grid-two {{ grid-template-columns: repeat(auto-fit, minmax(320px, 1fr)); }}
         .stat-card-pro {{ display: flex; flex-direction: column; justify-content: space-between; min-height: 220px; }}
         .spotlight-card {{ background: linear-gradient(180deg, rgba(255,255,255,0.04), rgba(88,197,255,0.03)); animation: rise .55s ease both; }}
+        .card-link {{ display: block; }}
         .executive-band {{ display: grid; grid-template-columns: minmax(0, 1.15fr) minmax(320px, 0.85fr); gap: 16px; margin-bottom: 20px; }}
         .executive-card {{ margin-bottom: 0; background: linear-gradient(180deg, rgba(255,255,255,0.05), rgba(6,16,28,0.92)); animation: rise .65s ease both; }}
         .executive-chart-card {{ background: linear-gradient(145deg, rgba(34,231,184,0.06), rgba(88,197,255,0.10)); }}
