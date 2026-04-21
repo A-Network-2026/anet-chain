@@ -116,6 +116,7 @@ pub async fn run_server(state: SharedState, bind_addr: SocketAddr) -> Result<()>
         .route("/explorer/health", get(explorer_health))
         .route("/explorer/search", get(explorer_search))
         .route("/explorer/colonies/:slug", get(explorer_colony))
+        .route("/explorer/rooms/:room_key", get(explorer_room))
         .route("/explorer/blocks", get(explorer_blocks))
         .route("/explorer/blocks/:height", get(explorer_block))
         .route("/explorer/accounts/:address", get(explorer_account))
@@ -693,6 +694,10 @@ async fn explorer_dashboard(
                 let room_count = usage.map(|row| row.room_count).unwrap_or(0);
                 let active_chat_ants = usage.map(|row| row.active_chat_ants).unwrap_or(0);
                 let message_count = usage.map(|row| row.message_count).unwrap_or(0);
+                let top_owner_label = usage
+                    .map(|row| row.top_owner_label.as_str())
+                    .filter(|label| !label.trim().is_empty())
+                    .unwrap_or("No owner yet");
 
                 format!(
                     r#"
@@ -703,6 +708,7 @@ async fn explorer_dashboard(
                 <div><span>Rooms</span><strong class="mono">{room_count}</strong></div>
                 <div><span>Active Ants</span><strong class="mono">{active_chat_ants}</strong></div>
                 <div><span>Messages</span><strong class="mono">{message_count}</strong></div>
+                <div><span>Top Owner</span><strong>{top_owner_label}</strong></div>
             </div>
         </a>
 "#,
@@ -711,6 +717,7 @@ async fn explorer_dashboard(
                     room_count = format_integer(room_count),
                     active_chat_ants = format_integer(active_chat_ants),
                     message_count = format_integer(message_count),
+                    top_owner_label = escape_html(top_owner_label),
                 )
             })
             .collect::<Vec<_>>();
@@ -730,6 +737,7 @@ async fn explorer_dashboard(
                 <div><span>Rooms</span><strong class="mono">{room_count}</strong></div>
                 <div><span>Active Ants</span><strong class="mono">{active_chat_ants}</strong></div>
                 <div><span>Messages</span><strong class="mono">{message_count}</strong></div>
+                <div><span>Top Owner</span><strong>{top_owner_label}</strong></div>
             </div>
         </a>
 "#,
@@ -738,6 +746,7 @@ async fn explorer_dashboard(
                         room_count = format_integer(row.room_count),
                         active_chat_ants = format_integer(row.active_chat_ants),
                         message_count = format_integer(row.message_count),
+                        top_owner_label = escape_html(&row.top_owner_label),
                     )
                 }),
         );
@@ -796,10 +805,10 @@ async fn explorer_dashboard(
     <article class="card section-surface">
         <div class="section-head">
             <div>
-                <p class="eyebrow">Worldwide Reach</p>
-                <h2>Top Worker Regions</h2>
+                <p class="eyebrow">ANT Territories</p>
+                <h2>All ANT Territories</h2>
             </div>
-            <span class="muted">Verified worker ants ranked by active country footprint.</span>
+            <span class="muted">Verified worker ants grouped across every active ANT Territory in the network.</span>
         </div>
         <div class="country-list">{country_rows_html}</div>
     </article>
@@ -1058,6 +1067,8 @@ async fn explorer_colony(
         })
         .ok_or_else(|| not_found(format!("colony {slug} not found")))?;
 
+    let room_profiles = load_colony_room_profiles_fast(&selected_label).await?;
+
     let selected_usage = metrics
         .group_usage
         .iter()
@@ -1068,6 +1079,7 @@ async fn explorer_colony(
             room_count: 0,
             active_chat_ants: 0,
             message_count: 0,
+            top_owner_label: "No owner yet".to_owned(),
         });
 
     let room_share = percentage(selected_usage.room_count, metrics.total_colony_rooms.max(1));
@@ -1085,6 +1097,7 @@ async fn explorer_colony(
                 room_count: 0,
                 active_chat_ants: 0,
                 message_count: 0,
+                top_owner_label: "No owner yet".to_owned(),
             });
         }
     }
@@ -1112,6 +1125,28 @@ async fn explorer_colony(
         })
         .collect::<Vec<_>>()
         .join("");
+
+    let room_profiles_html = if room_profiles.is_empty() {
+        "<p class=\"muted\">No owner rooms were found for this colony label yet.</p>".to_owned()
+    } else {
+        format!(
+            "<div class=\"list\">{}</div>",
+            room_profiles
+                .iter()
+                .map(|room| {
+                    format!(
+                        "<a class=\"list-row\" href=\"/explorer/rooms/{room_key}\"><span>{owner_label}</span><span>{ants} ants</span><span>{status}</span><span>{messages_30d} msgs / 30d</span></a>",
+                        room_key = escape_html(&room.room_key),
+                        owner_label = escape_html(&room.owner_label),
+                        ants = format_integer(room.ants_count),
+                        status = escape_html(&room.status),
+                        messages_30d = format_integer(room.messages_30d),
+                    )
+                })
+                .collect::<Vec<_>>()
+                .join("")
+        )
+    };
 
     let body = format!(
         r#"
@@ -1144,6 +1179,11 @@ async fn explorer_colony(
         <div class="detail-kicker">Network Context</div>
         <p class="metric mono">{countries}</p>
         <p class="metric-note">Global worker reach spans {countries} countries, while the colony engine is currently on block {latest_block}.</p>
+    </article>
+    <article class="card stat-card-pro spotlight-card">
+        <div class="detail-kicker">Top Owner</div>
+        <p class="metric break-anywhere">{top_owner_label}</p>
+        <p class="metric-note">Live owner label currently leading this colony group by chat participation and message flow.</p>
     </article>
 </section>
 <section class="card section-surface">
@@ -1185,6 +1225,16 @@ async fn explorer_colony(
     </div>
     <div class="list">{leaderboard_html}</div>
 </section>
+<section class="card section-surface">
+    <div class="section-head">
+        <div>
+            <p class="eyebrow">Owner Rooms</p>
+            <h2>Rooms In This Colony</h2>
+        </div>
+        <span class="muted">Click a room owner row to open the room profile with live ants and daily-to-monthly activity windows.</span>
+    </div>
+    {room_profiles_html}
+</section>
 "#,
         label = selected_label,
         rooms = format_integer(selected_usage.room_count),
@@ -1202,10 +1252,97 @@ async fn explorer_colony(
         sessions_left = format_integer(metrics.remaining_sessions_to_halving),
         active_miners = format_integer(metrics.total_active_miners),
         epoch_end = summary.current_epoch_end.to_rfc3339(),
+        top_owner_label = escape_html(&selected_usage.top_owner_label),
         leaderboard_html = leaderboard_html,
+        room_profiles_html = room_profiles_html,
     );
 
     Ok(Html(layout(&format!("Colony {}", selected_label), &body)))
+}
+
+async fn explorer_room(
+    Path(room_key): Path<String>,
+) -> Result<Html<String>, (StatusCode, Json<ApiError>)> {
+    let room = load_colony_room_profile_fast(&room_key)
+        .await?
+        .ok_or_else(|| not_found(format!("room {room_key} not found")))?;
+
+    let activity_note = match room.status.as_str() {
+        "Active" => "This room had message activity within the last 24 hours.",
+        "Warm" => "This room was active within the last 7 days.",
+        "Quiet" => "This room had activity in the last 30 days but not in the last week.",
+        _ => "This room has no tracked message activity in the last 30 days.",
+    };
+
+    let body = format!(
+        r#"
+<section class="hero compact-hero colony-hero">
+    <p class="eyebrow">Owner Room Profile</p>
+    <h1>{owner_label}</h1>
+    <p class="hero-sub muted">A focused room profile for this colony owner, including live ant participation, message totals, and recent activity windows.</p>
+    <div class="hero-tags">
+        <a class="pill pill-link" href="/explorer/colonies/{colony_slug}">Back To Colony</a>
+        <span class="pill">{status}</span>
+        <span class="pill mono">Room {room_key}</span>
+    </div>
+</section>
+<section class="grid grid-metrics colony-metrics-grid">
+    <article class="card stat-card-pro spotlight-card">
+        <div class="detail-kicker">Owner</div>
+        <p class="metric break-anywhere">{owner_label}</p>
+        <p class="metric-note">Owner profile label for this room inside the colony group.</p>
+    </article>
+    <article class="card stat-card-pro spotlight-card">
+        <div class="detail-kicker">Ants In Room</div>
+        <p class="metric mono">{ants_count}</p>
+        <p class="metric-note">Distinct ants who posted in this room.</p>
+    </article>
+    <article class="card stat-card-pro spotlight-card">
+        <div class="detail-kicker">Total Messages</div>
+        <p class="metric mono">{total_messages}</p>
+        <p class="metric-note">All tracked messages recorded for this room.</p>
+    </article>
+    <article class="card stat-card-pro spotlight-card">
+        <div class="detail-kicker">Room Status</div>
+        <p class="metric">{status}</p>
+        <p class="metric-note">{activity_note}</p>
+    </article>
+</section>
+<section class="card section-surface">
+    <div class="section-head">
+        <div><p class="eyebrow">Recent Activity</p><h2>Daily To Monthly Windows</h2></div>
+        <span class="muted">Short-range visibility for this owner room.</span>
+    </div>
+    <div class="details details-strong signal-grid">
+        <div><span>Messages 24h</span><strong class="mono">{messages_24h}</strong></div>
+        <div><span>Messages 7d</span><strong class="mono">{messages_7d}</strong></div>
+        <div><span>Messages 30d</span><strong class="mono">{messages_30d}</strong></div>
+        <div><span>Last Activity</span><strong class="mono break-anywhere">{last_activity_at}</strong></div>
+        <div><span>Room Created</span><strong class="mono break-anywhere">{room_created_at}</strong></div>
+        <div><span>Room Updated</span><strong class="mono break-anywhere">{room_updated_at}</strong></div>
+        <div><span>Owner User ID</span><strong class="mono">{owner_user_id}</strong></div>
+        <div><span>Colony Label</span><strong>{room_name}</strong></div>
+    </div>
+</section>
+"#,
+        owner_label = escape_html(&room.owner_label),
+        colony_slug = colony_slug(&room.room_name),
+        status = escape_html(&room.status),
+        room_key = escape_html(&room.room_key),
+        ants_count = format_integer(room.ants_count),
+        total_messages = format_integer(room.total_messages),
+        activity_note = activity_note,
+        messages_24h = format_integer(room.messages_24h),
+        messages_7d = format_integer(room.messages_7d),
+        messages_30d = format_integer(room.messages_30d),
+        last_activity_at = escape_html(room.last_activity_at.as_deref().unwrap_or("No activity yet")),
+        room_created_at = escape_html(room.room_created_at.as_deref().unwrap_or("Unknown")),
+        room_updated_at = escape_html(room.room_updated_at.as_deref().unwrap_or("Unknown")),
+        owner_user_id = format_integer(room.owner_user_id),
+        room_name = escape_html(&room.room_name),
+    );
+
+    Ok(Html(layout(&format!("Room {}", room.owner_label), &body)))
 }
 
 async fn explorer_blocks(AxumState(context): AxumState<RpcContext>) -> Html<String> {
@@ -1973,6 +2110,36 @@ async fn load_dashboard_metrics_fast() -> Result<db::DashboardMetrics, (StatusCo
 
 async fn try_load_dashboard_metrics_fast() -> Option<db::DashboardMetrics> {
     load_dashboard_metrics_fast().await.ok()
+}
+
+async fn load_colony_room_profiles_fast(
+    colony_label: &str,
+) -> Result<Vec<db::ColonyRoomProfileRow>, (StatusCode, Json<ApiError>)> {
+    let timeout_window = explorer_db_timeout();
+    let client = timeout(timeout_window, db::connect())
+        .await
+        .map_err(|_| service_unavailable(format!("postgres connect timed out after {} ms", timeout_window.as_millis())))?
+        .map_err(service_unavailable)?;
+
+    timeout(timeout_window, db::load_colony_room_profiles(&client, colony_label))
+        .await
+        .map_err(|_| service_unavailable(format!("postgres room query timed out after {} ms", timeout_window.as_millis())))?
+        .map_err(service_unavailable)
+}
+
+async fn load_colony_room_profile_fast(
+    room_key: &str,
+) -> Result<Option<db::ColonyRoomProfileRow>, (StatusCode, Json<ApiError>)> {
+    let timeout_window = explorer_db_timeout();
+    let client = timeout(timeout_window, db::connect())
+        .await
+        .map_err(|_| service_unavailable(format!("postgres connect timed out after {} ms", timeout_window.as_millis())))?
+        .map_err(service_unavailable)?;
+
+    timeout(timeout_window, db::load_colony_room_profile(&client, room_key))
+        .await
+        .map_err(|_| service_unavailable(format!("postgres room profile query timed out after {} ms", timeout_window.as_millis())))?
+        .map_err(service_unavailable)
 }
 
 async fn load_web2_account_fast(

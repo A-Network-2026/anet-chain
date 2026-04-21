@@ -35,6 +35,24 @@ pub struct ColonyGroupUsageRow {
     pub room_count: u64,
     pub active_chat_ants: u64,
     pub message_count: u64,
+    pub top_owner_label: String,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct ColonyRoomProfileRow {
+    pub room_key: String,
+    pub room_name: String,
+    pub owner_user_id: u64,
+    pub owner_label: String,
+    pub ants_count: u64,
+    pub total_messages: u64,
+    pub messages_24h: u64,
+    pub messages_7d: u64,
+    pub messages_30d: u64,
+    pub last_activity_at: Option<String>,
+    pub room_created_at: Option<String>,
+    pub room_updated_at: Option<String>,
+    pub status: String,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -318,7 +336,6 @@ pub async fn load_dashboard_metrics(client: &Client) -> Result<DashboardMetrics>
 
     let mut top_countries = country_rows
         .iter()
-        .take(6)
         .map(|row| DashboardCountryRow {
             country: row.get::<_, String>(0),
             workers: row.get::<_, i64>(1).max(0) as u64,
@@ -349,14 +366,41 @@ pub async fn load_dashboard_metrics(client: &Client) -> Result<DashboardMetrics>
             let usage = client
                 .query(
                     r#"
+                    WITH owner_room_stats AS (
+                        SELECT
+                            COALESCE(NULLIF(TRIM(r.room_name), ''), 'Worker Ants') AS room_name,
+                            r.owner_user_id,
+                            COALESCE(NULLIF(TRIM(u.referral_code), ''), SPLIT_PART(u.email, '@', 1), 'User ' || r.owner_user_id::text) AS owner_label,
+                            COUNT(DISTINCT m.user_id)::bigint AS active_chat_ants,
+                            COUNT(m.id)::bigint AS message_count
+                        FROM referral_chat_rooms r
+                        LEFT JOIN referral_group_messages m
+                            ON m.room_key = r.room_key
+                        LEFT JOIN users u
+                            ON u.id = r.owner_user_id
+                        GROUP BY 1, 2, 3
+                    ),
+                    top_owners AS (
+                        SELECT
+                            room_name,
+                            owner_label,
+                            ROW_NUMBER() OVER (
+                                PARTITION BY room_name
+                                ORDER BY active_chat_ants DESC, message_count DESC, owner_user_id ASC
+                            ) AS owner_rank
+                        FROM owner_room_stats
+                    )
                     SELECT
                         COALESCE(NULLIF(TRIM(r.room_name), ''), 'Worker Ants') AS room_name,
                         COUNT(DISTINCT r.room_key)::bigint AS room_count,
                         COUNT(DISTINCT m.user_id)::bigint AS active_chat_ants,
-                        COUNT(m.id)::bigint AS message_count
+                        COUNT(m.id)::bigint AS message_count,
+                        COALESCE(MAX(t.owner_label) FILTER (WHERE t.owner_rank = 1), 'No owner yet') AS top_owner_label
                     FROM referral_chat_rooms r
                     LEFT JOIN referral_group_messages m
                         ON m.room_key = r.room_key
+                    LEFT JOIN top_owners t
+                        ON t.room_name = COALESCE(NULLIF(TRIM(r.room_name), ''), 'Worker Ants')
                     GROUP BY 1
                     ORDER BY room_count DESC, active_chat_ants DESC, room_name ASC
                     "#,
@@ -376,6 +420,7 @@ pub async fn load_dashboard_metrics(client: &Client) -> Result<DashboardMetrics>
                         room_count: row.get::<_, i64>(1).max(0) as u64,
                         active_chat_ants: row.get::<_, i64>(2).max(0) as u64,
                         message_count: row.get::<_, i64>(3).max(0) as u64,
+                        top_owner_label: row.get::<_, String>(4),
                     })
                     .collect::<Vec<_>>(),
             )
@@ -443,6 +488,117 @@ pub async fn load_dashboard_metrics(client: &Client) -> Result<DashboardMetrics>
         total_group_messages,
         group_usage,
     })
+}
+
+pub async fn load_colony_room_profiles(
+    client: &Client,
+    colony_label: &str,
+) -> Result<Vec<ColonyRoomProfileRow>> {
+    let rows = client
+        .query(
+            r#"
+            SELECT
+                r.room_key,
+                COALESCE(NULLIF(TRIM(r.room_name), ''), 'Worker Ants') AS room_name,
+                r.owner_user_id,
+                COALESCE(NULLIF(TRIM(u.referral_code), ''), SPLIT_PART(u.email, '@', 1), 'User ' || r.owner_user_id::text) AS owner_label,
+                COUNT(DISTINCT m.user_id)::bigint AS ants_count,
+                COUNT(m.id)::bigint AS total_messages,
+                COUNT(m.id) FILTER (WHERE m.created_at >= NOW() - INTERVAL '1 day')::bigint AS messages_24h,
+                COUNT(m.id) FILTER (WHERE m.created_at >= NOW() - INTERVAL '7 days')::bigint AS messages_7d,
+                COUNT(m.id) FILTER (WHERE m.created_at >= NOW() - INTERVAL '30 days')::bigint AS messages_30d,
+                MAX(m.created_at) AS last_activity_at,
+                r.created_at,
+                r.updated_at
+            FROM referral_chat_rooms r
+            LEFT JOIN referral_group_messages m
+                ON m.room_key = r.room_key
+            LEFT JOIN users u
+                ON u.id = r.owner_user_id
+            WHERE COALESCE(NULLIF(TRIM(r.room_name), ''), 'Worker Ants') = $1
+            GROUP BY r.room_key, room_name, r.owner_user_id, owner_label, r.created_at, r.updated_at
+            ORDER BY ants_count DESC, total_messages DESC, r.owner_user_id ASC
+            "#,
+            &[&colony_label],
+        )
+        .await
+        .with_context(|| format!("failed to load room profiles for colony {colony_label}"))?;
+
+    Ok(rows.into_iter().map(map_colony_room_profile_row).collect())
+}
+
+pub async fn load_colony_room_profile(
+    client: &Client,
+    room_key: &str,
+) -> Result<Option<ColonyRoomProfileRow>> {
+    let row = client
+        .query_opt(
+            r#"
+            SELECT
+                r.room_key,
+                COALESCE(NULLIF(TRIM(r.room_name), ''), 'Worker Ants') AS room_name,
+                r.owner_user_id,
+                COALESCE(NULLIF(TRIM(u.referral_code), ''), SPLIT_PART(u.email, '@', 1), 'User ' || r.owner_user_id::text) AS owner_label,
+                COUNT(DISTINCT m.user_id)::bigint AS ants_count,
+                COUNT(m.id)::bigint AS total_messages,
+                COUNT(m.id) FILTER (WHERE m.created_at >= NOW() - INTERVAL '1 day')::bigint AS messages_24h,
+                COUNT(m.id) FILTER (WHERE m.created_at >= NOW() - INTERVAL '7 days')::bigint AS messages_7d,
+                COUNT(m.id) FILTER (WHERE m.created_at >= NOW() - INTERVAL '30 days')::bigint AS messages_30d,
+                MAX(m.created_at) AS last_activity_at,
+                r.created_at,
+                r.updated_at
+            FROM referral_chat_rooms r
+            LEFT JOIN referral_group_messages m
+                ON m.room_key = r.room_key
+            LEFT JOIN users u
+                ON u.id = r.owner_user_id
+            WHERE r.room_key = $1
+            GROUP BY r.room_key, room_name, r.owner_user_id, owner_label, r.created_at, r.updated_at
+            LIMIT 1
+            "#,
+            &[&room_key],
+        )
+        .await
+        .with_context(|| format!("failed to load room profile {room_key}"))?;
+
+    Ok(row.map(map_colony_room_profile_row))
+}
+
+fn map_colony_room_profile_row(row: tokio_postgres::Row) -> ColonyRoomProfileRow {
+    let messages_24h = row.get::<_, i64>(6).max(0) as u64;
+    let messages_7d = row.get::<_, i64>(7).max(0) as u64;
+    let messages_30d = row.get::<_, i64>(8).max(0) as u64;
+    let status = if messages_24h > 0 {
+        "Active"
+    } else if messages_7d > 0 {
+        "Warm"
+    } else if messages_30d > 0 {
+        "Quiet"
+    } else {
+        "Dormant"
+    };
+
+    ColonyRoomProfileRow {
+        room_key: row.get::<_, String>(0),
+        room_name: row.get::<_, String>(1),
+        owner_user_id: row.get::<_, i64>(2).max(0) as u64,
+        owner_label: row.get::<_, String>(3),
+        ants_count: row.get::<_, i64>(4).max(0) as u64,
+        total_messages: row.get::<_, i64>(5).max(0) as u64,
+        messages_24h,
+        messages_7d,
+        messages_30d,
+        last_activity_at: row
+            .get::<_, Option<chrono::DateTime<chrono::Utc>>>(9)
+            .map(|value| value.to_rfc3339()),
+        room_created_at: row
+            .get::<_, Option<chrono::DateTime<chrono::Utc>>>(10)
+            .map(|value| value.to_rfc3339()),
+        room_updated_at: row
+            .get::<_, Option<chrono::DateTime<chrono::Utc>>>(11)
+            .map(|value| value.to_rfc3339()),
+        status: status.to_owned(),
+    }
 }
 
 async fn ledger_capabilities(client: &Client) -> Result<LedgerCapabilities> {
