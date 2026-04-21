@@ -1,4 +1,4 @@
-use std::net::SocketAddr;
+use std::{net::SocketAddr, time::Duration};
 
 use anyhow::Result;
 use axum::{
@@ -9,6 +9,7 @@ use axum::{
     Json, Router,
 };
 use serde::{Deserialize, Serialize};
+use tokio::time::timeout;
 
 use crate::{
     db,
@@ -149,7 +150,7 @@ async fn ready(
         state.accounts.len()
     };
 
-    if db::connect().await.is_err() {
+    if !postgres_ready_fast().await {
         return Err(service_unavailable(format!(
             "service is degraded: postgres unreachable, genesis_accounts_loaded={genesis_accounts}"
         )));
@@ -257,10 +258,7 @@ async fn post_transaction(
 async fn get_web2_account(
     Path(address): Path<String>,
 ) -> Result<Json<Web2AccountResponse>, (StatusCode, Json<ApiError>)> {
-    let client = db::connect().await.map_err(service_unavailable)?;
-    let account = db::load_web2_account(&client, &address)
-        .await
-        .map_err(service_unavailable)?;
+    let account = load_web2_account_fast(&address).await?;
 
     account
         .map(|account| {
@@ -283,10 +281,7 @@ async fn get_full_account(
         state.account_view(&address)
     };
 
-    let client = db::connect().await.map_err(service_unavailable)?;
-    let web2 = db::load_web2_account(&client, &address)
-        .await
-        .map_err(service_unavailable)?;
+    let web2 = load_web2_account_fast(&address).await?;
 
     match (onchain, web2) {
         (Some(onchain), Some(web2)) => Ok(Json(HybridAccountResponse {
@@ -343,10 +338,7 @@ async fn get_investor_metrics(
         state.network_summary()
     };
 
-    let client = db::connect().await.map_err(service_unavailable)?;
-    let metrics = db::load_dashboard_metrics(&client)
-        .await
-        .map_err(service_unavailable)?;
+    let metrics = load_dashboard_metrics_fast().await?;
 
     Ok(Json(InvestorMetricsResponse {
         chain_id: summary.chain_id,
@@ -366,10 +358,7 @@ async fn explorer_dashboard(AxumState(context): AxumState<RpcContext>) -> Html<S
         (state.network_summary(), state.latest_blocks(8))
     };
 
-    let dashboard_metrics = match db::connect().await {
-        Ok(client) => db::load_dashboard_metrics(&client).await.ok(),
-        Err(_) => None,
-    };
+    let dashboard_metrics = try_load_dashboard_metrics_fast().await;
 
     let blocks_html = if latest_blocks.is_empty() {
         "<p class=\"muted\">No blocks have been created yet.</p>".to_owned()
@@ -936,10 +925,7 @@ async fn explorer_colony(
         state.network_summary()
     };
 
-    let client = db::connect().await.map_err(service_unavailable)?;
-    let metrics = db::load_dashboard_metrics(&client)
-        .await
-        .map_err(service_unavailable)?;
+    let metrics = load_dashboard_metrics_fast().await?;
 
     let selected_label = metrics
         .group_usage
@@ -1295,7 +1281,7 @@ async fn explorer_health(AxumState(context): AxumState<RpcContext>) -> Html<Stri
         state.network_summary()
     };
 
-    let postgres_ready = db::connect().await.is_ok();
+    let postgres_ready = postgres_ready_fast().await;
     let health_preview = pretty_json(&HealthResponse {
         status: "ok",
         chain_id: summary.chain_id.clone(),
@@ -1544,10 +1530,7 @@ async fn explorer_account(
         (state.account_view(&address), state.all_blocks())
     };
 
-    let client = db::connect().await.map_err(service_unavailable)?;
-    let web2 = db::load_web2_account(&client, &address)
-        .await
-        .map_err(service_unavailable)?;
+    let web2 = try_load_web2_account_fast(&address).await;
 
     if onchain.is_none() && web2.is_none() {
         return Err(not_found(format!("account {address} not found")));
@@ -1704,6 +1687,55 @@ fn service_unavailable(error: impl ToString) -> (StatusCode, Json<ApiError>) {
             error: error.to_string(),
         }),
     )
+}
+
+fn explorer_db_timeout() -> Duration {
+    std::env::var("ANET_EXPLORER_DB_TIMEOUT_MS")
+        .ok()
+        .and_then(|value| value.trim().parse::<u64>().ok())
+        .filter(|value| *value > 0)
+        .map(Duration::from_millis)
+        .unwrap_or_else(|| Duration::from_millis(1500))
+}
+
+async fn postgres_ready_fast() -> bool {
+    matches!(timeout(explorer_db_timeout(), db::connect()).await, Ok(Ok(_)))
+}
+
+async fn load_dashboard_metrics_fast() -> Result<db::DashboardMetrics, (StatusCode, Json<ApiError>)> {
+    let timeout_window = explorer_db_timeout();
+    let client = timeout(timeout_window, db::connect())
+        .await
+        .map_err(|_| service_unavailable(format!("postgres connect timed out after {} ms", timeout_window.as_millis())))?
+        .map_err(service_unavailable)?;
+
+    timeout(timeout_window, db::load_dashboard_metrics(&client))
+        .await
+        .map_err(|_| service_unavailable(format!("postgres metrics query timed out after {} ms", timeout_window.as_millis())))?
+        .map_err(service_unavailable)
+}
+
+async fn try_load_dashboard_metrics_fast() -> Option<db::DashboardMetrics> {
+    load_dashboard_metrics_fast().await.ok()
+}
+
+async fn load_web2_account_fast(
+    address: &str,
+) -> Result<Option<db::Web2AccountRow>, (StatusCode, Json<ApiError>)> {
+    let timeout_window = explorer_db_timeout();
+    let client = timeout(timeout_window, db::connect())
+        .await
+        .map_err(|_| service_unavailable(format!("postgres connect timed out after {} ms", timeout_window.as_millis())))?
+        .map_err(service_unavailable)?;
+
+    timeout(timeout_window, db::load_web2_account(&client, address))
+        .await
+        .map_err(|_| service_unavailable(format!("postgres account query timed out after {} ms", timeout_window.as_millis())))?
+        .map_err(service_unavailable)
+}
+
+async fn try_load_web2_account_fast(address: &str) -> Option<db::Web2AccountRow> {
+    load_web2_account_fast(address).await.ok().flatten()
 }
 
 fn layout(title: &str, body: &str) -> String {
