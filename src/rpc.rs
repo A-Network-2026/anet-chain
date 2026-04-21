@@ -849,21 +849,28 @@ async fn explorer_dashboard(
     let transfer_panel_html = format!(
         r#"
 <section class="card section-surface">
-    <div class="section-head"><div><p class="eyebrow">Worker Transfer</p><h2>Transfer</h2></div><span class="muted">Submit an ANT-denominated transfer to the mempool for inclusion in the next fast transfer block. Web2 mining sessions remain 6 hours and are separate from this chain cadence.</span></div>
+    <div class="section-head"><div><p class="eyebrow">Worker Transfer</p><h2>Transfer</h2></div><span class="muted">Submit a testnet transfer to the mempool for inclusion in the next fast transfer block. This form uses ANET for user input, while the chain stores exact values in ANTS where 100,000,000 ANTS = 1 ANET.</span></div>
+    <div class="details details-strong" style="margin-bottom: 18px;">
+        <div><span>Input Unit</span><strong class="mono">ANET</strong></div>
+        <div><span>Chain Unit</span><strong class="mono">ANTS</strong></div>
+        <div><span>Conversion</span><strong class="mono">1 ANET = 100,000,000 ANTS</strong></div>
+        <div><span>Eligibility Rule</span><strong>Both wallets need at least 1,000 Web2 sessions</strong></div>
+    </div>
     <form id="tx-form" class="tx-form">
         <label><span>From Wallet</span><input id="tx-from" placeholder="ANET..." required /></label>
         <label><span>To Wallet</span><input id="tx-to" placeholder="ANET..." required /></label>
-        <label><span>Amount (ANTS)</span><input id="tx-amount" type="number" min="1" step="1" placeholder="4882812" required /></label>
-        <label><span>Fee (ANTS)</span><input id="tx-fee" type="number" min="0" step="1" value="0" required /></label>
+        <label><span>Amount (ANET)</span><input id="tx-amount" type="number" min="0.00000001" step="0.00000001" placeholder="0.04882812" required /></label>
+        <label><span>Fee (ANET)</span><input id="tx-fee" type="number" min="0" step="0.00000001" value="0" required /></label>
         <label><span>Memo (Optional)</span><input id="tx-memo" maxlength="160" placeholder="What this transfer is for" /></label>
         <label><span>Sender Seed Phrase</span><input id="tx-seed" type="password" placeholder="12-word wallet seed" required /></label>
         <button type="submit">Queue Transaction</button>
     </form>
-    <div id="tx-result" class="tx-result muted">Transactions remain in the mempool until the next TPoW transfer block is created. This explorer currently uses seed-based sender authorization for testnet compatibility with existing ANET wallets.</div>
+    <div id="tx-result" class="tx-result muted">Enter values in ANET. The explorer converts them into exact integer ANTS before submission so the chain can record the transfer precisely. Transactions remain in the mempool until the next TPoW transfer block is created.</div>
 </section>
 <script>
     const countdownNode = document.getElementById('countdown');
     let remaining = Number(countdownNode?.dataset.seconds || 0);
+    const ANTS_PER_ANET = 100000000;
     const tick = () => {{
         const hours = String(Math.floor(remaining / 3600)).padStart(2, '0');
         const minutes = String(Math.floor((remaining % 3600) / 60)).padStart(2, '0');
@@ -881,10 +888,33 @@ async fn explorer_dashboard(
     const feeInput = document.getElementById('tx-fee');
     const memoInput = document.getElementById('tx-memo');
     const seedInput = document.getElementById('tx-seed');
+    const formatAnetInput = (ants) => {{
+        const safeAnts = Number(ants || 0);
+        const whole = Math.floor(safeAnts / ANTS_PER_ANET);
+        const fraction = String(safeAnts % ANTS_PER_ANET).padStart(8, '0').replace(/0+$/, '');
+        return fraction ? `${{whole}}.${{fraction}}` : `${{whole}}`;
+    }};
+    const parseAnetToAnts = (value, fieldLabel) => {{
+        const trimmed = String(value || '').trim();
+        if (!trimmed) throw new Error(`${{fieldLabel}} is required`);
+        if (!/^\d+(\.\d{{0,8}})?$/.test(trimmed)) {{
+            throw new Error(`${{fieldLabel}} must use ANET format with up to 8 decimal places`);
+        }}
+        const [wholePart, fractionPart = ''] = trimmed.split('.');
+        const whole = BigInt(wholePart || '0');
+        const fraction = BigInt((fractionPart + '00000000').slice(0, 8));
+        const ants = whole * BigInt(ANTS_PER_ANET) + fraction;
+        if (ants > BigInt(Number.MAX_SAFE_INTEGER)) {{
+            throw new Error(`${{fieldLabel}} is too large to submit from this browser`);
+        }}
+        return Number(ants);
+    }};
     if (params.get('from')) fromInput.value = params.get('from');
     if (params.get('to')) toInput.value = params.get('to');
-    if (params.get('amount_ants')) amountInput.value = params.get('amount_ants');
-    if (params.get('fee_ants')) feeInput.value = params.get('fee_ants');
+    if (params.get('amount_anet')) amountInput.value = params.get('amount_anet');
+    else if (params.get('amount_ants')) amountInput.value = formatAnetInput(params.get('amount_ants'));
+    if (params.get('fee_anet')) feeInput.value = params.get('fee_anet');
+    else if (params.get('fee_ants')) feeInput.value = formatAnetInput(params.get('fee_ants'));
     if (params.get('memo')) memoInput.value = params.get('memo');
 
     const txForm = document.getElementById('tx-form');
@@ -895,21 +925,23 @@ async fn explorer_dashboard(
         txResult.className = 'tx-result muted';
 
         try {{
+            const amountAnts = parseAnetToAnts(amountInput.value, 'Amount');
+            const feeAnts = parseAnetToAnts(feeInput.value, 'Fee');
             const response = await fetch('/transactions', {{
                 method: 'POST',
                 headers: {{ 'Content-Type': 'application/json' }},
                 body: JSON.stringify({{
                     from: fromInput.value.trim(),
                     to: toInput.value.trim(),
-                    amount_ants: Number(amountInput.value || 0),
-                    fee_ants: Number(feeInput.value || 0),
+                    amount_ants: amountAnts,
+                    fee_ants: feeAnts,
                     memo: memoInput.value.trim(),
                     sender_seed: seedInput.value.trim()
                 }})
             }});
             const result = await response.json();
             if (!response.ok) throw new Error(result.error || 'Transaction request failed');
-            txResult.innerHTML = `Queued transaction <strong>${{result.transaction_id}}</strong>.`;
+            txResult.innerHTML = `Queued transaction <strong>${{result.transaction_id}}</strong>. Submitted as <strong>${{amountInput.value}}</strong> ANET with <strong>${{feeInput.value}}</strong> ANET fee.`;
             txResult.className = 'tx-result ok';
             memoInput.value = '';
             seedInput.value = '';
