@@ -12,6 +12,7 @@ Rust-based ANET Layer 1 testnet node for A-Network. It performs Genesis Activati
 - Layer 1 transfer blocks can run independently at a much faster cadence
 - After startup, new Web2 mining balance can be activated into the running chain as incremental ANTS settlements
 - Validators are wallet addresses with at least one completed, non-flagged mining session and no ban flag
+- For durable deployments, keep both `genesis.json` and `chain.json` on persistent storage so redeploys do not restart the ledger from block `#0`
 
 ## Web2 sync behavior
 
@@ -19,6 +20,7 @@ Rust-based ANET Layer 1 testnet node for A-Network. It performs Genesis Activati
 - After the node starts, it can poll PostgreSQL and settle only the newly mined Web2 ANTS delta for each wallet
 - The node tracks how much Web2 balance has already been activated, so on-chain spending is not re-credited on the next sync
 - Set `ANET_WEB2_SYNC_SECONDS=0` to disable periodic sync; default is `60` seconds
+- `ANET_GENESIS_PATH` and `ANET_CHAIN_PATH` let you move the node state onto a persistent volume without changing CLI commands
 
 ## Commands
 
@@ -97,6 +99,8 @@ RUST_LOG=info
 PORT=10000
 ANET_EPOCH_SECONDS=2
 ANET_WEB2_SYNC_SECONDS=60
+ANET_GENESIS_PATH=/var/data/anet/config/genesis.json
+ANET_CHAIN_PATH=/var/data/anet/data/chain.json
 ```
 
 Notes:
@@ -104,6 +108,7 @@ Notes:
 - `DATABASE_URL` must point to the same PostgreSQL instance that holds your A-Network `users` table.
 - `PGSSLMODE=require` is the right setting for hosted PostgreSQL on Render or most managed providers.
 - `ANET_EPOCH_SECONDS=2` is the default fast transfer-block cadence. This does not change the 6-hour Web2 mining session duration.
+- On Render, attach a persistent disk and point both `ANET_GENESIS_PATH` and `ANET_CHAIN_PATH` into that mounted path so block history and activated snapshots survive redeploys.
 - Render will inject its own `PORT`; if so, that runtime value overrides the example above.
 
 ## Run locally
@@ -121,7 +126,7 @@ Then open:
 
 ## Render
 
-The included `render.yaml` builds the Rust service and starts it with `--bootstrap --start-node`. Render will inject `PORT`, and the node binds to `0.0.0.0:$PORT` automatically when `--bind` is not set. Local development defaults to port `8080`.
+The included `render.yaml` builds the Rust service, starts it with `--bootstrap --start-node`, and mounts a persistent disk at `/var/data/anet`. Render will inject `PORT`, and the node binds to `0.0.0.0:$PORT` automatically when `--bind` is not set. Local development defaults to port `8080`.
 
 ## Docker
 

@@ -25,11 +25,11 @@ struct Cli {
     #[arg(long)]
     bootstrap: bool,
 
-    #[arg(long, default_value = "config/genesis.json")]
-    genesis_path: PathBuf,
+    #[arg(long)]
+    genesis_path: Option<PathBuf>,
 
-    #[arg(long, default_value = "data/chain.json")]
-    chain_path: PathBuf,
+    #[arg(long)]
+    chain_path: Option<PathBuf>,
 
     #[arg(long)]
     bind: Option<String>,
@@ -50,38 +50,41 @@ async fn main() -> Result<()> {
         return Ok(());
     }
 
+    let genesis_path = resolve_path(cli.genesis_path, "ANET_GENESIS_PATH", "config/genesis.json");
+    let chain_path = resolve_path(cli.chain_path, "ANET_CHAIN_PATH", "data/chain.json");
+
     let mut genesis = None;
 
     if cli.init_genesis {
-        let generated = activation::activate_genesis(&cli.genesis_path).await?;
-        tracing::info!(path = %cli.genesis_path.display(), accounts = generated.accounts.len(), "completed Genesis Activation from the Ant Ledger");
+        let generated = activation::activate_genesis(&genesis_path).await?;
+        tracing::info!(path = %genesis_path.display(), accounts = generated.accounts.len(), "completed Genesis Activation from the Ant Ledger");
         genesis = Some(generated);
     }
 
     if cli.bootstrap {
         let loaded = match genesis.clone() {
             Some(genesis) => genesis,
-            None if cli.genesis_path.exists() => activation::load_genesis(&cli.genesis_path)?,
-            None => activation::activate_genesis(&cli.genesis_path).await?,
+            None if genesis_path.exists() => activation::load_genesis(&genesis_path)?,
+            None => activation::activate_genesis(&genesis_path).await?,
         };
-        state::bootstrap_chain_store(&loaded, &cli.chain_path)?;
-        tracing::info!(path = %cli.chain_path.display(), "bootstrapped local chain storage");
+        state::bootstrap_chain_store(&loaded, &chain_path)?;
+        tracing::info!(path = %chain_path.display(), "bootstrapped local chain storage");
         genesis = Some(loaded);
     }
 
     if cli.start_node {
         let loaded = match genesis {
             Some(genesis) => genesis,
-            None if cli.genesis_path.exists() => activation::load_genesis(&cli.genesis_path)?,
-            None => activation::activate_genesis(&cli.genesis_path).await?,
+            None if genesis_path.exists() => activation::load_genesis(&genesis_path)?,
+            None => activation::activate_genesis(&genesis_path).await?,
         };
 
         let epoch_seconds = resolve_epoch_seconds(cli.epoch_seconds)?;
 
         let mut node_state = state::NodeState::from_genesis(
             loaded,
-            cli.genesis_path.clone(),
-            cli.chain_path.clone(),
+            genesis_path.clone(),
+            chain_path.clone(),
             epoch_seconds,
         )?;
         match load_postgres_sync_data().await {
@@ -224,4 +227,14 @@ fn sync_interval_seconds() -> Result<Option<u64>> {
         return Ok(None);
     }
     Ok(Some(seconds))
+}
+
+fn resolve_path(path: Option<PathBuf>, env_key: &str, default: &str) -> PathBuf {
+    path
+        .or_else(|| {
+            std::env::var_os(env_key)
+                .filter(|value| !value.is_empty())
+                .map(PathBuf::from)
+        })
+        .unwrap_or_else(|| PathBuf::from(default))
 }
