@@ -1,6 +1,6 @@
 # ANET Layer 1 Testnet
 
-Rust-based ANET Layer 1 testnet node for A-Network. It performs Genesis Activation from the Web2 Ant Ledger into `config/genesis.json`, keeps ledger accounting in ANTS, displays balances in ANET, runs a fee-only Time-Based Proof-of-Work (TPoW) chain on 6-hour epochs, and can continuously settle newly mined Web2 ANTS into the running testnet.
+Rust-based ANET Layer 1 testnet node for A-Network. It performs Genesis Activation from the Web2 Ant Ledger into `config/genesis.json`, keeps ledger accounting in ANTS, displays balances in ANET, runs a fee-only Time-Based Proof-of-Work (TPoW) chain on fast transfer epochs, and can continuously settle newly mined Web2 ANTS into the running testnet.
 
 ## Design rules
 
@@ -8,6 +8,8 @@ Rust-based ANET Layer 1 testnet node for A-Network. It performs Genesis Activati
 - `100,000,000 ANTS = 1 ANET`
 - No new ANET minting exists on this testnet
 - The Ant Ledger becomes the chain at Genesis Activation
+- Web2 miners still complete 6-hour proof-of-time sessions in the backend
+- Layer 1 transfer blocks can run independently at a much faster cadence
 - After startup, new Web2 mining balance can be activated into the running chain as incremental ANTS settlements
 - Validators are wallet addresses with at least one completed, non-flagged mining session and no ban flag
 
@@ -93,7 +95,7 @@ DATABASE_URL=postgres://USER:PASSWORD@HOST:5432/DBNAME
 PGSSLMODE=require
 RUST_LOG=info
 PORT=10000
-ANET_EPOCH_SECONDS=21600
+ANET_EPOCH_SECONDS=2
 ANET_WEB2_SYNC_SECONDS=60
 ```
 
@@ -101,7 +103,7 @@ Notes:
 
 - `DATABASE_URL` must point to the same PostgreSQL instance that holds your A-Network `users` table.
 - `PGSSLMODE=require` is the right setting for hosted PostgreSQL on Render or most managed providers.
-- `ANET_EPOCH_SECONDS=21600` keeps the default 6-hour worker epoch. For testing only, you can temporarily lower it.
+- `ANET_EPOCH_SECONDS=2` is the default fast transfer-block cadence. This does not change the 6-hour Web2 mining session duration.
 - Render will inject its own `PORT`; if so, that runtime value overrides the example above.
 
 ## Run locally
@@ -163,6 +165,6 @@ docker pull ghcr.io/<owner>/anet-testnet:latest
 
 ## Production notes
 
-- `ANET_EPOCH_SECONDS` can override the default 6-hour TPoW epoch for controlled test environments.
+- `ANET_EPOCH_SECONDS` can override the default fast transfer-block cadence.
 - Chain persistence is atomically written to `data/chain.json` and validated against `chain_id`, `genesis_time`, hash linkage, and epoch ordering on startup.
 - `/health` is a lightweight liveness endpoint; `/ready` reports service readiness and PostgreSQL reachability.

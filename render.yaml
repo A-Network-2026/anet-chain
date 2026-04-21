@@ -13,3 +13,7 @@ services:
         value: info
       - key: PGSSLMODE
         value: require
+      - key: ANET_EPOCH_SECONDS
+        value: 2
+      - key: ANET_WEB2_SYNC_SECONDS
+        value: 60

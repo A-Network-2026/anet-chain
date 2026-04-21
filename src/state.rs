@@ -41,6 +41,7 @@ pub struct AccountView {
 #[derive(Debug, Clone, Serialize)]
 pub struct NetworkSummary {
     pub chain_id: String,
+    pub epoch_seconds: u64,
     pub total_ants: u64,
     pub total_anet: String,
     pub active_miners: usize,
@@ -228,6 +229,7 @@ impl NodeState {
 
         NetworkSummary {
             chain_id: self.chain_id.clone(),
+            epoch_seconds: self.epoch_seconds,
             total_ants,
             total_anet: format_anet_fixed(total_ants),
             active_miners: self.eligible_miners.len(),

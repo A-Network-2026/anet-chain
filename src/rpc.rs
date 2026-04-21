@@ -422,8 +422,8 @@ async fn explorer_dashboard(AxumState(context): AxumState<RpcContext>) -> Html<S
         format!(
             r#"
         <div>
-            <span>Consensus</span>
-            <strong>6 Hour Worker Epoch</strong>
+            <span>Transfer Cadence</span>
+            <strong>{epoch_label}</strong>
         </div>
         <div>
             <span>Activated Supply</span>
@@ -438,6 +438,7 @@ async fn explorer_dashboard(AxumState(context): AxumState<RpcContext>) -> Html<S
             <strong class=\"break-anywhere\">{epoch_end}</strong>
         </div>
 "#,
+            epoch_label = format_transfer_epoch_label(summary.epoch_seconds),
             total_anet = summary.total_anet,
             countdown = seconds_to_countdown(summary.seconds_until_epoch_end),
             epoch_end = summary.current_epoch_end.to_rfc3339(),
@@ -516,9 +517,9 @@ async fn explorer_dashboard(AxumState(context): AxumState<RpcContext>) -> Html<S
         <p class="metric-note">Most recent finalized block height on the activated ledger.</p>
     </article>
     <article class="card stat-card-pro spotlight-card">
-        <div class="detail-kicker">Epoch Countdown</div>
+        <div class="detail-kicker">Next Transfer Block</div>
         <p class="metric mono" id="countdown" data-seconds="{seconds}">{countdown}</p>
-        <p class="metric-note break-anywhere">Epoch closes at {epoch_end}</p>
+        <p class="metric-note break-anywhere">Transfer block closes at {epoch_end}. Web2 miners still complete 6-hour sessions off-chain.</p>
     </article>
 "#,
             activated_anet = summary.total_anet,
@@ -836,7 +837,7 @@ async fn explorer_dashboard(AxumState(context): AxumState<RpcContext>) -> Html<S
     <div class="list">{blocks_html}</div>
 </section>
 <section class="card section-surface">
-    <div class="section-head"><div><p class="eyebrow">Worker Transfer</p><h2>Transfer</h2></div><span class="muted">Submit an ANT-denominated transfer to the mempool for inclusion in the next worker epoch block.</span></div>
+    <div class="section-head"><div><p class="eyebrow">Worker Transfer</p><h2>Transfer</h2></div><span class="muted">Submit an ANT-denominated transfer to the mempool for inclusion in the next fast transfer block. Web2 mining sessions remain 6 hours and are separate from this chain cadence.</span></div>
     <form id="tx-form" class="tx-form">
         <label><span>From Wallet</span><input id="tx-from" placeholder="ANET..." required /></label>
         <label><span>To Wallet</span><input id="tx-to" placeholder="ANET..." required /></label>
@@ -845,7 +846,7 @@ async fn explorer_dashboard(AxumState(context): AxumState<RpcContext>) -> Html<S
         <label><span>Sender Seed Phrase</span><input id="tx-seed" type="password" placeholder="12-word wallet seed" required /></label>
         <button type="submit">Queue Transaction</button>
     </form>
-    <div id="tx-result" class="tx-result muted">Transactions remain in the mempool until the next TPoW block is created. This explorer currently uses seed-based sender authorization for testnet compatibility with existing ANET wallets.</div>
+    <div id="tx-result" class="tx-result muted">Transactions remain in the mempool until the next TPoW transfer block is created. This explorer currently uses seed-based sender authorization for testnet compatibility with existing ANET wallets.</div>
 </section>
 <script>
     const countdownNode = document.getElementById('countdown');
@@ -1939,6 +1940,30 @@ fn seconds_to_countdown(seconds: i64) -> String {
     let minutes = (safe % 3600) / 60;
     let seconds = safe % 60;
     format!("{hours:02}:{minutes:02}:{seconds:02}")
+}
+
+fn format_transfer_epoch_label(epoch_seconds: u64) -> String {
+    if epoch_seconds == 1 {
+        return "1 Second Transfer Block".to_owned();
+    }
+
+    if epoch_seconds < 60 {
+        return format!("{epoch_seconds} Second Transfer Blocks");
+    }
+
+    if epoch_seconds == 60 {
+        return "1 Minute Transfer Blocks".to_owned();
+    }
+
+    if epoch_seconds < 3600 {
+        return format!("{} Minute Transfer Blocks", epoch_seconds / 60);
+    }
+
+    if epoch_seconds == crate::consensus::DEFAULT_WORKER_SESSION_SECONDS {
+        return "6 Hour Transfer Blocks".to_owned();
+    }
+
+    format!("{} Hour Transfer Blocks", epoch_seconds / 3600)
 }
 
 fn yes_no(value: bool) -> &'static str {
