@@ -439,13 +439,15 @@ async fn explorer_dashboard(AxumState(context): AxumState<RpcContext>) -> Html<S
             r#"
     <article class="card stat-card-pro spotlight-card">
         <div class="detail-kicker">Total ANTS Accumulated</div>
-        <p class="metric mono">{accumulated_anet} ANET</p>
-        <p class="metric-note break-anywhere">{accumulated_ants} ANTS mined, worked, and accumulated across the production colony economy.</p>
+        <p class="metric metric-finance"><span class="metric-amount">{accumulated_anet}</span><span class="metric-unit">ANET</span></p>
+        <p class="metric-sub mono">{accumulated_ants} ANTS</p>
+        <p class="metric-note">Mined, worked, and accumulated across the production colony economy.</p>
     </article>
     <article class="card stat-card-pro spotlight-card">
         <div class="detail-kicker">Activated On-Chain Supply</div>
-        <p class="metric mono">{activated_anet} ANET</p>
-        <p class="metric-note break-anywhere">{activated_ants} ANTS already settled into the Layer 1 activated ledger.</p>
+        <p class="metric metric-finance"><span class="metric-amount">{activated_anet}</span><span class="metric-unit">ANET</span></p>
+        <p class="metric-sub mono">{activated_ants} ANTS</p>
+        <p class="metric-note">Already settled into the Layer 1 activated ledger.</p>
     </article>
     <article class="card stat-card-pro spotlight-card">
         <div class="detail-kicker">Worldwide Worker Base</div>
@@ -468,9 +470,9 @@ async fn explorer_dashboard(AxumState(context): AxumState<RpcContext>) -> Html<S
         <p class="metric-note">Ants active in colony group chat. {group_rooms} rooms and {group_messages} messages tracked live.</p>
     </article>
 "#,
-            accumulated_anet = state::format_anet_fixed(metrics.total_accumulated_ants),
+            accumulated_anet = format_anet_display(metrics.total_accumulated_ants),
             accumulated_ants = format_integer(metrics.total_accumulated_ants),
-            activated_anet = summary.total_anet,
+            activated_anet = format_anet_display(summary.total_ants),
             activated_ants = format_integer(summary.total_ants),
             real_miners = format_integer(metrics.total_real_miners),
             verified_workers = format_integer(metrics.total_workers),
@@ -512,8 +514,9 @@ async fn explorer_dashboard(AxumState(context): AxumState<RpcContext>) -> Html<S
             r#"
     <article class="card stat-card-pro spotlight-card">
         <div class="detail-kicker">Activated On-Chain Supply</div>
-        <p class="metric mono">{activated_anet} ANET</p>
-        <p class="metric-note break-anywhere">{activated_ants} ANTS already settled into the Layer 1 activated ledger.</p>
+        <p class="metric metric-finance"><span class="metric-amount">{activated_anet}</span><span class="metric-unit">ANET</span></p>
+        <p class="metric-sub mono">{activated_ants} ANTS</p>
+        <p class="metric-note">Already settled into the Layer 1 activated ledger.</p>
     </article>
     <article class="card stat-card-pro spotlight-card">
         <div class="detail-kicker">Active Validators</div>
@@ -527,7 +530,7 @@ async fn explorer_dashboard(AxumState(context): AxumState<RpcContext>) -> Html<S
         <p class="metric-note break-anywhere">This settlement window closes at {epoch_end}. A block is created only when transfers or newly synchronized ANTS supply exist.</p>
     </article>
 "#,
-            activated_anet = summary.total_anet,
+            activated_anet = format_anet_display(summary.total_ants),
             activated_ants = format_integer(summary.total_ants),
             active_miners = format_integer(summary.active_miners as u64),
             latest_block_card = latest_block_card,
@@ -1830,6 +1833,10 @@ fn layout(title: &str, body: &str) -> String {
         .pill-link {{ transition: transform .18s ease, border-color .18s ease, background .18s ease; }}
         .pill-link:hover {{ transform: translateY(-1px); border-color: rgba(34,231,184,0.38); background: rgba(34,231,184,0.12); color: var(--accent-2); }}
         .metric {{ font-family: 'Orbitron', sans-serif; font-size: clamp(1.75rem, 4vw, 3rem); line-height: 1.05; margin: 10px 0 10px; color: #fff; overflow-wrap: anywhere; word-break: break-word; }}
+        .metric-finance {{ display: flex; flex-direction: column; align-items: flex-start; gap: 10px; margin-bottom: 8px; }}
+        .metric-amount {{ font-size: clamp(1.6rem, 3vw, 2.7rem); line-height: 1.02; letter-spacing: 0.01em; word-break: normal; overflow-wrap: normal; }}
+        .metric-unit {{ display: inline-flex; align-items: center; padding: 6px 10px; border-radius: 999px; border: 1px solid rgba(34,231,184,0.24); background: rgba(34,231,184,0.08); color: var(--accent-2); font-family: 'Space Grotesk', sans-serif; font-size: 0.78rem; font-weight: 700; letter-spacing: 0.14em; text-transform: uppercase; }}
+        .metric-sub {{ margin: 0 0 8px; color: #d6e8ff; font-size: 0.96rem; line-height: 1.45; letter-spacing: 0.01em; }}
         .metric-compact {{ font-size: clamp(1.2rem, 2.6vw, 2.05rem); line-height: 1.14; overflow-wrap: normal; word-break: normal; }}
         .metric-chain {{ font-size: clamp(1.7rem, 3.2vw, 2.5rem); line-height: 1.08; }}
         .metric-note {{ color: var(--muted); font-size: 0.95rem; line-height: 1.6; margin: 0; overflow-wrap: anywhere; }}
@@ -2051,6 +2058,24 @@ fn format_integer(value: u64) -> String {
     }
 
     formatted.chars().rev().collect()
+}
+
+fn format_anet_display(ants: u64) -> String {
+    const ANTS_PER_ANET: u64 = 100_000_000;
+
+    let whole = ants / ANTS_PER_ANET;
+    let fraction = ants % ANTS_PER_ANET;
+
+    if fraction == 0 {
+        return format_integer(whole);
+    }
+
+    let mut fraction_text = format!("{fraction:08}");
+    while fraction_text.ends_with('0') {
+        fraction_text.pop();
+    }
+
+    format!("{}.{}", format_integer(whole), fraction_text)
 }
 
 fn format_percent(value: f64) -> String {
