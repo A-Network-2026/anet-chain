@@ -23,10 +23,8 @@ RUN apt-get update \
 COPY --from=builder /app/target/release/anet-testnet /usr/local/bin/anet-testnet
 COPY config ./config
 
-RUN mkdir -p /app/data \
+RUN mkdir -p /app/data /var/data/anet/config /var/data/anet/data \
     && chown -R anet:anet /app
-
-USER anet
 
 ENV PORT=8080
 EXPOSE 8080
