@@ -12,6 +12,7 @@ use crate::activation::ANTS_PER_SESSION;
 pub struct MiningAccountRow {
     pub wallet_address: String,
     pub sessions: u64,
+    pub ants_balance: u64,
 }
 
 #[derive(Debug, Clone)]
@@ -125,7 +126,8 @@ pub async fn load_genesis_accounts(client: &Client) -> Result<Vec<MiningAccountR
         r#"
         SELECT
             wallet_address,
-            effective_sessions AS sessions
+                        effective_sessions AS sessions,
+                        GREATEST(stored_ants_balance, effective_sessions * 4882812::bigint) AS ants_balance
         FROM ledger
         WHERE wallet_address IS NOT NULL
           AND is_deleted = false
@@ -144,6 +146,7 @@ pub async fn load_genesis_accounts(client: &Client) -> Result<Vec<MiningAccountR
         .map(|row| MiningAccountRow {
             wallet_address: row.get::<_, String>(0),
             sessions: row.get::<_, i64>(1).max(0) as u64,
+            ants_balance: row.get::<_, i64>(2).max(0) as u64,
         })
         .collect())
 }

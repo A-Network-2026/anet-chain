@@ -32,7 +32,7 @@ pub async fn activate_genesis(path: &Path) -> Result<GenesisConfig> {
         .into_iter()
         .map(|row| GenesisAccount {
             address: row.wallet_address,
-            ants_balance: row.sessions.saturating_mul(ANTS_PER_SESSION),
+            ants_balance: row.ants_balance.max(row.sessions.saturating_mul(ANTS_PER_SESSION)),
             sessions: row.sessions,
         })
         .collect();

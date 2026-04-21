@@ -1,6 +1,6 @@
 # ANET Layer 1 Testnet
 
-Rust-based ANET Layer 1 testnet node for A-Network. It performs Genesis Activation from the Web2 Ant Ledger into `config/genesis.json`, keeps ledger accounting in ANTS, displays balances in ANET, and runs a fee-only Time-Based Proof-of-Work (TPoW) chain on 6-hour epochs.
+Rust-based ANET Layer 1 testnet node for A-Network. It performs Genesis Activation from the Web2 Ant Ledger into `config/genesis.json`, keeps ledger accounting in ANTS, displays balances in ANET, runs a fee-only Time-Based Proof-of-Work (TPoW) chain on 6-hour epochs, and can continuously settle newly mined Web2 ANTS into the running testnet.
 
 ## Design rules
 
@@ -8,7 +8,15 @@ Rust-based ANET Layer 1 testnet node for A-Network. It performs Genesis Activati
 - `100,000,000 ANTS = 1 ANET`
 - No new ANET minting exists on this testnet
 - The Ant Ledger becomes the chain at Genesis Activation
+- After startup, new Web2 mining balance can be activated into the running chain as incremental ANTS settlements
 - Validators are wallet addresses with at least one completed, non-flagged mining session and no ban flag
+
+## Web2 sync behavior
+
+- Genesis Activation imports the current Web2 ledger snapshot into `config/genesis.json`
+- After the node starts, it can poll PostgreSQL and settle only the newly mined Web2 ANTS delta for each wallet
+- The node tracks how much Web2 balance has already been activated, so on-chain spending is not re-credited on the next sync
+- Set `ANET_WEB2_SYNC_SECONDS=0` to disable periodic sync; default is `60` seconds
 
 ## Commands
 
@@ -86,6 +94,7 @@ PGSSLMODE=require
 RUST_LOG=info
 PORT=10000
 ANET_EPOCH_SECONDS=21600
+ANET_WEB2_SYNC_SECONDS=60
 ```
 
 Notes:

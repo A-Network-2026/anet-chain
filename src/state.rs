@@ -25,6 +25,7 @@ pub type SharedState = Arc<RwLock<NodeState>>;
 pub struct AccountState {
     pub address: String,
     pub ants_balance: u64,
+    pub activated_ants: u64,
     pub sessions: u64,
 }
 
@@ -56,6 +57,12 @@ struct ChainStore {
     blocks: Vec<Block>,
 }
 
+#[derive(Debug, Clone, Serialize)]
+pub struct ActivationSyncResult {
+    pub accounts_updated: usize,
+    pub credited_ants: u64,
+}
+
 #[derive(Debug)]
 pub struct NodeState {
     pub chain_id: String,
@@ -64,12 +71,18 @@ pub struct NodeState {
     pub eligible_miners: Vec<String>,
     pub mempool: Vec<Transaction>,
     pub blocks: Vec<Block>,
+    pub genesis_path: PathBuf,
     pub chain_path: PathBuf,
     pub epoch_seconds: u64,
 }
 
 impl NodeState {
-    pub fn from_genesis(genesis: GenesisConfig, chain_path: PathBuf, epoch_seconds: u64) -> Result<Self> {
+    pub fn from_genesis(
+        genesis: GenesisConfig,
+        genesis_path: PathBuf,
+        chain_path: PathBuf,
+        epoch_seconds: u64,
+    ) -> Result<Self> {
         let mut accounts = HashMap::new();
         for account in genesis.accounts {
             accounts.insert(
@@ -77,6 +90,7 @@ impl NodeState {
                 AccountState {
                     address: account.address,
                     ants_balance: account.ants_balance,
+                    activated_ants: account.ants_balance,
                     sessions: account.sessions,
                 },
             );
@@ -100,6 +114,7 @@ impl NodeState {
             eligible_miners,
             mempool: Vec::new(),
             blocks,
+            genesis_path,
             chain_path,
             epoch_seconds,
         })
@@ -114,9 +129,62 @@ impl NodeState {
             self.accounts.entry(validator.clone()).or_insert(AccountState {
                 address: validator.clone(),
                 ants_balance: 0,
+                activated_ants: 0,
                 sessions: 0,
             });
         }
+    }
+
+    pub fn sync_activated_accounts(
+        &mut self,
+        activated_accounts: Vec<crate::activation::GenesisAccount>,
+    ) -> Result<ActivationSyncResult> {
+        let mut accounts_updated = 0_usize;
+        let mut credited_ants = 0_u64;
+        let mut metadata_changed = false;
+
+        for activated in activated_accounts {
+            let entry = self
+                .accounts
+                .entry(activated.address.clone())
+                .or_insert(AccountState {
+                    address: activated.address.clone(),
+                    ants_balance: 0,
+                    activated_ants: 0,
+                    sessions: 0,
+                });
+
+            if activated.sessions > entry.sessions {
+                entry.sessions = activated.sessions;
+                metadata_changed = true;
+            }
+
+            if activated.ants_balance > entry.activated_ants {
+                let delta = activated
+                    .ants_balance
+                    .checked_sub(entry.activated_ants)
+                    .ok_or_else(|| anyhow!("activation delta underflowed"))?;
+                entry.ants_balance = entry
+                    .ants_balance
+                    .checked_add(delta)
+                    .ok_or_else(|| anyhow!("account activation overflowed"))?;
+                entry.activated_ants = activated.ants_balance;
+                credited_ants = credited_ants
+                    .checked_add(delta)
+                    .ok_or_else(|| anyhow!("credited activation total overflowed"))?;
+                accounts_updated += 1;
+                metadata_changed = true;
+            }
+        }
+
+        if metadata_changed {
+            self.persist_genesis_snapshot()?;
+        }
+
+        Ok(ActivationSyncResult {
+            accounts_updated,
+            credited_ants,
+        })
     }
 
     pub fn last_epoch_start(&self) -> Option<DateTime<Utc>> {
@@ -274,6 +342,29 @@ impl NodeState {
         write_atomic(&self.chain_path, &encoded)?;
         Ok(())
     }
+
+    fn persist_genesis_snapshot(&self) -> Result<()> {
+        let mut accounts = self
+            .accounts
+            .values()
+            .filter(|account| account.activated_ants > 0 || account.sessions > 0)
+            .map(|account| crate::activation::GenesisAccount {
+                address: account.address.clone(),
+                ants_balance: account.activated_ants,
+                sessions: account.sessions,
+            })
+            .collect::<Vec<_>>();
+        accounts.sort_by(|left, right| left.address.cmp(&right.address));
+
+        crate::activation::write_genesis(
+            &self.genesis_path,
+            &crate::activation::GenesisConfig {
+                chain_id: self.chain_id.clone(),
+                genesis_time: self.genesis_time,
+                accounts,
+            },
+        )
+    }
 }
 
 pub fn bootstrap_chain_store(genesis: &GenesisConfig, chain_path: &Path) -> Result<()> {
@@ -382,6 +473,7 @@ fn apply_block(accounts: &mut HashMap<String, AccountState>, block: &Block) -> R
         let recipient = accounts.entry(transaction.to.clone()).or_insert(AccountState {
             address: transaction.to.clone(),
             ants_balance: 0,
+            activated_ants: 0,
             sessions: 0,
         });
         recipient.ants_balance = recipient
@@ -404,6 +496,7 @@ fn distribute_fees(accounts: &mut HashMap<String, AccountState>, block: &Block) 
             .or_insert(AccountState {
                 address: SYSTEM_FEE_RESERVE_ADDRESS.to_owned(),
                 ants_balance: 0,
+                activated_ants: 0,
                 sessions: 0,
             });
         reserve.ants_balance = reserve
@@ -418,6 +511,7 @@ fn distribute_fees(accounts: &mut HashMap<String, AccountState>, block: &Block) 
         let account = accounts.entry(miner.clone()).or_insert(AccountState {
             address: miner.clone(),
             ants_balance: 0,
+            activated_ants: 0,
             sessions: 0,
         });
         account.ants_balance = account
@@ -432,6 +526,7 @@ fn distribute_fees(accounts: &mut HashMap<String, AccountState>, block: &Block) 
             .or_insert(AccountState {
                 address: SYSTEM_FEE_RESERVE_ADDRESS.to_owned(),
                 ants_balance: 0,
+                activated_ants: 0,
                 sessions: 0,
             });
         reserve.ants_balance = reserve

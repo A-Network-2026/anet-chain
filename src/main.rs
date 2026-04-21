@@ -10,6 +10,7 @@ use std::{net::SocketAddr, path::PathBuf, sync::Arc};
 
 use anyhow::{Context, Result};
 use clap::{CommandFactory, Parser};
+use tokio::time::{self, Duration};
 use tokio::sync::RwLock;
 
 #[derive(Debug, Parser)]
@@ -77,15 +78,31 @@ async fn main() -> Result<()> {
 
         let epoch_seconds = resolve_epoch_seconds(cli.epoch_seconds)?;
 
-        let mut node_state = state::NodeState::from_genesis(loaded, cli.chain_path.clone(), epoch_seconds)?;
-        if let Ok(client) = db::connect().await {
-            match db::load_eligible_validators(&client).await {
-                Ok(validators) if !validators.is_empty() => node_state.replace_validators(validators),
-                Ok(_) => tracing::warn!("no eligible validators were returned by PostgreSQL"),
-                Err(error) => tracing::warn!(?error, "failed to refresh validator set from PostgreSQL"),
+        let mut node_state = state::NodeState::from_genesis(
+            loaded,
+            cli.genesis_path.clone(),
+            cli.chain_path.clone(),
+            epoch_seconds,
+        )?;
+        match load_postgres_sync_data().await {
+            Ok((activated_accounts, validators)) => {
+                let sync = node_state.sync_activated_accounts(activated_accounts)?;
+                if sync.accounts_updated > 0 {
+                    tracing::info!(
+                        accounts_updated = sync.accounts_updated,
+                        credited_ants = sync.credited_ants,
+                        "applied startup Web2 activation sync"
+                    );
+                }
+                if !validators.is_empty() {
+                    node_state.replace_validators(validators);
+                } else {
+                    tracing::warn!("no eligible validators were returned by PostgreSQL");
+                }
             }
-        } else {
-            tracing::warn!("postgres is unavailable; starting with validators from genesis.json");
+            Err(error) => {
+                tracing::warn!(?error, "postgres sync unavailable; starting from local activated snapshot");
+            }
         }
 
         let shared_state = Arc::new(RwLock::new(node_state));
@@ -95,6 +112,38 @@ async fn main() -> Result<()> {
                 tracing::error!(?error, "consensus loop exited");
             }
         });
+
+        if let Some(sync_interval_seconds) = sync_interval_seconds()? {
+            let sync_state = shared_state.clone();
+            tokio::spawn(async move {
+                let mut interval = time::interval(Duration::from_secs(sync_interval_seconds));
+                interval.tick().await;
+                loop {
+                    interval.tick().await;
+                    match load_postgres_sync_data().await {
+                        Ok((activated_accounts, validators)) => {
+                            let mut state = sync_state.write().await;
+                            match state.sync_activated_accounts(activated_accounts) {
+                                Ok(sync) => {
+                                    if !validators.is_empty() {
+                                        state.replace_validators(validators);
+                                    }
+                                    if sync.accounts_updated > 0 {
+                                        tracing::info!(
+                                            accounts_updated = sync.accounts_updated,
+                                            credited_ants = sync.credited_ants,
+                                            "applied periodic Web2 activation sync"
+                                        );
+                                    }
+                                }
+                                Err(error) => tracing::warn!(?error, "failed to apply periodic Web2 activation sync"),
+                            }
+                        }
+                        Err(error) => tracing::warn!(?error, "failed to load PostgreSQL sync data"),
+                    }
+                }
+            });
+        }
 
         let bind_addr = resolve_bind_addr(cli.bind)?;
         rpc::run_server(shared_state, bind_addr).await?;
@@ -145,4 +194,34 @@ fn init_tracing() {
         .with_target(false)
         .compact()
         .init();
+}
+
+async fn load_postgres_sync_data() -> Result<(Vec<activation::GenesisAccount>, Vec<String>)> {
+    let client = db::connect().await?;
+    let activated_accounts = db::load_genesis_accounts(&client)
+        .await?
+        .into_iter()
+        .map(|row| activation::GenesisAccount {
+            address: row.wallet_address,
+            ants_balance: row.ants_balance,
+            sessions: row.sessions,
+        })
+        .collect();
+    let validators = db::load_eligible_validators(&client).await?;
+    Ok((activated_accounts, validators))
+}
+
+fn sync_interval_seconds() -> Result<Option<u64>> {
+    let raw = std::env::var("ANET_WEB2_SYNC_SECONDS").unwrap_or_else(|_| "60".to_owned());
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Ok(Some(60));
+    }
+    let seconds = trimmed
+        .parse::<u64>()
+        .with_context(|| format!("failed to parse ANET_WEB2_SYNC_SECONDS={trimmed}"))?;
+    if seconds == 0 {
+        return Ok(None);
+    }
+    Ok(Some(seconds))
 }
