@@ -1537,7 +1537,7 @@ async fn explorer_account(
         .as_ref()
         .map(|account| yes_no(account.is_eligible))
         .unwrap_or("No");
-    let combined_ants = onchain_ants.saturating_add(web2_ants);
+    let combined_ants = onchain_ants.max(web2_ants);
     let session_ants = sessions.saturating_mul(crate::activation::ANTS_PER_SESSION);
     let mut incoming_transfers = 0_u64;
     let mut outgoing_transfers = 0_u64;
