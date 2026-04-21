@@ -1,7 +1,7 @@
 use std::time::Duration;
 
 use anyhow::Result;
-use chrono::{DateTime, TimeDelta, TimeZone, Utc};
+use chrono::{DateTime, TimeZone, Utc};
 
 use crate::state::SharedState;
 
@@ -19,34 +19,15 @@ pub fn current_epoch_window(now: DateTime<Utc>, epoch_seconds: u64) -> (DateTime
     )
 }
 
-pub fn epoch_window_from_start(
-    epoch_start: DateTime<Utc>,
-    epoch_seconds: u64,
-) -> (DateTime<Utc>, DateTime<Utc>) {
-    let epoch_end = epoch_start
-        + TimeDelta::seconds(i64::try_from(epoch_seconds).expect("epoch seconds fit in i64"));
-    (epoch_start, epoch_end)
-}
-
 pub async fn run_consensus(state: SharedState, epoch_seconds: u64) -> Result<()> {
     loop {
         let now = Utc::now();
-        let (current_epoch_start, _) = current_epoch_window(now, epoch_seconds);
+        let (current_epoch_start, current_epoch_end) = current_epoch_window(now, epoch_seconds);
 
         {
             let mut state = state.write().await;
-            let epoch_delta = TimeDelta::seconds(
-                i64::try_from(epoch_seconds).expect("epoch seconds fit in i64"),
-            );
-            let mut next_epoch_start = state
-                .last_epoch_start()
-                .map(|last_epoch_start| last_epoch_start + epoch_delta)
-                .unwrap_or(current_epoch_start);
-
-            while next_epoch_start <= current_epoch_start {
-                let (epoch_start, epoch_end) = epoch_window_from_start(next_epoch_start, epoch_seconds);
-                state.create_block(epoch_start, epoch_end)?;
-                next_epoch_start = epoch_end;
+            if state.has_pending_block_work() && !state.has_block_in_epoch(current_epoch_start) {
+                state.create_block(current_epoch_start, current_epoch_end)?;
             }
         }
 

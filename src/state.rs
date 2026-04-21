@@ -72,6 +72,7 @@ pub struct NodeState {
     pub eligible_miners: Vec<String>,
     pub mempool: Vec<Transaction>,
     pub blocks: Vec<Block>,
+    pub pending_activated_supply_ants: u64,
     pub genesis_path: PathBuf,
     pub chain_path: PathBuf,
     pub epoch_seconds: u64,
@@ -115,6 +116,7 @@ impl NodeState {
             eligible_miners,
             mempool: Vec::new(),
             blocks,
+            pending_activated_supply_ants: 0,
             genesis_path,
             chain_path,
             epoch_seconds,
@@ -173,6 +175,10 @@ impl NodeState {
                 credited_ants = credited_ants
                     .checked_add(delta)
                     .ok_or_else(|| anyhow!("credited activation total overflowed"))?;
+                self.pending_activated_supply_ants = self
+                    .pending_activated_supply_ants
+                    .checked_add(delta)
+                    .ok_or_else(|| anyhow!("pending activation total overflowed"))?;
                 accounts_updated += 1;
                 metadata_changed = true;
             }
@@ -186,10 +192,6 @@ impl NodeState {
             accounts_updated,
             credited_ants,
         })
-    }
-
-    pub fn last_epoch_start(&self) -> Option<DateTime<Utc>> {
-        self.blocks.last().map(|block| block.epoch_start)
     }
 
     pub fn all_blocks(&self) -> Vec<Block> {
@@ -284,6 +286,17 @@ impl NodeState {
         Ok(transaction_id)
     }
 
+    pub fn has_pending_block_work(&self) -> bool {
+        !self.mempool.is_empty() || self.pending_activated_supply_ants > 0
+    }
+
+    pub fn has_block_in_epoch(&self, epoch_start: DateTime<Utc>) -> bool {
+        self.blocks
+            .last()
+            .map(|block| block.epoch_start == epoch_start)
+            .unwrap_or(false)
+    }
+
     pub fn create_block(
         &mut self,
         epoch_start: DateTime<Utc>,
@@ -297,6 +310,7 @@ impl NodeState {
             .unwrap_or_else(|| "GENESIS".to_owned());
         let miners = self.eligible_miners.clone();
         let transactions = std::mem::take(&mut self.mempool);
+        let activated_supply_ants = std::mem::take(&mut self.pending_activated_supply_ants);
 
         let block = Block::new(
             block_height,
@@ -304,6 +318,7 @@ impl NodeState {
             epoch_end,
             previous_hash,
             transactions,
+            activated_supply_ants,
             miners,
         )?;
 
@@ -320,6 +335,7 @@ impl NodeState {
             block_height = block.block_height,
             hash = %block.hash,
             tx_count = block.transactions.len(),
+            activated_supply_ants = block.activated_supply_ants,
             miners = block.miners.len(),
             total_fees_ants = block.total_fees_ants,
             "created TPoW block"
