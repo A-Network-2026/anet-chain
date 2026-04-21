@@ -495,7 +495,7 @@ async fn explorer_dashboard(AxumState(context): AxumState<RpcContext>) -> Html<S
                     r#"<a class="card stat-card-pro spotlight-card card-link" href="/explorer/blocks/{height}">
         <div class="detail-kicker">Latest Block</div>
         <p class="metric mono">#{height}</p>
-        <p class="metric-note">Most recent finalized block height on the activated ledger.</p>
+        <p class="metric-note">Most recent finalized settlement block on the activated ledger.</p>
     </a>"#,
                 )
             })
@@ -503,7 +503,7 @@ async fn explorer_dashboard(AxumState(context): AxumState<RpcContext>) -> Html<S
                 r#"<article class="card stat-card-pro spotlight-card">
         <div class="detail-kicker">Latest Block</div>
         <p class="metric mono">Pending</p>
-        <p class="metric-note">Most recent finalized block height on the activated ledger.</p>
+        <p class="metric-note">No settlement block has been finalized yet.</p>
     </article>"#
                     .to_owned()
             });
@@ -522,9 +522,9 @@ async fn explorer_dashboard(AxumState(context): AxumState<RpcContext>) -> Html<S
     </article>
     {latest_block_card}
     <article class="card stat-card-pro spotlight-card">
-        <div class="detail-kicker">Next Transfer Block</div>
+        <div class="detail-kicker">Current Window Ends</div>
         <p class="metric mono" id="countdown" data-seconds="{seconds}">{countdown}</p>
-        <p class="metric-note break-anywhere">Transfer block closes at {epoch_end}. Web2 miners still complete 6-hour sessions off-chain.</p>
+        <p class="metric-note break-anywhere">This settlement window closes at {epoch_end}. A block is created only when transfers or newly synchronized ANTS supply exist.</p>
     </article>
 "#,
             activated_anet = summary.total_anet,
@@ -1304,7 +1304,7 @@ async fn explorer_health(AxumState(context): AxumState<RpcContext>) -> Html<Stri
                 r#"<a class="card stat-card-pro spotlight-card card-link" href="/explorer/blocks/{height}">
         <div class="detail-kicker">Latest Block</div>
         <p class="metric mono">#{height}</p>
-        <p class="metric-note">Most recent finalized transfer block.</p>
+        <p class="metric-note">Most recent finalized settlement block.</p>
     </a>"#,
             )
         })
@@ -1312,7 +1312,7 @@ async fn explorer_health(AxumState(context): AxumState<RpcContext>) -> Html<Stri
             r#"<article class="card stat-card-pro spotlight-card">
         <div class="detail-kicker">Latest Block</div>
         <p class="metric mono">Pending</p>
-        <p class="metric-note">Most recent finalized transfer block.</p>
+        <p class="metric-note">No settlement block has been finalized yet.</p>
     </article>"#
                 .to_owned()
         });
@@ -1322,12 +1322,12 @@ async fn explorer_health(AxumState(context): AxumState<RpcContext>) -> Html<Stri
 <section class="hero compact-hero">
     <p class="eyebrow">Node Monitor</p>
     <h1>Colony Health Dashboard</h1>
-    <p class="hero-sub muted">A branded health and readiness screen for the ANET node. Fast Layer 1 transfer blocks run independently from the 6-hour Web2 mining session model.</p>
+    <p class="hero-sub muted">A branded health and readiness screen for the ANET node. Layer 1 opens 2-second settlement windows while Web2 mining sessions remain on the separate 6-hour model.</p>
 </section>
 <section class="grid grid-metrics">
     <article class="card stat-card-pro spotlight-card">
         <div class="detail-kicker">Chain ID</div>
-        <p class="metric mono break-anywhere">{chain_id}</p>
+        <p class="metric metric-chain mono break-anywhere">{chain_id}</p>
         <p class="metric-note">Current Layer 1 ledger identity.</p>
     </article>
     {latest_block_card}
@@ -1337,14 +1337,14 @@ async fn explorer_health(AxumState(context): AxumState<RpcContext>) -> Html<Stri
         <p class="metric-note">Database reachability for validator refresh and Web2 visibility.</p>
     </article>
     <article class="card stat-card-pro spotlight-card">
-        <div class="detail-kicker">Next Transfer Block</div>
+        <div class="detail-kicker">Current Window Ends</div>
         <p class="metric mono">{countdown}</p>
-        <p class="metric-note break-anywhere">Current transfer block closes at {epoch_end}. Web2 miners still complete 6-hour sessions off-chain.</p>
+        <p class="metric-note break-anywhere">This settlement window closes at {epoch_end}. A block is created only when transfers or newly synchronized ANTS supply exist.</p>
     </article>
     <article class="card stat-card-pro spotlight-card">
-        <div class="detail-kicker">Transfer Cadence</div>
-        <p class="metric mono">{epoch_label}</p>
-        <p class="metric-note">Current Layer 1 block timing for wallet-to-wallet transfers.</p>
+        <div class="detail-kicker">Settlement Window</div>
+        <p class="metric metric-compact mono">{epoch_label}</p>
+        <p class="metric-note">Current Layer 1 settlement cadence for transfers and synchronized supply.</p>
     </article>
 </section>
 <section class="grid grid-two">
@@ -1830,6 +1830,8 @@ fn layout(title: &str, body: &str) -> String {
         .pill-link {{ transition: transform .18s ease, border-color .18s ease, background .18s ease; }}
         .pill-link:hover {{ transform: translateY(-1px); border-color: rgba(34,231,184,0.38); background: rgba(34,231,184,0.12); color: var(--accent-2); }}
         .metric {{ font-family: 'Orbitron', sans-serif; font-size: clamp(1.75rem, 4vw, 3rem); line-height: 1.05; margin: 10px 0 10px; color: #fff; overflow-wrap: anywhere; word-break: break-word; }}
+        .metric-compact {{ font-size: clamp(1.2rem, 2.6vw, 2.05rem); line-height: 1.14; overflow-wrap: normal; word-break: normal; }}
+        .metric-chain {{ font-size: clamp(1.7rem, 3.2vw, 2.5rem); line-height: 1.08; }}
         .metric-note {{ color: var(--muted); font-size: 0.95rem; line-height: 1.6; margin: 0; overflow-wrap: anywhere; }}
         .eyebrow {{ margin: 0 0 10px; color: var(--accent-2); text-transform: uppercase; letter-spacing: 0.12em; font-size: 11px; font-weight: 700; }}
         .muted {{ color: var(--muted); }}
@@ -2011,26 +2013,26 @@ fn seconds_to_countdown(seconds: i64) -> String {
 
 fn format_transfer_epoch_label(epoch_seconds: u64) -> String {
     if epoch_seconds == 1 {
-        return "1 Second Transfer Block".to_owned();
+        return "1s Settlement Window".to_owned();
     }
 
     if epoch_seconds < 60 {
-        return format!("{epoch_seconds} Second Transfer Blocks");
+        return format!("{epoch_seconds}s Settlement Window");
     }
 
     if epoch_seconds == 60 {
-        return "1 Minute Transfer Blocks".to_owned();
+        return "1m Settlement Window".to_owned();
     }
 
     if epoch_seconds < 3600 {
-        return format!("{} Minute Transfer Blocks", epoch_seconds / 60);
+        return format!("{}m Settlement Window", epoch_seconds / 60);
     }
 
     if epoch_seconds == crate::consensus::DEFAULT_WORKER_SESSION_SECONDS {
-        return "6 Hour Transfer Blocks".to_owned();
+        return "6h Settlement Window".to_owned();
     }
 
-    format!("{} Hour Transfer Blocks", epoch_seconds / 3600)
+    format!("{}h Settlement Window", epoch_seconds / 3600)
 }
 
 fn yes_no(value: bool) -> &'static str {
