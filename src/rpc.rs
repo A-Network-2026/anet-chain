@@ -3,13 +3,14 @@ use std::{net::SocketAddr, time::Duration};
 use anyhow::Result;
 use axum::{
     extract::{Path, Query, State as AxumState},
-    http::{header::ACCEPT, HeaderMap, StatusCode},
+    http::{header::ACCEPT, HeaderMap, Method, StatusCode},
     response::{Html, IntoResponse, Redirect},
     routing::{get, post},
     Json, Router,
 };
 use serde::{Deserialize, Serialize};
 use tokio::time::timeout;
+use tower_http::cors::{Any, CorsLayer};
 
 use crate::{
     db,
@@ -86,6 +87,10 @@ struct ExplorerSearchQuery {
 
 pub async fn run_server(state: SharedState, bind_addr: SocketAddr) -> Result<()> {
     let context = RpcContext { state };
+    let cors = CorsLayer::new()
+        .allow_origin(Any)
+        .allow_methods([Method::GET, Method::POST, Method::OPTIONS])
+        .allow_headers(Any);
 
     let router = Router::new()
         .route("/", get(root))
@@ -108,7 +113,8 @@ pub async fn run_server(state: SharedState, bind_addr: SocketAddr) -> Result<()>
         .route("/explorer/blocks", get(explorer_blocks))
         .route("/explorer/blocks/:height", get(explorer_block))
         .route("/explorer/accounts/:address", get(explorer_account))
-        .with_state(context);
+        .with_state(context)
+        .layer(cors);
 
     let listener = tokio::net::TcpListener::bind(bind_addr).await?;
     tracing::info!(address = %bind_addr, "rpc server listening");
