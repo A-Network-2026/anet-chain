@@ -12,6 +12,8 @@ pub struct Transaction {
     pub to: String,
     pub amount_ants: u64,
     pub fee_ants: u64,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub memo: String,
     pub timestamp: DateTime<Utc>,
 }
 
@@ -21,6 +23,8 @@ pub struct TransactionRequest {
     pub to: String,
     pub amount_ants: u64,
     pub fee_ants: u64,
+    #[serde(default)]
+    pub memo: String,
     pub sender_seed: String,
 }
 
@@ -28,6 +32,7 @@ impl TransactionRequest {
     pub fn into_transaction(self) -> Result<Transaction> {
         let from = self.from.trim().to_uppercase();
         let to = self.to.trim().to_uppercase();
+        let memo = self.memo.trim().to_owned();
         let sender_seed = self.sender_seed.trim().to_owned();
 
         if sender_seed.is_empty() {
@@ -48,6 +53,7 @@ impl TransactionRequest {
             to,
             amount_ants: self.amount_ants,
             fee_ants: self.fee_ants,
+            memo,
             timestamp: Utc::now(),
         };
         tx.validate()?;
@@ -79,6 +85,14 @@ impl Transaction {
 
         if !is_valid_anet_wallet(&self.to) {
             return Err(anyhow!("transaction recipient must be a valid ANET wallet"));
+        }
+
+        if self.memo.chars().count() > 160 {
+            return Err(anyhow!("transaction memo must be 160 characters or fewer"));
+        }
+
+        if self.memo.chars().any(|ch| ch.is_control() && !matches!(ch, '\n' | '\r' | '\t')) {
+            return Err(anyhow!("transaction memo contains unsupported control characters"));
         }
 
         Ok(())
@@ -134,11 +148,13 @@ mod tests {
             to: "ANET1234567890ABCDEF1234567890ABCDEF1234".to_owned(),
             amount_ants: 100,
             fee_ants: 1,
+            memo: "Payroll settlement".to_owned(),
             sender_seed: seed.to_owned(),
         };
 
         let transaction = request.into_transaction().expect("transaction should validate");
         assert_eq!(transaction.amount_ants, 100);
+        assert_eq!(transaction.memo, "Payroll settlement");
     }
 
     #[test]
@@ -148,6 +164,7 @@ mod tests {
             to: "ANETFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFF".to_owned(),
             amount_ants: 100,
             fee_ants: 1,
+            memo: String::new(),
             sender_seed: "apple banana cat dog earth fire gold house ice jungle king lemon".to_owned(),
         };
 

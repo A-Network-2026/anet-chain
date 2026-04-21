@@ -6,6 +6,9 @@ services:
     healthCheckPath: /health
     buildCommand: cargo build --release
     startCommand: ./target/release/anet-testnet --bootstrap --start-node
+    disks:
+      - name: anet-data
+        mountPath: /var/data/anet
     envVars:
       - key: PORT
         value: 8080
@@ -17,3 +20,7 @@ services:
         value: 2
       - key: ANET_WEB2_SYNC_SECONDS
         value: 60
+      - key: ANET_GENESIS_PATH
+        value: /var/data/anet/config/genesis.json
+      - key: ANET_CHAIN_PATH
+        value: /var/data/anet/data/chain.json

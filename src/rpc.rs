@@ -85,6 +85,12 @@ struct ExplorerSearchQuery {
     q: String,
 }
 
+#[derive(Debug, Deserialize, Default)]
+struct ExplorerDashboardQuery {
+    view: Option<String>,
+    from: Option<String>,
+}
+
 pub async fn run_server(state: SharedState, bind_addr: SocketAddr) -> Result<()> {
     let context = RpcContext { state };
     let cors = CorsLayer::new()
@@ -358,11 +364,16 @@ async fn get_investor_metrics(
     .into_response())
 }
 
-async fn explorer_dashboard(AxumState(context): AxumState<RpcContext>) -> Html<String> {
+async fn explorer_dashboard(
+    Query(query): Query<ExplorerDashboardQuery>,
+    AxumState(context): AxumState<RpcContext>,
+) -> Html<String> {
     let (summary, latest_blocks) = {
         let state = context.state.read().await;
         (state.network_summary(), state.latest_blocks(8))
     };
+
+    let transfer_only = query.view.as_deref() == Some("transfer");
 
     let dashboard_metrics = try_load_dashboard_metrics_fast().await;
 
@@ -441,19 +452,27 @@ async fn explorer_dashboard(AxumState(context): AxumState<RpcContext>) -> Html<S
     };
 
     let investor_cards_html = if let Some(metrics) = dashboard_metrics.as_ref() {
+        let supply_delta_ants = summary.total_ants.abs_diff(metrics.total_accumulated_ants);
+
         format!(
             r#"
     <article class="card stat-card-pro spotlight-card">
-        <div class="detail-kicker">Total ANTS Accumulated</div>
+        <div class="detail-kicker">Production Accumulated Output</div>
         <p class="metric metric-finance"><span class="metric-amount">{accumulated_anet}</span><span class="metric-unit">ANET</span></p>
         <p class="metric-sub mono">{accumulated_ants} ANTS</p>
-        <p class="metric-note">Mined, worked, and accumulated across the production colony economy.</p>
+        <p class="metric-note">Production-database total mined or worked output across the colony economy.</p>
     </article>
     <article class="card stat-card-pro spotlight-card">
-        <div class="detail-kicker">Activated On-Chain Supply</div>
+        <div class="detail-kicker">Confirmed Layer 1 Supply</div>
         <p class="metric metric-finance"><span class="metric-amount">{activated_anet}</span><span class="metric-unit">ANET</span></p>
         <p class="metric-sub mono">{activated_ants} ANTS</p>
-        <p class="metric-note">Already settled into the Layer 1 activated ledger.</p>
+        <p class="metric-note">Already settled into the live Layer 1 ledger and reflected in wallet balances.</p>
+    </article>
+    <article class="card stat-card-pro spotlight-card">
+        <div class="detail-kicker">Source Reconciliation Delta</div>
+        <p class="metric metric-finance"><span class="metric-amount">{delta_anet}</span><span class="metric-unit">ANET</span></p>
+        <p class="metric-sub mono">{delta_ants} ANTS</p>
+        <p class="metric-note">Current difference between production accumulated output and confirmed Layer 1 supply.</p>
     </article>
     <article class="card stat-card-pro spotlight-card">
         <div class="detail-kicker">Worldwide Worker Base</div>
@@ -480,6 +499,8 @@ async fn explorer_dashboard(AxumState(context): AxumState<RpcContext>) -> Html<S
             accumulated_ants = format_integer(metrics.total_accumulated_ants),
             activated_anet = format_anet_display(summary.total_ants),
             activated_ants = format_integer(summary.total_ants),
+            delta_anet = format_anet_display(supply_delta_ants),
+            delta_ants = format_integer(supply_delta_ants),
             real_miners = format_integer(metrics.total_real_miners),
             verified_workers = format_integer(metrics.total_workers),
             countries = format_integer(metrics.country_count),
@@ -547,6 +568,13 @@ async fn explorer_dashboard(AxumState(context): AxumState<RpcContext>) -> Html<S
     };
 
     let executive_panel_html = if let Some(metrics) = dashboard_metrics.as_ref() {
+        let supply_delta_ants = summary.total_ants.abs_diff(metrics.total_accumulated_ants);
+        let supply_delta_anet = format_anet_display(supply_delta_ants);
+        let supply_delta_direction = if summary.total_ants >= metrics.total_accumulated_ants {
+            "Layer 1 is ahead of the production accumulation feed"
+        } else {
+            "Production accumulation feed is ahead of Layer 1"
+        };
         let activated_share = percentage(summary.total_ants, metrics.total_accumulated_ants.max(1));
         let claimed_share = percentage(metrics.total_anet_claimed_ants, metrics.total_accumulated_ants.max(1));
         let worker_activity_share = percentage(metrics.total_active_miners, metrics.total_workers.max(1));
@@ -557,10 +585,14 @@ async fn explorer_dashboard(AxumState(context): AxumState<RpcContext>) -> Html<S
     <article class="card executive-card">
         <p class="eyebrow">Executive Supply View</p>
         <h2>Capital Visibility</h2>
-        <p class="muted">A fast reading layer for investors covering mined work, activated supply, claimed value, and the live worker engine behind the colony.</p>
+        <p class="muted">A fast reading layer for investors covering production-db accumulation, confirmed Layer 1 supply, claimed value, and the live worker engine behind the colony.</p>
+        <div class="executive-grid">
+            <div><span>Source Delta</span><strong class="mono">{supply_delta_anet} ANET</strong></div>
+            <div><span>Delta Direction</span><strong>{supply_delta_direction}</strong></div>
+        </div>
         <div class="executive-stack">
             <div class="executive-meter">
-                <div class="executive-head"><strong>Activated vs accumulated supply</strong><span>{activated_share}</span></div>
+                <div class="executive-head"><strong>Confirmed Layer 1 vs production accumulation</strong><span>{activated_share}</span></div>
                 <div class="progress-track executive-track"><span style="width: {activated_share};"></span></div>
             </div>
             <div class="executive-meter">
@@ -589,6 +621,8 @@ async fn explorer_dashboard(AxumState(context): AxumState<RpcContext>) -> Html<S
     </article>
 </section>
 "#,
+            supply_delta_anet = supply_delta_anet,
+            supply_delta_direction = supply_delta_direction,
             activated_share = format_percent(activated_share),
             claimed_share = format_percent(claimed_share),
             worker_activity_share = format_percent(worker_activity_share),
@@ -812,6 +846,113 @@ async fn explorer_dashboard(AxumState(context): AxumState<RpcContext>) -> Html<S
         .to_owned()
     };
 
+    let transfer_panel_html = format!(
+        r#"
+<section class="card section-surface">
+    <div class="section-head"><div><p class="eyebrow">Worker Transfer</p><h2>Transfer</h2></div><span class="muted">Submit an ANT-denominated transfer to the mempool for inclusion in the next fast transfer block. Web2 mining sessions remain 6 hours and are separate from this chain cadence.</span></div>
+    <form id="tx-form" class="tx-form">
+        <label><span>From Wallet</span><input id="tx-from" placeholder="ANET..." required /></label>
+        <label><span>To Wallet</span><input id="tx-to" placeholder="ANET..." required /></label>
+        <label><span>Amount (ANTS)</span><input id="tx-amount" type="number" min="1" step="1" placeholder="4882812" required /></label>
+        <label><span>Fee (ANTS)</span><input id="tx-fee" type="number" min="0" step="1" value="0" required /></label>
+        <label><span>Memo (Optional)</span><input id="tx-memo" maxlength="160" placeholder="What this transfer is for" /></label>
+        <label><span>Sender Seed Phrase</span><input id="tx-seed" type="password" placeholder="12-word wallet seed" required /></label>
+        <button type="submit">Queue Transaction</button>
+    </form>
+    <div id="tx-result" class="tx-result muted">Transactions remain in the mempool until the next TPoW transfer block is created. This explorer currently uses seed-based sender authorization for testnet compatibility with existing ANET wallets.</div>
+</section>
+<script>
+    const countdownNode = document.getElementById('countdown');
+    let remaining = Number(countdownNode?.dataset.seconds || 0);
+    const tick = () => {{
+        const hours = String(Math.floor(remaining / 3600)).padStart(2, '0');
+        const minutes = String(Math.floor((remaining % 3600) / 60)).padStart(2, '0');
+        const seconds = String(remaining % 60).padStart(2, '0');
+        if (countdownNode) countdownNode.textContent = `${{hours}}:${{minutes}}:${{seconds}}`;
+        if (remaining > 0) remaining -= 1;
+    }};
+    tick();
+    setInterval(tick, 1000);
+
+    const params = new URLSearchParams(window.location.search);
+    const fromInput = document.getElementById('tx-from');
+    const toInput = document.getElementById('tx-to');
+    const amountInput = document.getElementById('tx-amount');
+    const feeInput = document.getElementById('tx-fee');
+    const memoInput = document.getElementById('tx-memo');
+    const seedInput = document.getElementById('tx-seed');
+    if (params.get('from')) fromInput.value = params.get('from');
+    if (params.get('to')) toInput.value = params.get('to');
+    if (params.get('amount_ants')) amountInput.value = params.get('amount_ants');
+    if (params.get('fee_ants')) feeInput.value = params.get('fee_ants');
+    if (params.get('memo')) memoInput.value = params.get('memo');
+
+    const txForm = document.getElementById('tx-form');
+    const txResult = document.getElementById('tx-result');
+    txForm?.addEventListener('submit', async (event) => {{
+        event.preventDefault();
+        txResult.textContent = 'Submitting transfer to the colony mempool...';
+        txResult.className = 'tx-result muted';
+
+        try {{
+            const response = await fetch('/transactions', {{
+                method: 'POST',
+                headers: {{ 'Content-Type': 'application/json' }},
+                body: JSON.stringify({{
+                    from: fromInput.value.trim(),
+                    to: toInput.value.trim(),
+                    amount_ants: Number(amountInput.value || 0),
+                    fee_ants: Number(feeInput.value || 0),
+                    memo: memoInput.value.trim(),
+                    sender_seed: seedInput.value.trim()
+                }})
+            }});
+            const result = await response.json();
+            if (!response.ok) throw new Error(result.error || 'Transaction request failed');
+            txResult.innerHTML = `Queued transaction <strong>${{result.transaction_id}}</strong>.`;
+            txResult.className = 'tx-result ok';
+            memoInput.value = '';
+            seedInput.value = '';
+        }} catch (error) {{
+            txResult.textContent = error.message || 'Transaction request failed';
+            txResult.className = 'tx-result error';
+        }}
+    }});
+</script>
+"#,
+    );
+
+    if transfer_only {
+        let prefilled_wallet = query.from.as_deref().unwrap_or("");
+        let transfer_only_body = format!(
+            r#"
+<section class="hero compact-hero">
+    <p class="eyebrow">Worker Transfer</p>
+    <h1>Transfer</h1>
+    <p class="hero-sub muted">This dApp browser view is focused only on the live Layer 1 worker transfer form so users can move directly into transaction submission without the full dashboard.</p>
+    <div class="hero-tags">
+        <span class="pill">TPoW Consensus</span>
+        <span class="pill">Seed Authorization</span>
+        <span class="pill">Transfer Only</span>
+    </div>
+    {prefill_note}
+</section>
+{transfer_panel_html}
+"#,
+            prefill_note = if prefilled_wallet.is_empty() {
+                String::new()
+            } else {
+                format!(
+                    "<p class=\"metric-note break-anywhere\">Prefilled source wallet: {}</p>",
+                    escape_html(prefilled_wallet),
+                )
+            },
+            transfer_panel_html = transfer_panel_html,
+        );
+
+        return Html(layout("Worker Transfer", &transfer_only_body));
+    }
+
     let body = format!(
         r#"
 <section class="hero hero-grid">
@@ -847,72 +988,7 @@ async fn explorer_dashboard(AxumState(context): AxumState<RpcContext>) -> Html<S
     <div class="section-head"><div><p class="eyebrow">Ant Ledger</p><h2>Latest Blocks</h2></div><a class="action-ghost" href="/explorer/blocks">View all</a></div>
     <div class="list">{blocks_html}</div>
 </section>
-<section class="card section-surface">
-    <div class="section-head"><div><p class="eyebrow">Worker Transfer</p><h2>Transfer</h2></div><span class="muted">Submit an ANT-denominated transfer to the mempool for inclusion in the next fast transfer block. Web2 mining sessions remain 6 hours and are separate from this chain cadence.</span></div>
-    <form id="tx-form" class="tx-form">
-        <label><span>From Wallet</span><input id="tx-from" placeholder="ANET..." required /></label>
-        <label><span>To Wallet</span><input id="tx-to" placeholder="ANET..." required /></label>
-        <label><span>Amount (ANTS)</span><input id="tx-amount" type="number" min="1" step="1" placeholder="4882812" required /></label>
-        <label><span>Fee (ANTS)</span><input id="tx-fee" type="number" min="0" step="1" value="0" required /></label>
-        <label><span>Sender Seed Phrase</span><input id="tx-seed" type="password" placeholder="12-word wallet seed" required /></label>
-        <button type="submit">Queue Transaction</button>
-    </form>
-    <div id="tx-result" class="tx-result muted">Transactions remain in the mempool until the next TPoW transfer block is created. This explorer currently uses seed-based sender authorization for testnet compatibility with existing ANET wallets.</div>
-</section>
-<script>
-    const countdownNode = document.getElementById('countdown');
-    let remaining = Number(countdownNode?.dataset.seconds || 0);
-    const tick = () => {{
-        const hours = String(Math.floor(remaining / 3600)).padStart(2, '0');
-        const minutes = String(Math.floor((remaining % 3600) / 60)).padStart(2, '0');
-        const seconds = String(remaining % 60).padStart(2, '0');
-        if (countdownNode) countdownNode.textContent = `${{hours}}:${{minutes}}:${{seconds}}`;
-        if (remaining > 0) remaining -= 1;
-    }};
-    tick();
-    setInterval(tick, 1000);
-
-    const params = new URLSearchParams(window.location.search);
-    const fromInput = document.getElementById('tx-from');
-    const toInput = document.getElementById('tx-to');
-    const amountInput = document.getElementById('tx-amount');
-    const feeInput = document.getElementById('tx-fee');
-    const seedInput = document.getElementById('tx-seed');
-    if (params.get('from')) fromInput.value = params.get('from');
-    if (params.get('to')) toInput.value = params.get('to');
-    if (params.get('amount_ants')) amountInput.value = params.get('amount_ants');
-    if (params.get('fee_ants')) feeInput.value = params.get('fee_ants');
-
-    const txForm = document.getElementById('tx-form');
-    const txResult = document.getElementById('tx-result');
-    txForm?.addEventListener('submit', async (event) => {{
-        event.preventDefault();
-        txResult.textContent = 'Submitting transfer to the colony mempool...';
-        txResult.className = 'tx-result muted';
-
-        try {{
-            const response = await fetch('/transactions', {{
-                method: 'POST',
-                headers: {{ 'Content-Type': 'application/json' }},
-                body: JSON.stringify({{
-                    from: fromInput.value.trim(),
-                    to: toInput.value.trim(),
-                    amount_ants: Number(amountInput.value || 0),
-                    fee_ants: Number(feeInput.value || 0),
-                    sender_seed: seedInput.value.trim()
-                }})
-            }});
-            const result = await response.json();
-            if (!response.ok) throw new Error(result.error || 'Transaction request failed');
-            txResult.innerHTML = `Queued transaction <strong>${{result.transaction_id}}</strong>.`;
-            txResult.className = 'tx-result ok';
-            seedInput.value = '';
-        }} catch (error) {{
-            txResult.textContent = error.message || 'Transaction request failed';
-            txResult.className = 'tx-result error';
-        }}
-    }});
-</script>
+{transfer_panel_html}
 "#,
         chain_id = summary.chain_id,
         hero_metrics_html = hero_metrics_html,
@@ -920,6 +996,7 @@ async fn explorer_dashboard(AxumState(context): AxumState<RpcContext>) -> Html<S
         executive_panel_html = executive_panel_html,
         strategic_sections_html = strategic_sections_html,
         blocks_html = blocks_html,
+        transfer_panel_html = transfer_panel_html,
     );
 
     Html(layout("Explorer Dashboard", &body))
@@ -1464,12 +1541,22 @@ async fn explorer_block(
             .transactions
             .iter()
             .map(|tx| {
+                let memo_html = if tx.memo.trim().is_empty() {
+                    "<span class=\"muted\">No memo</span>".to_owned()
+                } else {
+                    format!(
+                        "<span class=\"tx-memo\">Memo: {}</span>",
+                        escape_html(&tx.memo)
+                    )
+                };
                 format!(
-                    "<div class=\"tx-row\"><strong>{from}</strong><span>{amount} ANTS</span><strong>{to}</strong><span>Fee {fee} ANTS</span></div>",
+                    "<div class=\"tx-row\"><strong>{from}</strong><span>{amount} ANTS</span><strong>{to}</strong><span>Fee {fee} ANTS</span><span class=\"tx-status confirmed\">Confirmed in Block #{height}</span>{memo}</div>",
                     from = wallet_link(&tx.from),
-                    amount = tx.amount_ants,
+                    amount = format_integer(tx.amount_ants),
                     to = wallet_link(&tx.to),
                     fee = tx.fee_ants,
+                    height = block.block_height,
+                    memo = memo_html,
                 )
             })
             .collect::<Vec<_>>()
@@ -1534,9 +1621,14 @@ async fn explorer_account(
     Path(address): Path<String>,
     AxumState(context): AxumState<RpcContext>,
 ) -> Result<Html<String>, (StatusCode, Json<ApiError>)> {
-    let (onchain, blocks) = {
+    let (onchain, blocks, mempool, summary) = {
         let state = context.state.read().await;
-        (state.account_view(&address), state.all_blocks())
+        (
+            state.account_view(&address),
+            state.all_blocks(),
+            state.mempool.clone(),
+            state.network_summary(),
+        )
     };
 
     let web2 = try_load_web2_account_fast(&address).await;
@@ -1559,11 +1651,17 @@ async fn explorer_account(
     let session_ants = sessions.saturating_mul(crate::activation::ANTS_PER_SESSION);
     let mut incoming_transfers = 0_u64;
     let mut outgoing_transfers = 0_u64;
+    let mut pending_incoming_transfers = 0_u64;
+    let mut pending_outgoing_transfers = 0_u64;
     let mut total_received_ants = 0_u64;
     let mut total_sent_ants = 0_u64;
     let mut total_fees_paid_ants = 0_u64;
     let mut validated_blocks = 0_u64;
     let mut last_activity_at = None;
+    let mut incoming_history = Vec::new();
+    let mut outgoing_history = Vec::new();
+    let mut pending_incoming_history = Vec::new();
+    let mut pending_outgoing_history = Vec::new();
 
     for block in &blocks {
         let mut touched = false;
@@ -1578,17 +1676,40 @@ async fn explorer_account(
                 outgoing_transfers = outgoing_transfers.saturating_add(1);
                 total_sent_ants = total_sent_ants.saturating_add(tx.amount_ants);
                 total_fees_paid_ants = total_fees_paid_ants.saturating_add(tx.fee_ants);
+                outgoing_history.push(render_transfer_row(
+                    tx,
+                    block.block_height,
+                    &block.epoch_end.to_rfc3339(),
+                    false,
+                ));
                 touched = true;
             }
             if tx.to == address {
                 incoming_transfers = incoming_transfers.saturating_add(1);
                 total_received_ants = total_received_ants.saturating_add(tx.amount_ants);
+                incoming_history.push(render_transfer_row(
+                    tx,
+                    block.block_height,
+                    &block.epoch_end.to_rfc3339(),
+                    true,
+                ));
                 touched = true;
             }
         }
 
         if touched {
             last_activity_at = Some(block.epoch_end.to_rfc3339());
+        }
+    }
+
+    for tx in &mempool {
+        if tx.from == address {
+            pending_outgoing_transfers = pending_outgoing_transfers.saturating_add(1);
+            pending_outgoing_history.push(render_pending_transfer_row(tx, false));
+        }
+        if tx.to == address {
+            pending_incoming_transfers = pending_incoming_transfers.saturating_add(1);
+            pending_incoming_history.push(render_pending_transfer_row(tx, true));
         }
     }
 
@@ -1600,6 +1721,49 @@ async fn explorer_account(
         "STANDARD WORKER"
     };
     let last_activity_label = last_activity_at.unwrap_or_else(|| "No on-chain activity yet".to_owned());
+    let settlement_note = format!(
+        "Confirmed transfers appear below only after they are included in a TPoW block. Once a transfer is listed here, it is already credited or debited on-chain. New mempool transfers normally reflect after the next {} block closes at {}.",
+        format_transfer_epoch_label(summary.epoch_seconds),
+        summary.current_epoch_end.to_rfc3339(),
+    );
+    let incoming_anchor = if incoming_transfers > 0 {
+        "#incoming-transfers"
+    } else {
+        "#incoming-pending"
+    };
+    let outgoing_anchor = if outgoing_transfers > 0 {
+        "#outgoing-transfers"
+    } else {
+        "#outgoing-pending"
+    };
+    let incoming_history_html = render_transfer_history(
+        "incoming-transfers",
+        "Confirmed Incoming Transfers",
+        "Every transfer in this list is already credited to this wallet because it was sealed into a confirmed block.",
+        &incoming_history,
+        "No confirmed incoming transfers yet.",
+    );
+    let outgoing_history_html = render_transfer_history(
+        "outgoing-transfers",
+        "Confirmed Outgoing Transfers",
+        "Every transfer in this list is already debited from this wallet because it was sealed into a confirmed block.",
+        &outgoing_history,
+        "No confirmed outgoing transfers yet.",
+    );
+    let pending_incoming_html = render_transfer_history(
+        "incoming-pending",
+        "Pending Incoming Transfers",
+        "These transfers are still waiting in the mempool. They are not credited until they appear in a confirmed block.",
+        &pending_incoming_history,
+        "No pending incoming transfers.",
+    );
+    let pending_outgoing_html = render_transfer_history(
+        "outgoing-pending",
+        "Pending Outgoing Transfers",
+        "These transfers are still waiting in the mempool. They are not debited until they appear in a confirmed block.",
+        &pending_outgoing_history,
+        "No pending outgoing transfers.",
+    );
 
     Ok(Html(layout(
         &format!("Account {}", address),
@@ -1642,9 +1806,12 @@ async fn explorer_account(
 </section>
 <section class="card section-surface">
     <div class="section-head"><div><p class="eyebrow">Chain Activity</p><h2>Wallet Activity Detail</h2></div><span class="muted">Session-derived work, transfer flow, and validator participation for this wallet.</span></div>
+    <p class="muted section-note">{settlement_note}</p>
     <div class="details details-strong">
-        <div><span>Incoming Transfers</span><strong class="mono">{incoming_transfers}</strong></div>
-        <div><span>Outgoing Transfers</span><strong class="mono">{outgoing_transfers}</strong></div>
+        <div><span>Incoming Transfers</span><strong class="mono"><a class="stat-link" href="{incoming_anchor}">{incoming_transfers}</a></strong></div>
+        <div><span>Outgoing Transfers</span><strong class="mono"><a class="stat-link" href="{outgoing_anchor}">{outgoing_transfers}</a></strong></div>
+        <div><span>Pending Incoming</span><strong class="mono"><a class="stat-link" href='#incoming-pending'>{pending_incoming_transfers}</a></strong></div>
+        <div><span>Pending Outgoing</span><strong class="mono"><a class="stat-link" href='#outgoing-pending'>{pending_outgoing_transfers}</a></strong></div>
         <div><span>Total Received</span><strong class="mono break-anywhere">{received_anet} ANET</strong></div>
         <div><span>Total Sent</span><strong class="mono break-anywhere">{sent_anet} ANET</strong></div>
         <div><span>Total Fees Paid</span><strong class="mono break-anywhere">{fees_anet} ANET</strong></div>
@@ -1652,6 +1819,10 @@ async fn explorer_account(
         <div><span>Last Chain Activity</span><strong class="mono break-anywhere">{last_activity}</strong></div>
     </div>
 </section>
+{incoming_history_html}
+{outgoing_history_html}
+{pending_incoming_html}
+{pending_outgoing_html}
 "#,
             address = address,
             onchain_anet = state::format_anet_fixed(onchain_ants),
@@ -1665,13 +1836,22 @@ async fn explorer_account(
             status = status,
             eligible = eligible,
             current_role = current_role,
+            settlement_note = settlement_note,
+            incoming_anchor = incoming_anchor,
+            outgoing_anchor = outgoing_anchor,
             incoming_transfers = format_integer(incoming_transfers),
             outgoing_transfers = format_integer(outgoing_transfers),
+            pending_incoming_transfers = format_integer(pending_incoming_transfers),
+            pending_outgoing_transfers = format_integer(pending_outgoing_transfers),
             received_anet = state::format_anet_fixed(total_received_ants),
             sent_anet = state::format_anet_fixed(total_sent_ants),
             fees_anet = state::format_anet_fixed(total_fees_paid_ants),
             validated_blocks = format_integer(validated_blocks),
             last_activity = last_activity_label,
+            incoming_history_html = incoming_history_html,
+            outgoing_history_html = outgoing_history_html,
+            pending_incoming_html = pending_incoming_html,
+            pending_outgoing_html = pending_outgoing_html,
         ),
     )))
 }
@@ -1817,7 +1997,7 @@ fn layout(title: &str, body: &str) -> String {
         .hero-meta-grid span, .details span, .balance-card span, .detail-kicker {{ display: block; color: var(--muted); font-size: 11px; letter-spacing: 0.12em; text-transform: uppercase; margin-bottom: 8px; font-weight: 700; }}
         .hero-meta-grid strong {{ display: block; color: var(--text); font-size: 0.96rem; line-height: 1.55; overflow-wrap: anywhere; }}
         .grid {{ display: grid; grid-template-columns: repeat(auto-fit, minmax(240px, 1fr)); gap: 16px; margin-bottom: 20px; }}
-        .grid-metrics {{ align-items: stretch; }}
+        .grid-metrics {{ align-items: stretch; grid-template-columns: repeat(auto-fit, minmax(280px, 1fr)); }}
         .grid-two {{ grid-template-columns: repeat(auto-fit, minmax(320px, 1fr)); }}
         .stat-card-pro {{ display: flex; flex-direction: column; justify-content: space-between; min-height: 220px; }}
         .spotlight-card {{ background: linear-gradient(180deg, rgba(255,255,255,0.04), rgba(88,197,255,0.03)); animation: rise .55s ease both; }}
@@ -1839,8 +2019,8 @@ fn layout(title: &str, body: &str) -> String {
         .pill-link {{ transition: transform .18s ease, border-color .18s ease, background .18s ease; }}
         .pill-link:hover {{ transform: translateY(-1px); border-color: rgba(34,231,184,0.38); background: rgba(34,231,184,0.12); color: var(--accent-2); }}
         .metric {{ font-family: 'Orbitron', sans-serif; font-size: clamp(1.75rem, 4vw, 3rem); line-height: 1.05; margin: 10px 0 10px; color: #fff; overflow-wrap: anywhere; word-break: break-word; }}
-        .metric-finance {{ display: flex; flex-direction: column; align-items: flex-start; gap: 10px; margin-bottom: 8px; }}
-        .metric-amount {{ font-size: clamp(1.6rem, 3vw, 2.7rem); line-height: 1.02; letter-spacing: 0.01em; word-break: normal; overflow-wrap: normal; }}
+        .metric-finance {{ display: flex; flex-direction: column; align-items: flex-start; gap: 8px; margin-bottom: 8px; }}
+        .metric-amount {{ max-width: 100%; font-size: clamp(1.35rem, 2.3vw, 2.25rem); line-height: 1.08; letter-spacing: 0.01em; word-break: normal; overflow-wrap: anywhere; }}
         .metric-unit {{ display: inline-flex; align-items: center; padding: 6px 10px; border-radius: 999px; border: 1px solid rgba(34,231,184,0.24); background: rgba(34,231,184,0.08); color: var(--accent-2); font-family: 'Space Grotesk', sans-serif; font-size: 0.78rem; font-weight: 700; letter-spacing: 0.14em; text-transform: uppercase; }}
         .metric-sub {{ margin: 0 0 8px; color: #d6e8ff; font-size: 0.96rem; line-height: 1.45; letter-spacing: 0.01em; }}
         .metric-compact {{ font-size: clamp(1.2rem, 2.6vw, 2.05rem); line-height: 1.14; overflow-wrap: normal; word-break: normal; }}
@@ -1855,7 +2035,15 @@ fn layout(title: &str, body: &str) -> String {
         .list-row, .tx-row {{ display: grid; grid-template-columns: minmax(0, 1.1fr) minmax(120px, 0.9fr) minmax(100px, 0.6fr) minmax(120px, 0.8fr); gap: 12px; padding: 16px 18px; border-radius: 18px; border: 1px solid var(--line); background: rgba(255,255,255,0.03); transition: transform .18s ease, border-color .18s ease, background .18s ease; min-width: 0; }}
         .list-row:hover, .tx-row:hover {{ transform: translateY(-1px); border-color: var(--line-strong); background: rgba(88,197,255,0.06); }}
         .list-row span, .tx-row span, .list-row strong, .tx-row strong {{ min-width: 0; overflow-wrap: anywhere; word-break: break-word; }}
+        .tx-row {{ align-items: start; grid-template-columns: minmax(0, 0.9fr) minmax(110px, 0.7fr) minmax(0, 1.15fr) minmax(110px, 0.8fr) minmax(0, 1fr) minmax(0, 1.2fr); }}
         .details {{ display: grid; grid-template-columns: repeat(auto-fit, minmax(220px, 1fr)); gap: 14px; }}
+        .section-note {{ margin: 0 0 18px; line-height: 1.6; }}
+        .stat-link {{ color: var(--accent); text-decoration: underline transparent; text-underline-offset: 0.16em; transition: color .18s ease, text-decoration-color .18s ease; }}
+        .stat-link:hover {{ color: var(--accent-2); text-decoration-color: currentColor; }}
+        .tx-status {{ display: inline-flex; align-items: center; width: fit-content; padding: 6px 10px; border-radius: 999px; border: 1px solid var(--line); font-size: 0.76rem; font-weight: 700; letter-spacing: 0.08em; text-transform: uppercase; }}
+        .tx-status.confirmed {{ border-color: rgba(34,231,184,0.32); background: rgba(34,231,184,0.10); color: #bff7e9; }}
+        .tx-status.pending {{ border-color: rgba(88,197,255,0.28); background: rgba(88,197,255,0.10); color: #bfe9ff; }}
+        .tx-memo {{ color: #d6e8ff; line-height: 1.5; }}
         .signal-grid {{ margin-top: 18px; }}
         .details-strong div, .balance-card {{ padding: 18px; border: 1px solid var(--line); border-radius: 18px; background: rgba(255,255,255,0.04); box-shadow: inset 0 1px 0 rgba(255,255,255,0.04); }}
         .details strong, .balance-card strong {{ display: block; color: #fff; font-size: clamp(1rem, 2.2vw, 1.5rem); line-height: 1.35; overflow-wrap: anywhere; word-break: break-word; }}
@@ -1988,6 +2176,100 @@ fn layout(title: &str, body: &str) -> String {
 
 fn pretty_json<T: Serialize>(value: &T) -> String {
     serde_json::to_string_pretty(value).unwrap_or_else(|_| "{}".to_owned())
+}
+
+fn escape_html(input: &str) -> String {
+    input
+        .replace('&', "&amp;")
+        .replace('<', "&lt;")
+        .replace('>', "&gt;")
+        .replace('"', "&quot;")
+        .replace('\'', "&#39;")
+}
+
+fn block_link(height: u64) -> String {
+    format!(
+        "<a class=\"address-link mono\" href=\"/explorer/blocks/{height}\">Block #{height}</a>",
+        height = height,
+    )
+}
+
+fn render_transfer_row(
+    tx: &crate::transaction::Transaction,
+    block_height: u64,
+    settled_at: &str,
+    incoming: bool,
+) -> String {
+    let counterparty = if incoming { &tx.from } else { &tx.to };
+    let direction = if incoming { "Credited" } else { "Debited" };
+    let fee_label = if incoming {
+        "Fee paid by sender".to_owned()
+    } else {
+        format!("Fee {} ANTS", tx.fee_ants)
+    };
+    let memo_html = if tx.memo.trim().is_empty() {
+        "<span class=\"muted\">No memo</span>".to_owned()
+    } else {
+        format!("<span class=\"tx-memo\">Memo: {}</span>", escape_html(&tx.memo))
+    };
+
+    format!(
+        "<div class=\"tx-row\"><strong>{direction}</strong><span>{amount} ANTS</span><strong>{counterparty}</strong><span>{fee}</span><span class=\"tx-status confirmed\">{block}</span><span class=\"mono\">{settled_at}</span>{memo}</div>",
+        direction = direction,
+        amount = format_integer(tx.amount_ants),
+        counterparty = wallet_link(counterparty),
+        fee = fee_label,
+        block = block_link(block_height),
+        settled_at = escape_html(settled_at),
+        memo = memo_html,
+    )
+}
+
+fn render_pending_transfer_row(tx: &crate::transaction::Transaction, incoming: bool) -> String {
+    let counterparty = if incoming { &tx.from } else { &tx.to };
+    let direction = if incoming { "Awaiting Credit" } else { "Awaiting Debit" };
+    let fee_label = if incoming {
+        "Fee paid by sender".to_owned()
+    } else {
+        format!("Fee {} ANTS", tx.fee_ants)
+    };
+    let memo_html = if tx.memo.trim().is_empty() {
+        "<span class=\"muted\">No memo</span>".to_owned()
+    } else {
+        format!("<span class=\"tx-memo\">Memo: {}</span>", escape_html(&tx.memo))
+    };
+
+    format!(
+        "<div class=\"tx-row\"><strong>{direction}</strong><span>{amount} ANTS</span><strong>{counterparty}</strong><span>{fee}</span><span class=\"tx-status pending\">Pending in mempool</span><span class=\"mono\">Queued {queued_at}</span>{memo}</div>",
+        direction = direction,
+        amount = format_integer(tx.amount_ants),
+        counterparty = wallet_link(counterparty),
+        fee = fee_label,
+        queued_at = escape_html(&tx.timestamp.to_rfc3339()),
+        memo = memo_html,
+    )
+}
+
+fn render_transfer_history(
+    section_id: &str,
+    title: &str,
+    note: &str,
+    rows: &[String],
+    empty_message: &str,
+) -> String {
+    let content = if rows.is_empty() {
+        format!("<p class=\"muted\">{}</p>", empty_message)
+    } else {
+        format!("<div class=\"list\">{}</div>", rows.join(""))
+    };
+
+    format!(
+        "<section id=\"{section_id}\" class=\"card section-surface\"><div class=\"section-head\"><div><p class=\"eyebrow\">Transfer History</p><h2>{title}</h2></div></div><p class=\"muted section-note\">{note}</p>{content}</section>",
+        section_id = section_id,
+        title = title,
+        note = note,
+        content = content,
+    )
 }
 
 fn wallet_link(address: &str) -> String {
