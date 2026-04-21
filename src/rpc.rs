@@ -1187,12 +1187,24 @@ async fn explorer_blocks(AxumState(context): AxumState<RpcContext>) -> Html<Stri
             .iter()
             .rev()
             .map(|block| {
+                let block_kind = if block.transactions.is_empty() {
+                    if block.activated_supply_ants > 0 {
+                        "Settlement"
+                    } else {
+                        "Anchor"
+                    }
+                } else if block.activated_supply_ants > 0 {
+                    "Transfer + Settlement"
+                } else {
+                    "Transfer"
+                };
                 format!(
-                    "<a class=\"list-row\" href=\"/explorer/blocks/{height}\"><span>Block #{height}</span><span>{start}</span><span>{tx_count} tx</span><span>{fees} ANTS</span></a>",
+                    "<a class=\"list-row\" href=\"/explorer/blocks/{height}\"><span>Block #{height}</span><span>{start}</span><span>{tx_count} tx</span><span>{activated_supply} ANTS activated</span><span>{block_kind}</span></a>",
                     height = block.block_height,
                     start = block.epoch_start.to_rfc3339(),
                     tx_count = block.transactions.len(),
-                    fees = block.total_fees_ants,
+                    activated_supply = format_integer(block.activated_supply_ants),
+                    block_kind = block_kind,
                 )
             })
             .collect::<Vec<_>>()
@@ -1584,6 +1596,11 @@ async fn explorer_block(
     <p class="eyebrow">Worker Block</p>
     <h1>Block #{height}</h1>
     <p class="hero-sub muted">This block records worker settlement, validator participation, and all confirmed ANT-denominated transfers included at this height.</p>
+    <div class="hero-tags">
+        <span class="pill">{block_kind}</span>
+        <span class="pill">{activated_supply} ANTS Activated</span>
+        <span class="pill">{tx_count} Confirmed Transfers</span>
+    </div>
 </section>
 <section class="card section-surface">
     <div class="section-head"><div><p class="eyebrow">Block Header</p><h2>Overview</h2></div><a class="action-ghost" href="/explorer/blocks">Back to ledger</a></div>
@@ -1592,6 +1609,7 @@ async fn explorer_block(
         <div><span>Previous Hash</span><strong class="mono break-anywhere">{previous}</strong></div>
         <div><span>Epoch Start</span><strong class="break-anywhere">{start}</strong></div>
         <div><span>Epoch End</span><strong class="break-anywhere">{end}</strong></div>
+        <div><span>Activated Supply</span><strong class="mono break-anywhere">{activated_supply} ANTS</strong></div>
         <div><span>Total Fees</span><strong class="mono break-anywhere">{fees} ANTS</strong></div>
         <div><span>Fee Per Miner</span><strong class="mono break-anywhere">{fee_per_miner} ANTS</strong></div>
         <div><span>Worker Validators</span><strong class="mono">{miner_count}</strong></div>
@@ -1604,13 +1622,26 @@ async fn explorer_block(
 <section class="card section-surface"><div class="section-head"><div><p class="eyebrow">Transfers</p><h2>Worker Transactions</h2></div></div>{transactions}</section>
 "#,
             height = block.block_height,
+            block_kind = if block.transactions.is_empty() {
+                if block.activated_supply_ants > 0 {
+                    "Settlement Block"
+                } else {
+                    "Anchor Block"
+                }
+            } else if block.activated_supply_ants > 0 {
+                "Transfer + Settlement Block"
+            } else {
+                "Transfer Block"
+            },
+            activated_supply = format_integer(block.activated_supply_ants),
+            tx_count = format_integer(block.transactions.len() as u64),
             hash = block.hash,
             previous = block.previous_hash,
             start = block.epoch_start.to_rfc3339(),
             end = block.epoch_end.to_rfc3339(),
-            fees = block.total_fees_ants,
-            fee_per_miner = block.fee_per_miner,
-            miner_count = block.miners.len(),
+            fees = format_integer(block.total_fees_ants),
+            fee_per_miner = format_integer(block.fee_per_miner),
+            miner_count = format_integer(block.miners.len() as u64),
             miner_wallets = miner_wallets,
             transactions = transactions,
         ),

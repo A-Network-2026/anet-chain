@@ -67,8 +67,13 @@ async fn main() -> Result<()> {
             None if genesis_path.exists() => activation::load_genesis(&genesis_path)?,
             None => activation::activate_genesis(&genesis_path).await?,
         };
+        let had_existing_chain_store = chain_path.exists();
         state::bootstrap_chain_store(&loaded, &chain_path)?;
-        tracing::info!(path = %chain_path.display(), "bootstrapped local chain storage");
+        if had_existing_chain_store {
+            tracing::info!(path = %chain_path.display(), "loaded existing chain storage");
+        } else {
+            tracing::info!(path = %chain_path.display(), "initialized new chain storage");
+        }
         genesis = Some(loaded);
     }
 
