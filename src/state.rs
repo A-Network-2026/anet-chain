@@ -26,6 +26,7 @@ pub struct AccountState {
     pub address: String,
     pub ants_balance: u64,
     pub activated_ants: u64,
+    pub total_activated_ants: u64,
     pub sessions: u64,
 }
 
@@ -87,26 +88,23 @@ impl NodeState {
     ) -> Result<Self> {
         let mut accounts = HashMap::new();
         for account in genesis.accounts {
+            let total_activated_ants = account.total_activated_ants.max(account.ants_balance);
             accounts.insert(
                 account.address.clone(),
                 AccountState {
                     address: account.address,
                     ants_balance: account.ants_balance,
                     activated_ants: account.ants_balance,
+                    total_activated_ants,
                     sessions: account.sessions,
                 },
             );
         }
 
-        let blocks = load_or_initialize_chain_store(
-            &chain_path,
-            &genesis.chain_id,
-            genesis.genesis_time,
-            epoch_seconds,
-        )?;
+        let blocks = load_or_initialize_chain_store(&chain_path, &genesis.chain_id, genesis.genesis_time)?;
         let mut eligible_miners = accounts
             .values()
-            .filter(|account| account.sessions > 0)
+            .filter(|account| account.sessions >= crate::activation::MIN_SESSIONS_FOR_ANET)
             .map(|account| account.address.clone())
             .collect::<Vec<_>>();
         eligible_miners.sort();
@@ -138,6 +136,7 @@ impl NodeState {
                 address: validator.clone(),
                 ants_balance: 0,
                 activated_ants: 0,
+                total_activated_ants: 0,
                 sessions: 0,
             });
         }
@@ -149,9 +148,13 @@ impl NodeState {
     ) -> Result<ActivationSyncResult> {
         let mut accounts_updated = 0_usize;
         let mut credited_ants = 0_u64;
+        let mut removed_ants = 0_u64;
         let mut metadata_changed = false;
 
+        let mut active_addresses = std::collections::HashSet::new();
+
         for activated in activated_accounts {
+            active_addresses.insert(activated.address.clone());
             let entry = self
                 .accounts
                 .entry(activated.address.clone())
@@ -159,6 +162,7 @@ impl NodeState {
                     address: activated.address.clone(),
                     ants_balance: 0,
                     activated_ants: 0,
+                    total_activated_ants: 0,
                     sessions: 0,
                 });
 
@@ -167,16 +171,20 @@ impl NodeState {
                 metadata_changed = true;
             }
 
-            if activated.ants_balance > entry.activated_ants {
+            if activated.ants_balance > entry.total_activated_ants {
                 let delta = activated
                     .ants_balance
-                    .checked_sub(entry.activated_ants)
+                    .checked_sub(entry.total_activated_ants)
                     .ok_or_else(|| anyhow!("activation delta underflowed"))?;
                 entry.ants_balance = entry
                     .ants_balance
                     .checked_add(delta)
                     .ok_or_else(|| anyhow!("account activation overflowed"))?;
-                entry.activated_ants = activated.ants_balance;
+                entry.activated_ants = entry
+                    .activated_ants
+                    .checked_add(delta)
+                    .ok_or_else(|| anyhow!("account activation remainder overflowed"))?;
+                entry.total_activated_ants = activated.ants_balance;
                 credited_ants = credited_ants
                     .checked_add(delta)
                     .ok_or_else(|| anyhow!("credited activation total overflowed"))?;
@@ -189,14 +197,46 @@ impl NodeState {
             }
         }
 
+        for entry in self.accounts.values_mut() {
+            if entry.sessions < crate::activation::MIN_SESSIONS_FOR_ANET
+                && entry.activated_ants > 0
+                && !active_addresses.contains(&entry.address)
+            {
+                entry.ants_balance = entry
+                    .ants_balance
+                    .checked_sub(entry.activated_ants)
+                    .ok_or_else(|| anyhow!("retroactive activation clawback underflowed"))?;
+                removed_ants = removed_ants
+                    .checked_add(entry.activated_ants)
+                    .ok_or_else(|| anyhow!("removed activation total overflowed"))?;
+                entry.activated_ants = 0;
+                entry.total_activated_ants = 0;
+                metadata_changed = true;
+            }
+        }
+
         if metadata_changed {
             self.persist_genesis_snapshot()?;
+        }
+
+        if removed_ants > 0 {
+            tracing::info!(
+                accounts_updated = accounts_updated,
+                credited_ants = credited_ants,
+                removed_ants = removed_ants,
+                min_sessions = crate::activation::MIN_SESSIONS_FOR_ANET,
+                "removed legacy Web2-derived ANET from under-threshold wallets"
+            );
         }
 
         Ok(ActivationSyncResult {
             accounts_updated,
             credited_ants,
         })
+    }
+
+    pub fn last_epoch_start(&self) -> Option<DateTime<Utc>> {
+        self.blocks.last().map(|block| block.epoch_start)
     }
 
     pub fn all_blocks(&self) -> Vec<Block> {
@@ -258,6 +298,25 @@ impl NodeState {
             .accounts
             .get(&transaction.from)
             .ok_or_else(|| anyhow!("sender account not found in state"))?;
+
+        if sender.sessions < crate::activation::MIN_SESSIONS_FOR_ANET {
+            return Err(anyhow!(
+                "sender must complete at least {} Web2 sessions before transferring ANET",
+                crate::activation::MIN_SESSIONS_FOR_ANET
+            ));
+        }
+
+        let recipient = self
+            .accounts
+            .get(&transaction.to)
+            .ok_or_else(|| anyhow!("recipient must complete at least 1000 Web2 sessions before receiving ANET"))?;
+
+        if recipient.sessions < crate::activation::MIN_SESSIONS_FOR_ANET {
+            return Err(anyhow!(
+                "recipient must complete at least {} Web2 sessions before receiving ANET",
+                crate::activation::MIN_SESSIONS_FOR_ANET
+            ));
+        }
 
         let transaction_id = transaction.id()?;
         if self
@@ -375,6 +434,7 @@ impl NodeState {
                 address: account.address.clone(),
                 ants_balance: account.activated_ants,
                 sessions: account.sessions,
+                total_activated_ants: account.total_activated_ants,
             })
             .collect::<Vec<_>>();
         accounts.sort_by(|left, right| left.address.cmp(&right.address));
@@ -391,25 +451,18 @@ impl NodeState {
 }
 
 pub fn bootstrap_chain_store(genesis: &GenesisConfig, chain_path: &Path) -> Result<()> {
-    load_or_initialize_chain_store(
-        chain_path,
-        &genesis.chain_id,
-        genesis.genesis_time,
-        crate::consensus::DEFAULT_EPOCH_SECONDS,
-    )
-    .map(|_| ())
+    load_or_initialize_chain_store(chain_path, &genesis.chain_id, genesis.genesis_time).map(|_| ())
 }
 
 fn load_or_initialize_chain_store(
     chain_path: &Path,
     chain_id: &str,
     genesis_time: DateTime<Utc>,
-    epoch_seconds: u64,
 ) -> Result<Vec<Block>> {
     if chain_path.exists() {
         let contents = fs::read_to_string(chain_path)
             .with_context(|| format!("failed to read chain file at {}", chain_path.display()))?;
-        let mut chain: ChainStore = serde_json::from_str(&contents)
+        let chain: ChainStore = serde_json::from_str(&contents)
             .with_context(|| format!("failed to parse chain file at {}", chain_path.display()))?;
         if chain.chain_id != chain_id {
             return Err(anyhow!(
@@ -425,12 +478,6 @@ fn load_or_initialize_chain_store(
                 chain_path.display()
             ));
         }
-
-        if chain.blocks.is_empty() {
-            chain.blocks.push(genesis_anchor_block(genesis_time, epoch_seconds)?);
-            persist_chain_store(chain_path, &chain)?;
-        }
-
         validate_block_sequence(&chain.blocks)?;
         return Ok(chain.blocks);
     }
@@ -441,31 +488,13 @@ fn load_or_initialize_chain_store(
         })?;
     }
 
-    let chain_store = ChainStore {
+    let encoded = serde_json::to_string_pretty(&ChainStore {
         chain_id: chain_id.to_owned(),
         genesis_time,
-        blocks: vec![genesis_anchor_block(genesis_time, epoch_seconds)?],
-    };
-    persist_chain_store(chain_path, &chain_store)?;
-    Ok(chain_store.blocks)
-}
-
-fn genesis_anchor_block(genesis_time: DateTime<Utc>, epoch_seconds: u64) -> Result<Block> {
-    let (_, epoch_end) = crate::consensus::current_epoch_window(genesis_time, epoch_seconds);
-    Block::new(
-        0,
-        genesis_time,
-        epoch_end,
-        "GENESIS".to_owned(),
-        Vec::new(),
-        0,
-        Vec::new(),
-    )
-}
-
-fn persist_chain_store(chain_path: &Path, chain_store: &ChainStore) -> Result<()> {
-    let encoded = serde_json::to_string_pretty(chain_store)?;
-    write_atomic(chain_path, &encoded)
+        blocks: Vec::new(),
+    })?;
+    write_atomic(chain_path, &encoded)?;
+    Ok(Vec::new())
 }
 
 fn replay_blocks(accounts: &mut HashMap<String, AccountState>, blocks: &[Block]) -> Result<()> {
@@ -519,15 +548,18 @@ fn apply_block(accounts: &mut HashMap<String, AccountState>, block: &Block) -> R
         let sender = accounts
             .get_mut(&transaction.from)
             .ok_or_else(|| anyhow!("sender account not found while applying block"))?;
+        let debit = transaction.total_debit()?;
         sender.ants_balance = sender
             .ants_balance
-            .checked_sub(transaction.total_debit()?)
+            .checked_sub(debit)
             .ok_or_else(|| anyhow!("sender balance underflow while applying block"))?;
+        sender.activated_ants = sender.activated_ants.saturating_sub(debit);
 
         let recipient = accounts.entry(transaction.to.clone()).or_insert(AccountState {
             address: transaction.to.clone(),
             ants_balance: 0,
             activated_ants: 0,
+            total_activated_ants: 0,
             sessions: 0,
         });
         recipient.ants_balance = recipient
@@ -551,6 +583,7 @@ fn distribute_fees(accounts: &mut HashMap<String, AccountState>, block: &Block) 
                 address: SYSTEM_FEE_RESERVE_ADDRESS.to_owned(),
                 ants_balance: 0,
                 activated_ants: 0,
+                total_activated_ants: 0,
                 sessions: 0,
             });
         reserve.ants_balance = reserve
@@ -566,6 +599,7 @@ fn distribute_fees(accounts: &mut HashMap<String, AccountState>, block: &Block) 
             address: miner.clone(),
             ants_balance: 0,
             activated_ants: 0,
+            total_activated_ants: 0,
             sessions: 0,
         });
         account.ants_balance = account
@@ -581,6 +615,7 @@ fn distribute_fees(accounts: &mut HashMap<String, AccountState>, block: &Block) 
                 address: SYSTEM_FEE_RESERVE_ADDRESS.to_owned(),
                 ants_balance: 0,
                 activated_ants: 0,
+                total_activated_ants: 0,
                 sessions: 0,
             });
         reserve.ants_balance = reserve

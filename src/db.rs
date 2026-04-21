@@ -6,7 +6,7 @@ use postgres_native_tls::MakeTlsConnector;
 use serde::Serialize;
 use tokio_postgres::{Client, NoTls};
 
-use crate::activation::ANTS_PER_SESSION;
+use crate::activation::{ANTS_PER_SESSION, MIN_SESSIONS_FOR_ANET};
 
 #[derive(Debug, Clone)]
 pub struct MiningAccountRow {
@@ -123,7 +123,8 @@ pub async fn load_genesis_accounts(client: &Client) -> Result<Vec<MiningAccountR
     let capabilities = ledger_capabilities(client).await?;
     let query = build_ledger_query(
         &capabilities,
-        r#"
+                &format!(
+                        r#"
         SELECT
             wallet_address,
                         effective_sessions AS sessions,
@@ -131,9 +132,11 @@ pub async fn load_genesis_accounts(client: &Client) -> Result<Vec<MiningAccountR
         FROM ledger
         WHERE wallet_address IS NOT NULL
           AND is_deleted = false
-          AND effective_sessions > 0
+                    AND effective_sessions >= {min_sessions}::bigint
         ORDER BY wallet_address ASC
-        "#,
+                "#,
+                        min_sessions = MIN_SESSIONS_FOR_ANET,
+                ),
     );
 
     let rows = client
@@ -155,16 +158,19 @@ pub async fn load_eligible_validators(client: &Client) -> Result<Vec<String>> {
     let capabilities = ledger_capabilities(client).await?;
     let query = build_ledger_query(
         &capabilities,
-        r#"
+                &format!(
+                        r#"
         SELECT wallet_address
         FROM ledger
         WHERE wallet_address IS NOT NULL
           AND is_deleted = false
           AND is_banned = false
           AND is_flagged = false
-          AND effective_sessions > 0
+                    AND effective_sessions >= {min_sessions}::bigint
         ORDER BY wallet_address ASC
-        "#,
+                "#,
+                        min_sessions = MIN_SESSIONS_FOR_ANET,
+                ),
     );
 
     let rows = client
@@ -185,11 +191,12 @@ pub async fn load_web2_account(client: &Client, address: &str) -> Result<Option<
             wallet_address,
             effective_sessions AS sessions,
             GREATEST(stored_ants_balance, effective_sessions * {ants_per_session}::bigint) AS ants_balance,
-            (is_deleted = false AND is_banned = false AND is_flagged = false AND effective_sessions > 0) AS is_eligible
+            (is_deleted = false AND is_banned = false AND is_flagged = false AND effective_sessions >= {min_sessions}::bigint) AS is_eligible
         FROM ledger
         WHERE wallet_address = $1
         "#,
             ants_per_session = crate::activation::ANTS_PER_SESSION,
+            min_sessions = MIN_SESSIONS_FOR_ANET,
         ),
     );
 

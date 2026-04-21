@@ -9,12 +9,15 @@ use crate::db;
 pub const CHAIN_ID: &str = "anet-testnet-1";
 pub const ANTS_PER_SESSION: u64 = 4_882_812;
 pub const ANTS_PER_ANET: u64 = 100_000_000;
+pub const MIN_SESSIONS_FOR_ANET: u64 = 1_000;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct GenesisAccount {
     pub address: String,
     pub ants_balance: u64,
     pub sessions: u64,
+    #[serde(default)]
+    pub total_activated_ants: u64,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -34,6 +37,7 @@ pub async fn activate_genesis(path: &Path) -> Result<GenesisConfig> {
             address: row.wallet_address,
             ants_balance: row.ants_balance.max(row.sessions.saturating_mul(ANTS_PER_SESSION)),
             sessions: row.sessions,
+            total_activated_ants: row.ants_balance.max(row.sessions.saturating_mul(ANTS_PER_SESSION)),
         })
         .collect();
 

@@ -213,6 +213,7 @@ async fn load_postgres_sync_data() -> Result<(Vec<activation::GenesisAccount>, V
             address: row.wallet_address,
             ants_balance: row.ants_balance,
             sessions: row.sessions,
+            total_activated_ants: row.ants_balance,
         })
         .collect();
     let validators = db::load_eligible_validators(&client).await?;

@@ -1199,11 +1199,12 @@ async fn explorer_blocks(AxumState(context): AxumState<RpcContext>) -> Html<Stri
                     "Transfer"
                 };
                 format!(
-                    "<a class=\"list-row\" href=\"/explorer/blocks/{height}\"><span>Block #{height}</span><span>{start}</span><span>{tx_count} tx</span><span>{activated_supply} ANTS activated</span><span>{block_kind}</span></a>",
+                    "<a class=\"list-row\" href=\"/explorer/blocks/{height}\"><span>Block #{height}</span><span>{start}</span><span>{tx_count} tx</span><span>{activated_supply_anet} ANET ({activated_supply} ANTS) activated</span><span>{block_kind}</span></a>",
                     height = block.block_height,
                     start = block.epoch_start.to_rfc3339(),
                     tx_count = block.transactions.len(),
                     activated_supply = format_integer(block.activated_supply_ants),
+                    activated_supply_anet = state::format_anet_fixed(block.activated_supply_ants),
                     block_kind = block_kind,
                 )
             })
@@ -1598,7 +1599,7 @@ async fn explorer_block(
     <p class="hero-sub muted">This block records worker settlement, validator participation, and all confirmed ANT-denominated transfers included at this height.</p>
     <div class="hero-tags">
         <span class="pill">{block_kind}</span>
-        <span class="pill">{activated_supply} ANTS Activated</span>
+        <span class="pill">{activated_supply_anet} ANET ({activated_supply} ANTS) Activated</span>
         <span class="pill">{tx_count} Confirmed Transfers</span>
     </div>
 </section>
@@ -1609,9 +1610,9 @@ async fn explorer_block(
         <div><span>Previous Hash</span><strong class="mono break-anywhere">{previous}</strong></div>
         <div><span>Epoch Start</span><strong class="break-anywhere">{start}</strong></div>
         <div><span>Epoch End</span><strong class="break-anywhere">{end}</strong></div>
-        <div><span>Activated Supply</span><strong class="mono break-anywhere">{activated_supply} ANTS</strong></div>
-        <div><span>Total Fees</span><strong class="mono break-anywhere">{fees} ANTS</strong></div>
-        <div><span>Fee Per Miner</span><strong class="mono break-anywhere">{fee_per_miner} ANTS</strong></div>
+        <div><span>Activated Supply</span><strong class="mono break-anywhere">{activated_supply_anet} ANET ({activated_supply} ANTS)</strong></div>
+        <div><span>Total Fees</span><strong class="mono break-anywhere">{fees_anet} ANET ({fees} ANTS)</strong></div>
+        <div><span>Fee Per Miner</span><strong class="mono break-anywhere">{fee_per_miner_anet} ANET ({fee_per_miner} ANTS)</strong></div>
         <div><span>Worker Validators</span><strong class="mono">{miner_count}</strong></div>
     </div>
 </section>
@@ -1634,13 +1635,16 @@ async fn explorer_block(
                 "Transfer Block"
             },
             activated_supply = format_integer(block.activated_supply_ants),
+            activated_supply_anet = state::format_anet_fixed(block.activated_supply_ants),
             tx_count = format_integer(block.transactions.len() as u64),
             hash = block.hash,
             previous = block.previous_hash,
             start = block.epoch_start.to_rfc3339(),
             end = block.epoch_end.to_rfc3339(),
             fees = format_integer(block.total_fees_ants),
+            fees_anet = state::format_anet_fixed(block.total_fees_ants),
             fee_per_miner = format_integer(block.fee_per_miner),
+            fee_per_miner_anet = state::format_anet_fixed(block.fee_per_miner),
             miner_count = format_integer(block.miners.len() as u64),
             miner_wallets = miner_wallets,
             transactions = transactions,

@@ -10,14 +10,16 @@ Rust-based ANET Layer 1 testnet node for A-Network. It performs Genesis Activati
 - The Ant Ledger becomes the chain at Genesis Activation
 - Web2 miners still complete 6-hour proof-of-time sessions in the backend
 - Layer 1 transfer blocks can run independently at a much faster cadence
-- After startup, new Web2 mining balance can be activated into the running chain as incremental ANTS settlements
-- Validators are wallet addresses with at least one completed, non-flagged mining session and no ban flag
+- After startup, new Web2 mining balance can be activated into the running chain as incremental ANTS settlements once the wallet reaches 1,000 completed Web2 sessions
+- Validators and ANET activation require at least 1,000 completed Web2 sessions, plus no delete, ban, or flag status
 - For durable deployments, keep both `genesis.json` and `chain.json` on persistent storage so redeploys do not restart the ledger from block `#0`
 
 ## Web2 sync behavior
 
 - Genesis Activation imports the current Web2 ledger snapshot into `config/genesis.json`
 - After the node starts, it can poll PostgreSQL and settle only the newly mined Web2 ANTS delta for each wallet
+- Wallets below 1,000 completed Web2 sessions are not activated into Layer 1 yet and cannot send or receive ANET on Layer 1
+- On upgrade, legacy under-1,000 wallets lose their remaining Web2-derived activated ANET, while transferred-in on-chain funds remain intact
 - The node tracks how much Web2 balance has already been activated, so on-chain spending is not re-credited on the next sync
 - Set `ANET_WEB2_SYNC_SECONDS=0` to disable periodic sync; default is `60` seconds
 - `ANET_GENESIS_PATH` and `ANET_CHAIN_PATH` let you move the node state onto a persistent volume without changing CLI commands
