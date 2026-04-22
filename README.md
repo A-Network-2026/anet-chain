@@ -101,6 +101,7 @@ RUST_LOG=info
 PORT=10000
 ANET_EPOCH_SECONDS=2
 ANET_WEB2_SYNC_SECONDS=60
+ANET_EXPLORER_DASHBOARD_CACHE_MS=5000
 ANET_GENESIS_PATH=/var/data/anet/config/genesis.json
 ANET_CHAIN_PATH=/var/data/anet/data/chain.json
 ```
@@ -110,6 +111,7 @@ Notes:
 - `DATABASE_URL` must point to the same PostgreSQL instance that holds your A-Network `users` table.
 - `PGSSLMODE=require` is the right setting for hosted PostgreSQL on Render or most managed providers.
 - `ANET_EPOCH_SECONDS=2` is the default fast transfer-block cadence. This does not change the 6-hour Web2 mining session duration.
+- `ANET_EXPLORER_DASHBOARD_CACHE_MS=5000` keeps the hot dashboard metrics endpoint responsive by reusing the last in-process snapshot for 5 seconds between refreshes.
 - On Render, attach a persistent disk and point both `ANET_GENESIS_PATH` and `ANET_CHAIN_PATH` into that mounted path so block history and activated snapshots survive redeploys.
 - Render will inject its own `PORT`; if so, that runtime value overrides the example above.
 

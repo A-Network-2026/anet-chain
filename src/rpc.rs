@@ -1,16 +1,24 @@
-use std::{net::SocketAddr, time::Duration};
+use std::{
+    net::SocketAddr,
+    sync::OnceLock,
+    time::{Duration, Instant},
+};
 
 use anyhow::Result;
 use axum::{
     extract::{Path, Query, State as AxumState},
-    http::{header::ACCEPT, HeaderMap, Method, StatusCode},
+    http::{
+        header::{ACCEPT, CACHE_CONTROL},
+        HeaderMap, HeaderValue, Method, StatusCode,
+    },
     response::{Html, IntoResponse, Redirect},
     routing::{get, post},
     Json, Router,
 };
 use serde::{Deserialize, Serialize};
+use tokio::sync::RwLock;
 use tokio::time::timeout;
-use tower_http::cors::{Any, CorsLayer};
+use tower_http::{compression::CompressionLayer, cors::{Any, CorsLayer}};
 
 use crate::{
     db,
@@ -22,6 +30,14 @@ use crate::{
 struct RpcContext {
     state: SharedState,
 }
+
+#[derive(Clone)]
+struct CachedDashboardMetrics {
+    metrics: db::DashboardMetrics,
+    cached_at: Instant,
+}
+
+static DASHBOARD_METRICS_CACHE: OnceLock<RwLock<Option<CachedDashboardMetrics>>> = OnceLock::new();
 
 #[derive(Debug, Serialize)]
 struct ApiError {
@@ -91,6 +107,11 @@ struct ExplorerDashboardQuery {
     from: Option<String>,
 }
 
+#[derive(Debug, Deserialize, Default)]
+struct BlocksQuery {
+    limit: Option<usize>,
+}
+
 pub async fn run_server(state: SharedState, bind_addr: SocketAddr) -> Result<()> {
     let context = RpcContext { state };
     let cors = CorsLayer::new()
@@ -122,7 +143,8 @@ pub async fn run_server(state: SharedState, bind_addr: SocketAddr) -> Result<()>
         .route("/explorer/blocks/:height", get(explorer_block))
         .route("/explorer/accounts/:address", get(explorer_account))
         .with_state(context)
-        .layer(cors);
+        .layer(cors)
+        .layer(CompressionLayer::new());
 
     let listener = tokio::net::TcpListener::bind(bind_addr).await?;
     tracing::info!(address = %bind_addr, "rpc server listening");
@@ -180,6 +202,7 @@ async fn ready(
 
 async fn get_blocks(
     headers: HeaderMap,
+    Query(query): Query<BlocksQuery>,
     AxumState(context): AxumState<RpcContext>,
 ) -> impl IntoResponse {
     if request_prefers_html(&headers) {
@@ -187,7 +210,20 @@ async fn get_blocks(
     }
 
     let state = context.state.read().await;
-    Json(state.all_blocks()).into_response()
+    let blocks = match query.limit.filter(|limit| *limit > 0) {
+        Some(limit) => {
+            let mut blocks = state.latest_blocks(limit.min(128));
+            blocks.reverse();
+            blocks
+        }
+        None => state.all_blocks(),
+    };
+
+    (
+        cache_control_header("public, max-age=2, stale-while-revalidate=8"),
+        Json(blocks),
+    )
+        .into_response()
 }
 
 async fn get_block(
@@ -354,16 +390,19 @@ async fn get_investor_metrics(
 
     let metrics = load_dashboard_metrics_fast().await?;
 
-    Ok(Json(InvestorMetricsResponse {
-        chain_id: summary.chain_id,
-        activated_supply_ants: summary.total_ants,
-        activated_supply_anet: summary.total_anet,
-        latest_block_height: summary.latest_block_height,
-        current_epoch_end: summary.current_epoch_end.to_rfc3339(),
-        seconds_until_epoch_end: summary.seconds_until_epoch_end,
-        metrics,
-    })
-    .into_response())
+    Ok((
+        cache_control_header("public, max-age=5, stale-while-revalidate=15"),
+        Json(InvestorMetricsResponse {
+            chain_id: summary.chain_id,
+            activated_supply_ants: summary.total_ants,
+            activated_supply_anet: summary.total_anet,
+            latest_block_height: summary.latest_block_height,
+            current_epoch_end: summary.current_epoch_end.to_rfc3339(),
+            seconds_until_epoch_end: summary.seconds_until_epoch_end,
+            metrics,
+        }),
+    )
+        .into_response())
 }
 
 async fn explorer_dashboard(
@@ -2320,16 +2359,56 @@ async fn postgres_ready_fast() -> bool {
 }
 
 async fn load_dashboard_metrics_fast() -> Result<db::DashboardMetrics, (StatusCode, Json<ApiError>)> {
+    let cache_ttl = dashboard_metrics_cache_ttl();
+    let cache = dashboard_metrics_cache();
+    {
+        let cached = cache.read().await;
+        if let Some(cached) = cached.as_ref() {
+            if cached.cached_at.elapsed() < cache_ttl {
+                return Ok(cached.metrics.clone());
+            }
+        }
+    }
+
     let timeout_window = explorer_dashboard_db_timeout();
-    let client = timeout(timeout_window, db::connect())
+    let fresh_metrics = async {
+        let client = timeout(timeout_window, db::connect())
         .await
         .map_err(|_| service_unavailable(format!("postgres connect timed out after {} ms", timeout_window.as_millis())))?
         .map_err(service_unavailable)?;
 
-    timeout(timeout_window, db::load_dashboard_metrics(&client))
+        timeout(timeout_window, db::load_dashboard_metrics(&client))
         .await
         .map_err(|_| service_unavailable(format!("postgres metrics query timed out after {} ms", timeout_window.as_millis())))?
         .map_err(service_unavailable)
+    }
+    .await;
+
+    let metrics = match fresh_metrics {
+        Ok(metrics) => metrics,
+        Err((status, error)) => {
+            let cached = cache.read().await;
+            if let Some(cached) = cached.as_ref() {
+                tracing::warn!(
+                    status = %status,
+                    message = %error.error,
+                    age_ms = cached.cached_at.elapsed().as_millis(),
+                    "serving stale dashboard metrics cache"
+                );
+                return Ok(cached.metrics.clone());
+            }
+
+            return Err((status, error));
+        }
+    };
+
+    let mut cached = cache.write().await;
+    *cached = Some(CachedDashboardMetrics {
+        metrics: metrics.clone(),
+        cached_at: Instant::now(),
+    });
+
+    Ok(metrics)
 }
 
 async fn try_load_dashboard_metrics_fast() -> Option<db::DashboardMetrics> {
@@ -2419,6 +2498,25 @@ async fn load_web2_account_fast(
 
 async fn try_load_web2_account_fast(address: &str) -> Option<db::Web2AccountRow> {
     load_web2_account_fast(address).await.ok().flatten()
+}
+
+fn dashboard_metrics_cache() -> &'static RwLock<Option<CachedDashboardMetrics>> {
+    DASHBOARD_METRICS_CACHE.get_or_init(|| RwLock::new(None))
+}
+
+fn dashboard_metrics_cache_ttl() -> Duration {
+    std::env::var("ANET_EXPLORER_DASHBOARD_CACHE_MS")
+        .ok()
+        .and_then(|value| value.trim().parse::<u64>().ok())
+        .filter(|value| *value > 0)
+        .map(Duration::from_millis)
+        .unwrap_or_else(|| Duration::from_secs(5))
+}
+
+fn cache_control_header(value: &'static str) -> HeaderMap {
+    let mut headers = HeaderMap::new();
+    headers.insert(CACHE_CONTROL, HeaderValue::from_static(value));
+    headers
 }
 
 fn layout(title: &str, body: &str) -> String {
