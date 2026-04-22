@@ -2091,12 +2091,21 @@ fn explorer_db_timeout() -> Duration {
         .unwrap_or_else(|| Duration::from_millis(1500))
 }
 
+fn explorer_dashboard_db_timeout() -> Duration {
+    std::env::var("ANET_EXPLORER_DASHBOARD_DB_TIMEOUT_MS")
+        .ok()
+        .and_then(|value| value.trim().parse::<u64>().ok())
+        .filter(|value| *value > 0)
+        .map(Duration::from_millis)
+        .unwrap_or_else(|| explorer_db_timeout().max(Duration::from_millis(8000)))
+}
+
 async fn postgres_ready_fast() -> bool {
     matches!(timeout(explorer_db_timeout(), db::connect()).await, Ok(Ok(_)))
 }
 
 async fn load_dashboard_metrics_fast() -> Result<db::DashboardMetrics, (StatusCode, Json<ApiError>)> {
-    let timeout_window = explorer_db_timeout();
+    let timeout_window = explorer_dashboard_db_timeout();
     let client = timeout(timeout_window, db::connect())
         .await
         .map_err(|_| service_unavailable(format!("postgres connect timed out after {} ms", timeout_window.as_millis())))?
@@ -2109,7 +2118,13 @@ async fn load_dashboard_metrics_fast() -> Result<db::DashboardMetrics, (StatusCo
 }
 
 async fn try_load_dashboard_metrics_fast() -> Option<db::DashboardMetrics> {
-    load_dashboard_metrics_fast().await.ok()
+    match load_dashboard_metrics_fast().await {
+        Ok(metrics) => Some(metrics),
+        Err((status, error)) => {
+            tracing::warn!(status = %status, message = %error.error, "explorer dashboard metrics unavailable");
+            None
+        }
+    }
 }
 
 async fn load_colony_room_profiles_fast(
