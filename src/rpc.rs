@@ -115,6 +115,7 @@ pub async fn run_server(state: SharedState, bind_addr: SocketAddr) -> Result<()>
         .route("/explorer/api", get(explorer_api))
         .route("/explorer/health", get(explorer_health))
         .route("/explorer/search", get(explorer_search))
+        .route("/explorer/territories/:slug", get(explorer_territory))
         .route("/explorer/colonies/:slug", get(explorer_colony))
         .route("/explorer/rooms/:room_key", get(explorer_room))
         .route("/explorer/blocks", get(explorer_blocks))
@@ -660,14 +661,15 @@ async fn explorer_dashboard(
 
                     format!(
                         r#"
-        <div class="country-row">
+        <a class="country-row link-card" href="/explorer/territories/{slug}">
             <div class="country-meta">
                 <strong>{country}</strong>
                 <span>{workers} workers</span>
             </div>
             <div class="country-bar"><span style="width: {width:.2}%;"></span></div>
-        </div>
+        </a>
 "#,
+                        slug = territory_slug(&row.country),
                         country = row.country,
                         workers = format_integer(row.workers),
                         width = width,
@@ -1041,6 +1043,219 @@ async fn explorer_dashboard(
     );
 
     Html(layout("Explorer Dashboard", &body))
+}
+
+async fn explorer_territory(
+    Path(slug): Path<String>,
+    AxumState(context): AxumState<RpcContext>,
+) -> Result<Html<String>, (StatusCode, Json<ApiError>)> {
+    let summary = {
+        let state = context.state.read().await;
+        state.network_summary()
+    };
+
+    let metrics = load_dashboard_metrics_fast().await?;
+
+    let territory = metrics
+        .top_countries
+        .iter()
+        .find(|row| territory_slug(&row.country) == slug)
+        .cloned()
+        .ok_or_else(|| not_found(format!("territory {slug} not found")))?;
+
+    let territory_colonies = load_territory_colony_usage_fast(&territory.country).await?;
+    let territory_rooms = load_territory_room_profiles_fast(&territory.country).await?;
+
+    let territory_room_count = territory_colonies.iter().map(|row| row.room_count).sum::<u64>();
+    let territory_active_ants = territory_colonies
+        .iter()
+        .map(|row| row.active_chat_ants)
+        .sum::<u64>();
+    let territory_message_count = territory_colonies
+        .iter()
+        .map(|row| row.message_count)
+        .sum::<u64>();
+
+    let worker_share = percentage(territory.workers, metrics.total_real_miners.max(1));
+    let room_share = percentage(territory_room_count, metrics.total_colony_rooms.max(1));
+    let participant_share = percentage(
+        territory_active_ants,
+        metrics.total_group_participants.max(1),
+    );
+    let message_share = percentage(territory_message_count, metrics.total_group_messages.max(1));
+
+    let territory_colonies_html = if territory_colonies.is_empty() {
+        "<p class=\"muted\">No ANT Colonies are indexed for this territory yet.</p>".to_owned()
+    } else {
+        format!(
+            "<div class=\"list\">{}</div>",
+            territory_colonies
+                .iter()
+                .map(|row| {
+                    format!(
+                        "<a class=\"list-row\" href=\"/explorer/colonies/{slug}\"><span>{label}</span><span>{rooms} rooms</span><span>{ants} ants</span><span>{messages} messages</span></a>",
+                        slug = colony_slug(&row.room_name),
+                        label = escape_html(&row.room_name),
+                        rooms = format_integer(row.room_count),
+                        ants = format_integer(row.active_chat_ants),
+                        messages = format_integer(row.message_count),
+                    )
+                })
+                .collect::<Vec<_>>()
+                .join("")
+        )
+    };
+
+    let territory_rooms_html = if territory_rooms.is_empty() {
+        "<p class=\"muted\">No owner rooms were found for this territory yet.</p>".to_owned()
+    } else {
+        format!(
+            "<div class=\"list\">{}</div>",
+            territory_rooms
+                .iter()
+                .map(|room| {
+                    format!(
+                        "<a class=\"list-row\" href=\"/explorer/rooms/{room_key}\"><span>{owner_label}</span><span>{colony}</span><span>{ants} ants</span><span>{messages_30d} msgs / 30d</span></a>",
+                        room_key = escape_html(&room.room_key),
+                        owner_label = escape_html(&room.owner_label),
+                        colony = escape_html(&room.room_name),
+                        ants = format_integer(room.ants_count),
+                        messages_30d = format_integer(room.messages_30d),
+                    )
+                })
+                .collect::<Vec<_>>()
+                .join("")
+        )
+    };
+
+    let top_colony_label = territory_colonies
+        .first()
+        .map(|row| escape_html(&row.room_name))
+        .unwrap_or_else(|| "No colony yet".to_owned());
+
+    let body = format!(
+        r#"
+<section class="hero compact-hero colony-hero">
+    <p class="eyebrow">ANT Territory Drilldown</p>
+    <h1>{territory}</h1>
+    <p class="hero-sub muted">A focused territory view showing the worker footprint in this ANT Territory and the ANT Colony labels currently active inside it.</p>
+    <div class="hero-tags">
+        <a class="pill pill-link" href="/explorer">Back To Overview</a>
+        <a class="pill pill-link" href="/stats/investor">Investor Metrics API</a>
+    </div>
+</section>
+<section class="grid grid-metrics colony-metrics-grid">
+    <article class="card stat-card-pro spotlight-card">
+        <div class="detail-kicker">Verified Workers</div>
+        <p class="metric mono">{workers}</p>
+        <p class="metric-note">This territory represents {worker_share} of all verified workers currently indexed by the network.</p>
+    </article>
+    <article class="card stat-card-pro spotlight-card">
+        <div class="detail-kicker">ANT Colonies</div>
+        <p class="metric mono">{colony_count}</p>
+        <p class="metric-note">Distinct colony labels currently visible inside this territory.</p>
+    </article>
+    <article class="card stat-card-pro spotlight-card">
+        <div class="detail-kicker">Territory Rooms</div>
+        <p class="metric mono">{rooms}</p>
+        <p class="metric-note">These rooms account for {room_share} of all tracked colony rooms.</p>
+    </article>
+    <article class="card stat-card-pro spotlight-card">
+        <div class="detail-kicker">Active Chat Ants</div>
+        <p class="metric mono">{ants}</p>
+        <p class="metric-note">This territory represents {participant_share} of all ants participating in tracked group chat.</p>
+    </article>
+    <article class="card stat-card-pro spotlight-card">
+        <div class="detail-kicker">Message Flow</div>
+        <p class="metric mono">{messages}</p>
+        <p class="metric-note">This territory produced {message_share} of all tracked group messages.</p>
+    </article>
+    <article class="card stat-card-pro spotlight-card">
+        <div class="detail-kicker">Top Colony</div>
+        <p class="metric break-anywhere">{top_colony_label}</p>
+        <p class="metric-note">Leading ANT Colony label currently indexed inside this territory.</p>
+    </article>
+</section>
+<section class="card section-surface">
+    <div class="section-head">
+        <div>
+            <p class="eyebrow">Territory Position</p>
+            <h2>Share Of Global Community Activity</h2>
+        </div>
+        <span class="muted">These progress lanes compare this ANT Territory against the currently indexed global worker and colony footprint.</span>
+    </div>
+    <div class="executive-stack">
+        <div class="executive-meter">
+            <div class="executive-head"><strong>Worker Share</strong><span>{worker_share}</span></div>
+            <div class="progress-track executive-track"><span style="width: {worker_share};"></span></div>
+        </div>
+        <div class="executive-meter">
+            <div class="executive-head"><strong>Room Share</strong><span>{room_share}</span></div>
+            <div class="progress-track executive-track"><span style="width: {room_share};"></span></div>
+        </div>
+        <div class="executive-meter">
+            <div class="executive-head"><strong>Participant Share</strong><span>{participant_share}</span></div>
+            <div class="progress-track executive-track"><span style="width: {participant_share};"></span></div>
+        </div>
+        <div class="executive-meter">
+            <div class="executive-head"><strong>Message Share</strong><span>{message_share}</span></div>
+            <div class="progress-track executive-track"><span style="width: {message_share};"></span></div>
+        </div>
+    </div>
+    <div class="details details-strong signal-grid">
+        <div><span>Global Countries</span><strong class="mono">{countries}</strong></div>
+        <div><span>Active Workers Now</span><strong class="mono">{active_miners}</strong></div>
+        <div><span>Latest Block</span><strong class="mono">{latest_block}</strong></div>
+        <div><span>Epoch Ends</span><strong class="mono break-anywhere">{epoch_end}</strong></div>
+    </div>
+</section>
+<section class="card section-surface">
+    <div class="section-head">
+        <div>
+            <p class="eyebrow">ANT Colony</p>
+            <h2>Colonies In This Territory</h2>
+        </div>
+        <span class="muted">Click a colony to open its dedicated drilldown page.</span>
+    </div>
+    {territory_colonies_html}
+</section>
+<section class="card section-surface">
+    <div class="section-head">
+        <div>
+            <p class="eyebrow">Owner Rooms</p>
+            <h2>Rooms In This Territory</h2>
+        </div>
+        <span class="muted">Click a room owner row to inspect the underlying colony room profile.</span>
+    </div>
+    {territory_rooms_html}
+</section>
+"#,
+        territory = escape_html(&territory.country),
+        workers = format_integer(territory.workers),
+        worker_share = format_percent(worker_share),
+        colony_count = format_integer(territory_colonies.len() as u64),
+        rooms = format_integer(territory_room_count),
+        room_share = format_percent(room_share),
+        ants = format_integer(territory_active_ants),
+        participant_share = format_percent(participant_share),
+        messages = format_integer(territory_message_count),
+        message_share = format_percent(message_share),
+        top_colony_label = top_colony_label,
+        countries = format_integer(metrics.country_count),
+        active_miners = format_integer(metrics.total_active_miners),
+        latest_block = summary
+            .latest_block_height
+            .map(|height| format!("#{height}"))
+            .unwrap_or_else(|| "Pending".to_owned()),
+        epoch_end = summary.current_epoch_end.to_rfc3339(),
+        territory_colonies_html = territory_colonies_html,
+        territory_rooms_html = territory_rooms_html,
+    );
+
+    Ok(Html(layout(
+        &format!("Territory {}", territory.country),
+        &body,
+    )))
 }
 
 async fn explorer_colony(
@@ -2127,6 +2342,36 @@ async fn try_load_dashboard_metrics_fast() -> Option<db::DashboardMetrics> {
     }
 }
 
+async fn load_territory_colony_usage_fast(
+    territory: &str,
+) -> Result<Vec<db::ColonyGroupUsageRow>, (StatusCode, Json<ApiError>)> {
+    let timeout_window = explorer_db_timeout();
+    let client = timeout(timeout_window, db::connect())
+        .await
+        .map_err(|_| service_unavailable(format!("postgres connect timed out after {} ms", timeout_window.as_millis())))?
+        .map_err(service_unavailable)?;
+
+    timeout(timeout_window, db::load_territory_colony_usage(&client, territory))
+        .await
+        .map_err(|_| service_unavailable(format!("postgres territory colony query timed out after {} ms", timeout_window.as_millis())))?
+        .map_err(service_unavailable)
+}
+
+async fn load_territory_room_profiles_fast(
+    territory: &str,
+) -> Result<Vec<db::ColonyRoomProfileRow>, (StatusCode, Json<ApiError>)> {
+    let timeout_window = explorer_db_timeout();
+    let client = timeout(timeout_window, db::connect())
+        .await
+        .map_err(|_| service_unavailable(format!("postgres connect timed out after {} ms", timeout_window.as_millis())))?
+        .map_err(service_unavailable)?;
+
+    timeout(timeout_window, db::load_territory_room_profiles(&client, territory))
+        .await
+        .map_err(|_| service_unavailable(format!("postgres territory room query timed out after {} ms", timeout_window.as_millis())))?
+        .map_err(service_unavailable)
+}
+
 async fn load_colony_room_profiles_fast(
     colony_label: &str,
 ) -> Result<Vec<db::ColonyRoomProfileRow>, (StatusCode, Json<ApiError>)> {
@@ -2304,6 +2549,7 @@ fn layout(title: &str, body: &str) -> String {
         .progress-track span {{ display: block; height: 100%; border-radius: 999px; background: linear-gradient(90deg, var(--accent-2), var(--accent)); box-shadow: 0 0 24px rgba(88,197,255,0.32); }}
         .country-list {{ display: grid; gap: 14px; }}
         .country-row {{ display: grid; gap: 10px; padding: 16px 18px; border-radius: 18px; border: 1px solid var(--line); background: rgba(255,255,255,0.03); }}
+        .country-row.link-card {{ color: inherit; text-decoration: none; }}
         .country-meta {{ display: flex; align-items: center; justify-content: space-between; gap: 14px; flex-wrap: wrap; }}
         .country-meta strong {{ font-size: 1rem; }}
         .country-meta span {{ color: var(--muted); }}
@@ -2642,6 +2888,10 @@ fn colony_slug(label: &str) -> String {
     }
 
     slug.trim_matches('-').to_owned()
+}
+
+fn territory_slug(label: &str) -> String {
+    colony_slug(label)
 }
 
 fn preferred_colony_labels() -> [&'static str; 7] {

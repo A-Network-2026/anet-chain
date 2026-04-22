@@ -527,6 +527,109 @@ pub async fn load_colony_room_profiles(
     Ok(rows.into_iter().map(map_colony_room_profile_row).collect())
 }
 
+pub async fn load_territory_colony_usage(
+    client: &Client,
+    territory: &str,
+) -> Result<Vec<ColonyGroupUsageRow>> {
+    let rows = client
+        .query(
+            r#"
+            WITH owner_room_stats AS (
+                SELECT
+                    COALESCE(NULLIF(TRIM(r.room_name), ''), 'Worker Ants') AS room_name,
+                    r.owner_user_id,
+                    COALESCE(NULLIF(TRIM(u.referral_code), ''), SPLIT_PART(u.email, '@', 1), 'User ' || r.owner_user_id::text) AS owner_label,
+                    COUNT(DISTINCT m.user_id)::bigint AS active_chat_ants,
+                    COUNT(m.id)::bigint AS message_count
+                FROM referral_chat_rooms r
+                LEFT JOIN referral_group_messages m
+                    ON m.room_key = r.room_key
+                LEFT JOIN users u
+                    ON u.id = r.owner_user_id
+                WHERE COALESCE(NULLIF(TRIM(u.country), ''), 'Unknown') = $1
+                GROUP BY 1, 2, 3
+            ),
+            top_owners AS (
+                SELECT
+                    room_name,
+                    owner_label,
+                    ROW_NUMBER() OVER (
+                        PARTITION BY room_name
+                        ORDER BY active_chat_ants DESC, message_count DESC, owner_user_id ASC
+                    ) AS owner_rank
+                FROM owner_room_stats
+            )
+            SELECT
+                COALESCE(NULLIF(TRIM(r.room_name), ''), 'Worker Ants') AS room_name,
+                COUNT(DISTINCT r.room_key)::bigint AS room_count,
+                COUNT(DISTINCT m.user_id)::bigint AS active_chat_ants,
+                COUNT(m.id)::bigint AS message_count,
+                COALESCE(MAX(t.owner_label) FILTER (WHERE t.owner_rank = 1), 'No owner yet') AS top_owner_label
+            FROM referral_chat_rooms r
+            LEFT JOIN referral_group_messages m
+                ON m.room_key = r.room_key
+            LEFT JOIN users u
+                ON u.id = r.owner_user_id
+            LEFT JOIN top_owners t
+                ON t.room_name = COALESCE(NULLIF(TRIM(r.room_name), ''), 'Worker Ants')
+            WHERE COALESCE(NULLIF(TRIM(u.country), ''), 'Unknown') = $1
+            GROUP BY 1
+            ORDER BY room_count DESC, active_chat_ants DESC, room_name ASC
+            "#,
+            &[&territory],
+        )
+        .await
+        .with_context(|| format!("failed to load colony usage for territory {territory}"))?;
+
+    Ok(rows
+        .into_iter()
+        .map(|row| ColonyGroupUsageRow {
+            room_name: row.get::<_, String>(0),
+            room_count: row.get::<_, i64>(1).max(0) as u64,
+            active_chat_ants: row.get::<_, i64>(2).max(0) as u64,
+            message_count: row.get::<_, i64>(3).max(0) as u64,
+            top_owner_label: row.get::<_, String>(4),
+        })
+        .collect())
+}
+
+pub async fn load_territory_room_profiles(
+    client: &Client,
+    territory: &str,
+) -> Result<Vec<ColonyRoomProfileRow>> {
+    let rows = client
+        .query(
+            r#"
+            SELECT
+                r.room_key,
+                COALESCE(NULLIF(TRIM(r.room_name), ''), 'Worker Ants') AS room_name,
+                r.owner_user_id,
+                COALESCE(NULLIF(TRIM(u.referral_code), ''), SPLIT_PART(u.email, '@', 1), 'User ' || r.owner_user_id::text) AS owner_label,
+                COUNT(DISTINCT m.user_id)::bigint AS ants_count,
+                COUNT(m.id)::bigint AS total_messages,
+                COUNT(m.id) FILTER (WHERE m.created_at >= NOW() - INTERVAL '1 day')::bigint AS messages_24h,
+                COUNT(m.id) FILTER (WHERE m.created_at >= NOW() - INTERVAL '7 days')::bigint AS messages_7d,
+                COUNT(m.id) FILTER (WHERE m.created_at >= NOW() - INTERVAL '30 days')::bigint AS messages_30d,
+                MAX(m.created_at) AS last_activity_at,
+                r.created_at,
+                r.updated_at
+            FROM referral_chat_rooms r
+            LEFT JOIN referral_group_messages m
+                ON m.room_key = r.room_key
+            LEFT JOIN users u
+                ON u.id = r.owner_user_id
+            WHERE COALESCE(NULLIF(TRIM(u.country), ''), 'Unknown') = $1
+            GROUP BY r.room_key, room_name, r.owner_user_id, owner_label, r.created_at, r.updated_at
+            ORDER BY ants_count DESC, total_messages DESC, r.owner_user_id ASC
+            "#,
+            &[&territory],
+        )
+        .await
+        .with_context(|| format!("failed to load room profiles for territory {territory}"))?;
+
+    Ok(rows.into_iter().map(map_colony_room_profile_row).collect())
+}
+
 pub async fn load_colony_room_profile(
     client: &Client,
     room_key: &str,
