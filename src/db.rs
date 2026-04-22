@@ -1,9 +1,10 @@
-use std::env;
+use std::{env, sync::Arc};
 
 use anyhow::{anyhow, Context, Result};
 use native_tls::TlsConnector;
 use postgres_native_tls::MakeTlsConnector;
 use serde::Serialize;
+use tokio::sync::OnceCell;
 use tokio_postgres::{Client, NoTls};
 
 use crate::activation::{ANTS_PER_SESSION, MIN_SESSIONS_FOR_ANET};
@@ -86,6 +87,10 @@ pub struct DashboardMetrics {
 const HALVING_INTERVAL: u64 = 500_000;
 const MAX_HALVING_STAGE: u64 = 3;
 
+static SHARED_DB_CLIENT: OnceCell<Arc<Client>> = OnceCell::const_new();
+static LEDGER_CAPABILITIES_CACHE: OnceCell<LedgerCapabilities> = OnceCell::const_new();
+static EXPLORER_SCHEMA_CACHE: OnceCell<ExplorerSchemaCapabilities> = OnceCell::const_new();
+
 #[derive(Debug, Clone, Copy)]
 struct LedgerCapabilities {
     has_ant_balance: bool,
@@ -99,7 +104,21 @@ struct LedgerCapabilities {
     has_total_sessions: bool,
 }
 
-pub async fn connect() -> Result<Client> {
+#[derive(Debug, Clone, Copy)]
+struct ExplorerSchemaCapabilities {
+    has_referral_chat_rooms: bool,
+    has_referral_group_messages: bool,
+}
+
+pub async fn connect() -> Result<Arc<Client>> {
+    let client = SHARED_DB_CLIENT
+        .get_or_try_init(|| async { connect_fresh().await.map(Arc::new) })
+        .await?;
+
+    Ok(Arc::clone(client))
+}
+
+async fn connect_fresh() -> Result<Client> {
     let connection_string = database_connection_string()?;
     let disable_ssl = env::var("PGSSLMODE")
         .unwrap_or_default()
@@ -343,10 +362,9 @@ pub async fn load_dashboard_metrics(client: &Client) -> Result<DashboardMetrics>
         .collect::<Vec<_>>();
     top_countries.shrink_to_fit();
 
+    let explorer_schema = explorer_schema_capabilities(client).await?;
     let (total_colony_rooms, total_group_participants, total_group_messages, group_usage) =
-        if table_exists(client, "referral_chat_rooms").await?
-            && table_exists(client, "referral_group_messages").await?
-        {
+        if explorer_schema.has_referral_chat_rooms && explorer_schema.has_referral_group_messages {
             let overview = client
                 .query_one(
                     r#"
@@ -699,17 +717,36 @@ fn map_colony_room_profile_row(row: tokio_postgres::Row) -> ColonyRoomProfileRow
 }
 
 async fn ledger_capabilities(client: &Client) -> Result<LedgerCapabilities> {
-    Ok(LedgerCapabilities {
-        has_ant_balance: table_has_column(client, "users", "ant_balance").await?,
-        has_ants_balance: table_has_column(client, "users", "ants_balance").await?,
-        has_is_banned: table_has_column(client, "users", "is_banned").await?,
-        has_is_deleted: table_has_column(client, "users", "is_deleted").await?,
-        has_is_flagged: table_has_column(client, "users", "is_flagged").await?,
-        has_migration_wallet_address: table_has_column(client, "users", "migration_wallet_address").await?,
-        has_ms_is_flagged: table_has_column(client, "mining_sessions", "is_flagged").await?,
-        has_successful_sessions: table_has_column(client, "users", "successful_sessions").await?,
-        has_total_sessions: table_has_column(client, "users", "total_sessions").await?,
-    })
+    let capabilities = LEDGER_CAPABILITIES_CACHE
+        .get_or_try_init(|| async {
+            Ok::<LedgerCapabilities, anyhow::Error>(LedgerCapabilities {
+                has_ant_balance: table_has_column(client, "users", "ant_balance").await?,
+                has_ants_balance: table_has_column(client, "users", "ants_balance").await?,
+                has_is_banned: table_has_column(client, "users", "is_banned").await?,
+                has_is_deleted: table_has_column(client, "users", "is_deleted").await?,
+                has_is_flagged: table_has_column(client, "users", "is_flagged").await?,
+                has_migration_wallet_address: table_has_column(client, "users", "migration_wallet_address").await?,
+                has_ms_is_flagged: table_has_column(client, "mining_sessions", "is_flagged").await?,
+                has_successful_sessions: table_has_column(client, "users", "successful_sessions").await?,
+                has_total_sessions: table_has_column(client, "users", "total_sessions").await?,
+            })
+        })
+        .await?;
+
+    Ok(*capabilities)
+}
+
+async fn explorer_schema_capabilities(client: &Client) -> Result<ExplorerSchemaCapabilities> {
+    let capabilities = EXPLORER_SCHEMA_CACHE
+        .get_or_try_init(|| async {
+            Ok::<ExplorerSchemaCapabilities, anyhow::Error>(ExplorerSchemaCapabilities {
+                has_referral_chat_rooms: table_exists(client, "referral_chat_rooms").await?,
+                has_referral_group_messages: table_exists(client, "referral_group_messages").await?,
+            })
+        })
+        .await?;
+
+    Ok(*capabilities)
 }
 
 async fn table_has_column(client: &Client, table_name: &str, column_name: &str) -> Result<bool> {

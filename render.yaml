@@ -22,6 +22,8 @@ services:
         value: 60
       - key: ANET_EXPLORER_DASHBOARD_CACHE_MS
         value: 5000
+      - key: ANET_EXPLORER_DETAIL_CACHE_MS
+        value: 10000
       - key: ANET_GENESIS_PATH
         value: /var/data/anet/config/genesis.json
       - key: ANET_CHAIN_PATH

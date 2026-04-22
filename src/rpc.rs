@@ -1,4 +1,5 @@
 use std::{
+    collections::HashMap,
     net::SocketAddr,
     sync::OnceLock,
     time::{Duration, Instant},
@@ -37,7 +38,18 @@ struct CachedDashboardMetrics {
     cached_at: Instant,
 }
 
+#[derive(Clone)]
+struct CachedValue<T> {
+    value: T,
+    cached_at: Instant,
+}
+
 static DASHBOARD_METRICS_CACHE: OnceLock<RwLock<Option<CachedDashboardMetrics>>> = OnceLock::new();
+static TERRITORY_COLONY_USAGE_CACHE: OnceLock<RwLock<HashMap<String, CachedValue<Vec<db::ColonyGroupUsageRow>>>>> = OnceLock::new();
+static TERRITORY_ROOM_PROFILES_CACHE: OnceLock<RwLock<HashMap<String, CachedValue<Vec<db::ColonyRoomProfileRow>>>>> = OnceLock::new();
+static COLONY_ROOM_PROFILES_CACHE: OnceLock<RwLock<HashMap<String, CachedValue<Vec<db::ColonyRoomProfileRow>>>>> = OnceLock::new();
+static ROOM_PROFILE_CACHE: OnceLock<RwLock<HashMap<String, CachedValue<Option<db::ColonyRoomProfileRow>>>>> = OnceLock::new();
+static WEB2_ACCOUNT_CACHE: OnceLock<RwLock<HashMap<String, CachedValue<Option<db::Web2AccountRow>>>>> = OnceLock::new();
 
 #[derive(Debug, Serialize)]
 struct ApiError {
@@ -2424,76 +2436,116 @@ async fn try_load_dashboard_metrics_fast() -> Option<db::DashboardMetrics> {
 async fn load_territory_colony_usage_fast(
     territory: &str,
 ) -> Result<Vec<db::ColonyGroupUsageRow>, (StatusCode, Json<ApiError>)> {
+    let cache_ttl = detail_query_cache_ttl();
+    if let Some(cached) = read_cached_key(territory_colony_usage_cache(), territory, cache_ttl).await {
+        return Ok(cached);
+    }
+
     let timeout_window = explorer_db_timeout();
     let client = timeout(timeout_window, db::connect())
         .await
         .map_err(|_| service_unavailable(format!("postgres connect timed out after {} ms", timeout_window.as_millis())))?
         .map_err(service_unavailable)?;
 
-    timeout(timeout_window, db::load_territory_colony_usage(&client, territory))
+    let rows = timeout(timeout_window, db::load_territory_colony_usage(&client, territory))
         .await
         .map_err(|_| service_unavailable(format!("postgres territory colony query timed out after {} ms", timeout_window.as_millis())))?
-        .map_err(service_unavailable)
+        .map_err(service_unavailable)?;
+
+    write_cached_key(territory_colony_usage_cache(), territory, rows.clone()).await;
+    Ok(rows)
 }
 
 async fn load_territory_room_profiles_fast(
     territory: &str,
 ) -> Result<Vec<db::ColonyRoomProfileRow>, (StatusCode, Json<ApiError>)> {
+    let cache_ttl = detail_query_cache_ttl();
+    if let Some(cached) = read_cached_key(territory_room_profiles_cache(), territory, cache_ttl).await {
+        return Ok(cached);
+    }
+
     let timeout_window = explorer_db_timeout();
     let client = timeout(timeout_window, db::connect())
         .await
         .map_err(|_| service_unavailable(format!("postgres connect timed out after {} ms", timeout_window.as_millis())))?
         .map_err(service_unavailable)?;
 
-    timeout(timeout_window, db::load_territory_room_profiles(&client, territory))
+    let rows = timeout(timeout_window, db::load_territory_room_profiles(&client, territory))
         .await
         .map_err(|_| service_unavailable(format!("postgres territory room query timed out after {} ms", timeout_window.as_millis())))?
-        .map_err(service_unavailable)
+        .map_err(service_unavailable)?;
+
+    write_cached_key(territory_room_profiles_cache(), territory, rows.clone()).await;
+    Ok(rows)
 }
 
 async fn load_colony_room_profiles_fast(
     colony_label: &str,
 ) -> Result<Vec<db::ColonyRoomProfileRow>, (StatusCode, Json<ApiError>)> {
+    let cache_ttl = detail_query_cache_ttl();
+    if let Some(cached) = read_cached_key(colony_room_profiles_cache(), colony_label, cache_ttl).await {
+        return Ok(cached);
+    }
+
     let timeout_window = explorer_db_timeout();
     let client = timeout(timeout_window, db::connect())
         .await
         .map_err(|_| service_unavailable(format!("postgres connect timed out after {} ms", timeout_window.as_millis())))?
         .map_err(service_unavailable)?;
 
-    timeout(timeout_window, db::load_colony_room_profiles(&client, colony_label))
+    let rows = timeout(timeout_window, db::load_colony_room_profiles(&client, colony_label))
         .await
         .map_err(|_| service_unavailable(format!("postgres room query timed out after {} ms", timeout_window.as_millis())))?
-        .map_err(service_unavailable)
+        .map_err(service_unavailable)?;
+
+    write_cached_key(colony_room_profiles_cache(), colony_label, rows.clone()).await;
+    Ok(rows)
 }
 
 async fn load_colony_room_profile_fast(
     room_key: &str,
 ) -> Result<Option<db::ColonyRoomProfileRow>, (StatusCode, Json<ApiError>)> {
+    let cache_ttl = detail_query_cache_ttl();
+    if let Some(cached) = read_cached_key(room_profile_cache(), room_key, cache_ttl).await {
+        return Ok(cached);
+    }
+
     let timeout_window = explorer_db_timeout();
     let client = timeout(timeout_window, db::connect())
         .await
         .map_err(|_| service_unavailable(format!("postgres connect timed out after {} ms", timeout_window.as_millis())))?
         .map_err(service_unavailable)?;
 
-    timeout(timeout_window, db::load_colony_room_profile(&client, room_key))
+    let row = timeout(timeout_window, db::load_colony_room_profile(&client, room_key))
         .await
         .map_err(|_| service_unavailable(format!("postgres room profile query timed out after {} ms", timeout_window.as_millis())))?
-        .map_err(service_unavailable)
+        .map_err(service_unavailable)?;
+
+    write_cached_key(room_profile_cache(), room_key, row.clone()).await;
+    Ok(row)
 }
 
 async fn load_web2_account_fast(
     address: &str,
 ) -> Result<Option<db::Web2AccountRow>, (StatusCode, Json<ApiError>)> {
+    let cache_ttl = detail_query_cache_ttl();
+    if let Some(cached) = read_cached_key(web2_account_cache(), address, cache_ttl).await {
+        return Ok(cached);
+    }
+
     let timeout_window = explorer_db_timeout();
     let client = timeout(timeout_window, db::connect())
         .await
         .map_err(|_| service_unavailable(format!("postgres connect timed out after {} ms", timeout_window.as_millis())))?
         .map_err(service_unavailable)?;
 
-    timeout(timeout_window, db::load_web2_account(&client, address))
+    let account = timeout(timeout_window, db::load_web2_account(&client, address))
         .await
         .map_err(|_| service_unavailable(format!("postgres account query timed out after {} ms", timeout_window.as_millis())))?
-        .map_err(service_unavailable)
+        .map_err(service_unavailable)?;
+
+    write_cached_key(web2_account_cache(), address, account.clone()).await;
+    Ok(account)
 }
 
 async fn try_load_web2_account_fast(address: &str) -> Option<db::Web2AccountRow> {
@@ -2511,6 +2563,65 @@ fn dashboard_metrics_cache_ttl() -> Duration {
         .filter(|value| *value > 0)
         .map(Duration::from_millis)
         .unwrap_or_else(|| Duration::from_secs(5))
+}
+
+fn detail_query_cache_ttl() -> Duration {
+    std::env::var("ANET_EXPLORER_DETAIL_CACHE_MS")
+        .ok()
+        .and_then(|value| value.trim().parse::<u64>().ok())
+        .filter(|value| *value > 0)
+        .map(Duration::from_millis)
+        .unwrap_or_else(|| Duration::from_secs(10))
+}
+
+fn territory_colony_usage_cache() -> &'static RwLock<HashMap<String, CachedValue<Vec<db::ColonyGroupUsageRow>>>> {
+    TERRITORY_COLONY_USAGE_CACHE.get_or_init(|| RwLock::new(HashMap::new()))
+}
+
+fn territory_room_profiles_cache() -> &'static RwLock<HashMap<String, CachedValue<Vec<db::ColonyRoomProfileRow>>>> {
+    TERRITORY_ROOM_PROFILES_CACHE.get_or_init(|| RwLock::new(HashMap::new()))
+}
+
+fn colony_room_profiles_cache() -> &'static RwLock<HashMap<String, CachedValue<Vec<db::ColonyRoomProfileRow>>>> {
+    COLONY_ROOM_PROFILES_CACHE.get_or_init(|| RwLock::new(HashMap::new()))
+}
+
+fn room_profile_cache() -> &'static RwLock<HashMap<String, CachedValue<Option<db::ColonyRoomProfileRow>>>> {
+    ROOM_PROFILE_CACHE.get_or_init(|| RwLock::new(HashMap::new()))
+}
+
+fn web2_account_cache() -> &'static RwLock<HashMap<String, CachedValue<Option<db::Web2AccountRow>>>> {
+    WEB2_ACCOUNT_CACHE.get_or_init(|| RwLock::new(HashMap::new()))
+}
+
+async fn read_cached_key<T: Clone>(
+    cache: &'static RwLock<HashMap<String, CachedValue<T>>>,
+    key: &str,
+    ttl: Duration,
+) -> Option<T> {
+    let cache = cache.read().await;
+    cache.get(key).and_then(|cached| {
+        if cached.cached_at.elapsed() < ttl {
+            Some(cached.value.clone())
+        } else {
+            None
+        }
+    })
+}
+
+async fn write_cached_key<T: Clone>(
+    cache: &'static RwLock<HashMap<String, CachedValue<T>>>,
+    key: &str,
+    value: T,
+) {
+    let mut cache = cache.write().await;
+    cache.insert(
+        key.to_owned(),
+        CachedValue {
+            value,
+            cached_at: Instant::now(),
+        },
+    );
 }
 
 fn cache_control_header(value: &'static str) -> HeaderMap {
