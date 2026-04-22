@@ -507,9 +507,9 @@ pub async fn load_colony_room_profiles(
                 COUNT(m.id) FILTER (WHERE m.created_at >= NOW() - INTERVAL '1 day')::bigint AS messages_24h,
                 COUNT(m.id) FILTER (WHERE m.created_at >= NOW() - INTERVAL '7 days')::bigint AS messages_7d,
                 COUNT(m.id) FILTER (WHERE m.created_at >= NOW() - INTERVAL '30 days')::bigint AS messages_30d,
-                MAX(m.created_at) AS last_activity_at,
-                r.created_at,
-                r.updated_at
+                MAX(m.created_at)::text AS last_activity_at,
+                r.created_at::text AS room_created_at,
+                r.updated_at::text AS room_updated_at
             FROM referral_chat_rooms r
             LEFT JOIN referral_group_messages m
                 ON m.room_key = r.room_key
@@ -610,9 +610,9 @@ pub async fn load_territory_room_profiles(
                 COUNT(m.id) FILTER (WHERE m.created_at >= NOW() - INTERVAL '1 day')::bigint AS messages_24h,
                 COUNT(m.id) FILTER (WHERE m.created_at >= NOW() - INTERVAL '7 days')::bigint AS messages_7d,
                 COUNT(m.id) FILTER (WHERE m.created_at >= NOW() - INTERVAL '30 days')::bigint AS messages_30d,
-                MAX(m.created_at) AS last_activity_at,
-                r.created_at,
-                r.updated_at
+                MAX(m.created_at)::text AS last_activity_at,
+                r.created_at::text AS room_created_at,
+                r.updated_at::text AS room_updated_at
             FROM referral_chat_rooms r
             LEFT JOIN referral_group_messages m
                 ON m.room_key = r.room_key
@@ -647,9 +647,9 @@ pub async fn load_colony_room_profile(
                 COUNT(m.id) FILTER (WHERE m.created_at >= NOW() - INTERVAL '1 day')::bigint AS messages_24h,
                 COUNT(m.id) FILTER (WHERE m.created_at >= NOW() - INTERVAL '7 days')::bigint AS messages_7d,
                 COUNT(m.id) FILTER (WHERE m.created_at >= NOW() - INTERVAL '30 days')::bigint AS messages_30d,
-                MAX(m.created_at) AS last_activity_at,
-                r.created_at,
-                r.updated_at
+                MAX(m.created_at)::text AS last_activity_at,
+                r.created_at::text AS room_created_at,
+                r.updated_at::text AS room_updated_at
             FROM referral_chat_rooms r
             LEFT JOIN referral_group_messages m
                 ON m.room_key = r.room_key
@@ -691,15 +691,9 @@ fn map_colony_room_profile_row(row: tokio_postgres::Row) -> ColonyRoomProfileRow
         messages_24h,
         messages_7d,
         messages_30d,
-        last_activity_at: row
-            .get::<_, Option<chrono::DateTime<chrono::Utc>>>(9)
-            .map(|value| value.to_rfc3339()),
-        room_created_at: row
-            .get::<_, Option<chrono::DateTime<chrono::Utc>>>(10)
-            .map(|value| value.to_rfc3339()),
-        room_updated_at: row
-            .get::<_, Option<chrono::DateTime<chrono::Utc>>>(11)
-            .map(|value| value.to_rfc3339()),
+        last_activity_at: row.get::<_, Option<String>>(9),
+        room_created_at: row.get::<_, Option<String>>(10),
+        room_updated_at: row.get::<_, Option<String>>(11),
         status: status.to_owned(),
     }
 }
