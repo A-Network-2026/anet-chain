@@ -1006,7 +1006,13 @@ async fn explorer_dashboard(
                 )
             })
         })
-        .unwrap_or_else(|| "Unavailable (Web2 metrics offline)".to_owned());
+        .unwrap_or_else(|| {
+            format!(
+                "At least {} ANET ({} ANTS) [on-chain confirmed floor; Web2 metrics offline]",
+                format_anet_display(summary.total_ants),
+                format_integer(summary.total_ants)
+            )
+        });
 
     let activated_on_chain_label = format!(
         "{} ANET ({} ANTS)",
