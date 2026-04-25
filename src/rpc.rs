@@ -603,6 +603,18 @@ async fn explorer_dashboard(
             group_messages = format_integer(metrics.total_group_messages),
         )
     } else {
+        let supply_note = if summary.used_supply_history_fallback {
+            "Already settled into the Layer 1 activated ledger. Source: chain-history fallback while live account sync is rebuilding."
+        } else {
+            "Already settled into the Layer 1 activated ledger."
+        };
+
+        let validator_note = if summary.used_validator_history_fallback {
+            "Validator count is currently shown from the latest finalized block miner set while live validator sync is unavailable."
+        } else {
+            "Eligible worker validators currently recognized by the colony state."
+        };
+
         let latest_block_card = summary
             .latest_block_height
             .map(|height| {
@@ -629,12 +641,12 @@ async fn explorer_dashboard(
         <div class="detail-kicker">Activated On-Chain Supply</div>
         <p class="metric metric-finance"><span class="metric-amount">{activated_anet}</span><span class="metric-unit">ANET</span></p>
         <p class="metric-sub mono">{activated_ants} ANTS</p>
-        <p class="metric-note">Already settled into the Layer 1 activated ledger.</p>
+        <p class="metric-note">{supply_note}</p>
     </article>
     <article class="card stat-card-pro spotlight-card">
         <div class="detail-kicker">Active Validators</div>
         <p class="metric mono">{active_miners}</p>
-        <p class="metric-note">Eligible worker validators currently recognized by the colony state.</p>
+        <p class="metric-note">{validator_note}</p>
     </article>
     {latest_block_card}
     <article class="card stat-card-pro spotlight-card">
@@ -645,7 +657,9 @@ async fn explorer_dashboard(
 "#,
             activated_anet = format_anet_display(summary.total_ants),
             activated_ants = format_integer(summary.total_ants),
+            supply_note = supply_note,
             active_miners = format_integer(summary.active_miners as u64),
+            validator_note = validator_note,
             latest_block_card = latest_block_card,
             seconds = summary.seconds_until_epoch_end,
             countdown = seconds_to_countdown(summary.seconds_until_epoch_end),

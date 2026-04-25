@@ -45,7 +45,9 @@ pub struct NetworkSummary {
     pub epoch_seconds: u64,
     pub total_ants: u64,
     pub total_anet: String,
+    pub used_supply_history_fallback: bool,
     pub active_miners: usize,
+    pub used_validator_history_fallback: bool,
     pub latest_block_height: Option<u64>,
     pub current_epoch_start: DateTime<Utc>,
     pub current_epoch_end: DateTime<Utc>,
@@ -303,6 +305,7 @@ impl NodeState {
         } else {
             accounts_total_ants
         };
+        let used_supply_history_fallback = accounts_total_ants == 0 && chain_activated_ants > 0;
         let active_miners = if self.eligible_miners.is_empty() {
             self.blocks
                 .last()
@@ -311,6 +314,12 @@ impl NodeState {
         } else {
             self.eligible_miners.len()
         };
+        let used_validator_history_fallback = self.eligible_miners.is_empty()
+            && self
+                .blocks
+                .last()
+                .map(|block| !block.miners.is_empty())
+                .unwrap_or(false);
         let has_pending_block_work = self.has_pending_block_work();
 
         NetworkSummary {
@@ -318,7 +327,9 @@ impl NodeState {
             epoch_seconds: self.epoch_seconds,
             total_ants,
             total_anet: format_anet_fixed(total_ants),
+            used_supply_history_fallback,
             active_miners,
+            used_validator_history_fallback,
             latest_block_height: self.blocks.last().map(|block| block.block_height),
             current_epoch_start,
             current_epoch_end,
