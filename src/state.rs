@@ -290,7 +290,27 @@ impl NodeState {
     pub fn network_summary(&self) -> NetworkSummary {
         let now = Utc::now();
         let (current_epoch_start, current_epoch_end) = crate::consensus::current_epoch_window(now, self.epoch_seconds);
-        let total_ants = self.accounts.values().map(|account| account.ants_balance).sum();
+        let accounts_total_ants: u64 = self.accounts.values().map(|account| account.ants_balance).sum();
+        let chain_activated_ants: u64 = self
+            .blocks
+            .iter()
+            .map(|block| block.activated_supply_ants)
+            .sum();
+        // If runtime account state is empty after restart/sync drift, preserve a stable
+        // supply display from finalized block history instead of showing a false zero.
+        let total_ants = if accounts_total_ants == 0 && chain_activated_ants > 0 {
+            chain_activated_ants
+        } else {
+            accounts_total_ants
+        };
+        let active_miners = if self.eligible_miners.is_empty() {
+            self.blocks
+                .last()
+                .map(|block| block.miners.len())
+                .unwrap_or(0)
+        } else {
+            self.eligible_miners.len()
+        };
         let has_pending_block_work = self.has_pending_block_work();
 
         NetworkSummary {
@@ -298,7 +318,7 @@ impl NodeState {
             epoch_seconds: self.epoch_seconds,
             total_ants,
             total_anet: format_anet_fixed(total_ants),
-            active_miners: self.eligible_miners.len(),
+            active_miners,
             latest_block_height: self.blocks.last().map(|block| block.block_height),
             current_epoch_start,
             current_epoch_end,
