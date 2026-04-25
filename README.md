@@ -103,6 +103,7 @@ ANET_EPOCH_SECONDS=2
 ANET_WEB2_SYNC_SECONDS=60
 ANET_EXPLORER_DASHBOARD_CACHE_MS=5000
 ANET_EXPLORER_DASHBOARD_SOFT_TIMEOUT_MS=1500
+ANET_EXPLORER_DASHBOARD_BACKOFF_MS=10000
 ANET_EXPLORER_ROOM_BOT_GUARD=true
 ANET_GENESIS_PATH=/var/data/anet/config/genesis.json
 ANET_CHAIN_PATH=/var/data/anet/data/chain.json
@@ -115,6 +116,7 @@ Notes:
 - `ANET_EPOCH_SECONDS=2` is the default fast transfer-block cadence. This does not change the 6-hour Web2 mining session duration.
 - `ANET_EXPLORER_DASHBOARD_CACHE_MS=5000` keeps the hot dashboard metrics endpoint responsive by reusing the last in-process snapshot for 5 seconds between refreshes.
 - `ANET_EXPLORER_DASHBOARD_SOFT_TIMEOUT_MS=1500` limits how long the HTML `/explorer` page will wait for production metrics before falling back to chain-only cards, preventing 8-second page stalls when PostgreSQL is slow.
+- `ANET_EXPLORER_DASHBOARD_BACKOFF_MS=10000` pauses repeated dashboard metrics DB attempts for a short cooldown after timeout/error, preventing every request from paying the full soft-timeout during temporary PostgreSQL degradation.
 - `ANET_EXPLORER_ROOM_BOT_GUARD=true` short-circuits known aggressive crawler scans on sequential `/explorer/rooms/referral-room-####` keys to avoid repeated DB lookup pressure.
 - `ANET_EXPLORER_DETAIL_CACHE_MS=10000` keeps repeated territory, colony, room, and Web2 account drilldowns fast by reusing the last in-process detail snapshot for 10 seconds.
 - On Render, attach a persistent disk and point both `ANET_GENESIS_PATH` and `ANET_CHAIN_PATH` into that mounted path so block history and activated snapshots survive redeploys.

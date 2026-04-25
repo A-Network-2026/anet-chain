@@ -48,6 +48,7 @@ struct CachedValue<T> {
 }
 
 static DASHBOARD_METRICS_CACHE: OnceLock<RwLock<Option<CachedDashboardMetrics>>> = OnceLock::new();
+static DASHBOARD_METRICS_BACKOFF_UNTIL: OnceLock<RwLock<Option<Instant>>> = OnceLock::new();
 static TERRITORY_COLONY_USAGE_CACHE: OnceLock<RwLock<HashMap<String, CachedValue<Vec<db::ColonyGroupUsageRow>>>>> = OnceLock::new();
 static TERRITORY_ROOM_PROFILES_CACHE: OnceLock<RwLock<HashMap<String, CachedValue<Vec<db::ColonyRoomProfileRow>>>>> = OnceLock::new();
 static COLONY_ROOM_PROFILES_CACHE: OnceLock<RwLock<HashMap<String, CachedValue<Vec<db::ColonyRoomProfileRow>>>>> = OnceLock::new();
@@ -456,7 +457,11 @@ async fn explorer_dashboard(
 
     let transfer_only = query.view.as_deref() == Some("transfer");
 
-    let dashboard_metrics = try_load_dashboard_metrics_fast().await;
+    let dashboard_metrics = if transfer_only {
+        None
+    } else {
+        try_load_dashboard_metrics_fast().await
+    };
 
     let blocks_html = if latest_blocks.is_empty() {
         "<p class=\"muted\">No blocks have been created yet.</p>".to_owned()
@@ -2394,6 +2399,15 @@ fn explorer_dashboard_soft_timeout() -> Duration {
         .unwrap_or_else(explorer_db_timeout)
 }
 
+    fn explorer_dashboard_backoff_duration() -> Duration {
+        std::env::var("ANET_EXPLORER_DASHBOARD_BACKOFF_MS")
+        .ok()
+        .and_then(|value| value.trim().parse::<u64>().ok())
+        .filter(|value| *value > 0)
+        .map(Duration::from_millis)
+        .unwrap_or_else(|| Duration::from_secs(10))
+    }
+
 async fn postgres_ready_fast() -> bool {
     matches!(timeout(explorer_db_timeout(), db::connect()).await, Ok(Ok(_)))
 }
@@ -2452,27 +2466,68 @@ async fn load_dashboard_metrics_fast() -> Result<db::DashboardMetrics, (StatusCo
 }
 
 async fn try_load_dashboard_metrics_fast() -> Option<db::DashboardMetrics> {
+    if let Some(backoff_until) = dashboard_metrics_backoff_remaining().await {
+        if let Some(cached) = read_dashboard_metrics_cache_any_age().await {
+            return Some(cached);
+        }
+
+        tracing::debug!(
+            backoff_remaining_ms = backoff_until.as_millis(),
+            "explorer dashboard metrics request skipped during backoff window"
+        );
+        return None;
+    }
+
     let soft_timeout = explorer_dashboard_soft_timeout();
 
     match timeout(soft_timeout, load_dashboard_metrics_fast()).await {
-        Ok(Ok(metrics)) => Some(metrics),
+        Ok(Ok(metrics)) => {
+            clear_dashboard_metrics_backoff().await;
+            Some(metrics)
+        }
         Ok(Err((status, error))) => {
+            activate_dashboard_metrics_backoff().await;
             tracing::warn!(
                 status = %status,
                 message = %error.error,
                 timeout_ms = soft_timeout.as_millis(),
                 "explorer dashboard metrics unavailable"
             );
-            None
+            read_dashboard_metrics_cache_any_age().await
         }
         Err(_) => {
+            activate_dashboard_metrics_backoff().await;
             tracing::warn!(
                 timeout_ms = soft_timeout.as_millis(),
                 "explorer dashboard metrics skipped after soft timeout"
             );
-            None
+            read_dashboard_metrics_cache_any_age().await
         }
     }
+}
+
+async fn read_dashboard_metrics_cache_any_age() -> Option<db::DashboardMetrics> {
+    let cache = dashboard_metrics_cache();
+    let cached = cache.read().await;
+    cached.as_ref().map(|entry| entry.metrics.clone())
+}
+
+async fn dashboard_metrics_backoff_remaining() -> Option<Duration> {
+    let backoff = dashboard_metrics_backoff();
+    let guard = backoff.read().await;
+    guard
+        .as_ref()
+        .and_then(|deadline| deadline.checked_duration_since(Instant::now()))
+}
+
+async fn activate_dashboard_metrics_backoff() {
+    let mut backoff = dashboard_metrics_backoff().write().await;
+    *backoff = Some(Instant::now() + explorer_dashboard_backoff_duration());
+}
+
+async fn clear_dashboard_metrics_backoff() {
+    let mut backoff = dashboard_metrics_backoff().write().await;
+    *backoff = None;
 }
 
 async fn load_territory_colony_usage_fast(
@@ -2596,6 +2651,10 @@ async fn try_load_web2_account_fast(address: &str) -> Option<db::Web2AccountRow>
 
 fn dashboard_metrics_cache() -> &'static RwLock<Option<CachedDashboardMetrics>> {
     DASHBOARD_METRICS_CACHE.get_or_init(|| RwLock::new(None))
+}
+
+fn dashboard_metrics_backoff() -> &'static RwLock<Option<Instant>> {
+    DASHBOARD_METRICS_BACKOFF_UNTIL.get_or_init(|| RwLock::new(None))
 }
 
 fn dashboard_metrics_cache_ttl() -> Duration {
