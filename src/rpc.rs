@@ -42,6 +42,12 @@ struct CachedDashboardMetrics {
 }
 
 #[derive(Clone)]
+struct CachedNetworkStatsSnapshot {
+    snapshot: db::NetworkStatsSnapshot,
+    cached_at: Instant,
+}
+
+#[derive(Clone)]
 struct CachedValue<T> {
     value: T,
     cached_at: Instant,
@@ -49,6 +55,7 @@ struct CachedValue<T> {
 
 static DASHBOARD_METRICS_CACHE: OnceLock<RwLock<Option<CachedDashboardMetrics>>> = OnceLock::new();
 static DASHBOARD_METRICS_BACKOFF_UNTIL: OnceLock<RwLock<Option<Instant>>> = OnceLock::new();
+static NETWORK_STATS_SNAPSHOT_CACHE: OnceLock<RwLock<Option<CachedNetworkStatsSnapshot>>> = OnceLock::new();
 static TERRITORY_COLONY_USAGE_CACHE: OnceLock<RwLock<HashMap<String, CachedValue<Vec<db::ColonyGroupUsageRow>>>>> = OnceLock::new();
 static TERRITORY_ROOM_PROFILES_CACHE: OnceLock<RwLock<HashMap<String, CachedValue<Vec<db::ColonyRoomProfileRow>>>>> = OnceLock::new();
 static COLONY_ROOM_PROFILES_CACHE: OnceLock<RwLock<HashMap<String, CachedValue<Vec<db::ColonyRoomProfileRow>>>>> = OnceLock::new();
@@ -461,6 +468,12 @@ async fn explorer_dashboard(
         None
     } else {
         try_load_dashboard_metrics_fast().await
+    };
+
+    let fallback_network_stats = if transfer_only || dashboard_metrics.is_some() {
+        None
+    } else {
+        try_load_network_stats_snapshot_fast().await
     };
 
     let blocks_html = if latest_blocks.is_empty() {
@@ -984,6 +997,15 @@ async fn explorer_dashboard(
                 format_anet_display(metrics.total_accumulated_ants),
                 format_integer(metrics.total_accumulated_ants)
             )
+        })
+        .or_else(|| {
+            fallback_network_stats.as_ref().map(|snapshot| {
+                format!(
+                    "{} ANET ({} ANTS) [lightweight fallback]",
+                    format_anet_display(snapshot.total_accumulated_ants),
+                    format_integer(snapshot.total_accumulated_ants)
+                )
+            })
         })
         .unwrap_or_else(|| "Unavailable (Web2 metrics offline)".to_owned());
 
@@ -2711,6 +2733,10 @@ fn dashboard_metrics_backoff() -> &'static RwLock<Option<Instant>> {
     DASHBOARD_METRICS_BACKOFF_UNTIL.get_or_init(|| RwLock::new(None))
 }
 
+fn network_stats_snapshot_cache() -> &'static RwLock<Option<CachedNetworkStatsSnapshot>> {
+    NETWORK_STATS_SNAPSHOT_CACHE.get_or_init(|| RwLock::new(None))
+}
+
 fn dashboard_metrics_cache_ttl() -> Duration {
     std::env::var("ANET_EXPLORER_DASHBOARD_CACHE_MS")
         .ok()
@@ -2727,6 +2753,63 @@ fn detail_query_cache_ttl() -> Duration {
         .filter(|value| *value > 0)
         .map(Duration::from_millis)
         .unwrap_or_else(|| Duration::from_secs(10))
+}
+
+fn network_stats_snapshot_cache_ttl() -> Duration {
+    Duration::from_secs(30)
+}
+
+fn explorer_network_stats_soft_timeout() -> Duration {
+    Duration::from_millis(700)
+}
+
+async fn try_load_network_stats_snapshot_fast() -> Option<db::NetworkStatsSnapshot> {
+    let cache_ttl = network_stats_snapshot_cache_ttl();
+    {
+        let cache = network_stats_snapshot_cache().read().await;
+        if let Some(cached) = cache.as_ref() {
+            if cached.cached_at.elapsed() < cache_ttl {
+                return Some(cached.snapshot.clone());
+            }
+        }
+    }
+
+    let timeout_window = explorer_network_stats_soft_timeout();
+    let snapshot = timeout(timeout_window, async {
+        let client = db::connect().await.map_err(service_unavailable)?;
+        db::load_network_stats_snapshot(client.as_ref())
+            .await
+            .map_err(service_unavailable)
+    })
+    .await;
+
+    match snapshot {
+        Ok(Ok(snapshot)) => {
+            let mut cache = network_stats_snapshot_cache().write().await;
+            *cache = Some(CachedNetworkStatsSnapshot {
+                snapshot: snapshot.clone(),
+                cached_at: Instant::now(),
+            });
+            Some(snapshot)
+        }
+        Ok(Err((status, error))) => {
+            tracing::warn!(
+                status = %status,
+                message = %error.error,
+                "lightweight network stats snapshot unavailable"
+            );
+            let cache = network_stats_snapshot_cache().read().await;
+            cache.as_ref().map(|cached| cached.snapshot.clone())
+        }
+        Err(_) => {
+            tracing::warn!(
+                timeout_ms = timeout_window.as_millis(),
+                "lightweight network stats snapshot timed out"
+            );
+            let cache = network_stats_snapshot_cache().read().await;
+            cache.as_ref().map(|cached| cached.snapshot.clone())
+        }
+    }
 }
 
 fn territory_colony_usage_cache() -> &'static RwLock<HashMap<String, CachedValue<Vec<db::ColonyGroupUsageRow>>>> {

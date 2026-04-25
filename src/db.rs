@@ -84,6 +84,13 @@ pub struct DashboardMetrics {
     pub group_usage: Vec<ColonyGroupUsageRow>,
 }
 
+#[derive(Debug, Clone, Serialize)]
+pub struct NetworkStatsSnapshot {
+    pub total_accumulated_ants: u64,
+    pub total_anet_claimed_ants: u64,
+    pub is_mining_active: bool,
+}
+
 const HALVING_INTERVAL: u64 = 500_000;
 const MAX_HALVING_STAGE: u64 = 3;
 
@@ -888,4 +895,39 @@ fn database_connection_string() -> Result<String> {
     Ok(format!(
         "host={host} user={user} password={password} dbname={dbname} port={port}"
     ))
+}
+
+pub async fn load_network_stats_snapshot(client: &Client) -> Result<NetworkStatsSnapshot> {
+    let network_stats = client
+        .query_opt(
+            &format!(
+                r#"
+                SELECT
+                    COALESCE(total_mined_ants, 0)::bigint AS total_mined_ants,
+                    ROUND(COALESCE(total_anet_distributed, 0) * {ants_per_anet})::bigint AS total_anet_claimed_ants,
+                    COALESCE(is_mining_active, FALSE) AS is_mining_active
+                FROM network_stats
+                LIMIT 1
+                "#,
+                ants_per_anet = crate::activation::ANTS_PER_ANET,
+            ),
+            &[],
+        )
+        .await
+        .context("failed to load lightweight network stats snapshot")?;
+
+    Ok(NetworkStatsSnapshot {
+        total_accumulated_ants: network_stats
+            .as_ref()
+            .map(|row| row.get::<_, i64>(0).max(0) as u64)
+            .unwrap_or(0),
+        total_anet_claimed_ants: network_stats
+            .as_ref()
+            .map(|row| row.get::<_, i64>(1).max(0) as u64)
+            .unwrap_or(0),
+        is_mining_active: network_stats
+            .as_ref()
+            .map(|row| row.get::<_, bool>(2))
+            .unwrap_or(false),
+    })
 }
