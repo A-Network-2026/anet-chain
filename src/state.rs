@@ -50,6 +50,11 @@ pub struct NetworkSummary {
     pub current_epoch_start: DateTime<Utc>,
     pub current_epoch_end: DateTime<Utc>,
     pub seconds_until_epoch_end: i64,
+    pub mempool_depth: u64,
+    pub pending_activated_supply_ants: u64,
+    pub has_pending_block_work: bool,
+    pub last_web2_sync_at: Option<DateTime<Utc>>,
+    pub last_web2_sync_error: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -77,6 +82,8 @@ pub struct NodeState {
     pub genesis_path: PathBuf,
     pub chain_path: PathBuf,
     pub epoch_seconds: u64,
+    pub last_web2_sync_at: Option<DateTime<Utc>>,
+    pub last_web2_sync_error: Option<String>,
 }
 
 impl NodeState {
@@ -123,7 +130,18 @@ impl NodeState {
             genesis_path,
             chain_path,
             epoch_seconds,
+            last_web2_sync_at: None,
+            last_web2_sync_error: None,
         })
+    }
+
+    pub fn mark_web2_sync_success(&mut self) {
+        self.last_web2_sync_at = Some(Utc::now());
+        self.last_web2_sync_error = None;
+    }
+
+    pub fn mark_web2_sync_failure(&mut self, error: impl Into<String>) {
+        self.last_web2_sync_error = Some(error.into());
     }
 
     pub fn replace_validators(&mut self, validators: Vec<String>) {
@@ -273,6 +291,7 @@ impl NodeState {
         let now = Utc::now();
         let (current_epoch_start, current_epoch_end) = crate::consensus::current_epoch_window(now, self.epoch_seconds);
         let total_ants = self.accounts.values().map(|account| account.ants_balance).sum();
+        let has_pending_block_work = self.has_pending_block_work();
 
         NetworkSummary {
             chain_id: self.chain_id.clone(),
@@ -284,6 +303,11 @@ impl NodeState {
             current_epoch_start,
             current_epoch_end,
             seconds_until_epoch_end: (current_epoch_end - now).num_seconds().max(0),
+            mempool_depth: self.mempool.len() as u64,
+            pending_activated_supply_ants: self.pending_activated_supply_ants,
+            has_pending_block_work,
+            last_web2_sync_at: self.last_web2_sync_at,
+            last_web2_sync_error: self.last_web2_sync_error.clone(),
         }
     }
 

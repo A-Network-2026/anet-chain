@@ -95,6 +95,7 @@ async fn main() -> Result<()> {
         match load_postgres_sync_data().await {
             Ok((activated_accounts, validators)) => {
                 let sync = node_state.sync_activated_accounts(activated_accounts)?;
+                node_state.mark_web2_sync_success();
                 if sync.accounts_updated > 0 {
                     tracing::info!(
                         accounts_updated = sync.accounts_updated,
@@ -109,6 +110,7 @@ async fn main() -> Result<()> {
                 }
             }
             Err(error) => {
+                node_state.mark_web2_sync_failure(error.to_string());
                 tracing::warn!(?error, "postgres sync unavailable; starting from local activated snapshot");
             }
         }
@@ -133,6 +135,7 @@ async fn main() -> Result<()> {
                             let mut state = sync_state.write().await;
                             match state.sync_activated_accounts(activated_accounts) {
                                 Ok(sync) => {
+                                    state.mark_web2_sync_success();
                                     if !validators.is_empty() {
                                         state.replace_validators(validators);
                                     }
@@ -144,10 +147,17 @@ async fn main() -> Result<()> {
                                         );
                                     }
                                 }
-                                Err(error) => tracing::warn!(?error, "failed to apply periodic Web2 activation sync"),
+                                Err(error) => {
+                                    state.mark_web2_sync_failure(error.to_string());
+                                    tracing::warn!(?error, "failed to apply periodic Web2 activation sync");
+                                }
                             }
                         }
-                        Err(error) => tracing::warn!(?error, "failed to load PostgreSQL sync data"),
+                        Err(error) => {
+                            let mut state = sync_state.write().await;
+                            state.mark_web2_sync_failure(error.to_string());
+                            tracing::warn!(?error, "failed to load PostgreSQL sync data");
+                        }
                     }
                 }
             });

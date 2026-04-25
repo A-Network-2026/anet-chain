@@ -22,6 +22,10 @@ services:
         value: 60
       - key: ANET_EXPLORER_DASHBOARD_CACHE_MS
         value: 5000
+      - key: ANET_EXPLORER_DASHBOARD_SOFT_TIMEOUT_MS
+        value: 1500
+      - key: ANET_EXPLORER_ROOM_BOT_GUARD
+        value: true
       - key: ANET_EXPLORER_DETAIL_CACHE_MS
         value: 10000
       - key: ANET_GENESIS_PATH

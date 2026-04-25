@@ -9,7 +9,7 @@ use anyhow::Result;
 use axum::{
     extract::{Path, Query, State as AxumState},
     http::{
-        header::{ACCEPT, CACHE_CONTROL, CONTENT_TYPE},
+    header::{ACCEPT, CACHE_CONTROL, CONTENT_TYPE, USER_AGENT},
         HeaderMap, HeaderValue, Method, StatusCode,
     },
     response::{Html, IntoResponse, Redirect},
@@ -136,6 +136,7 @@ pub async fn run_server(state: SharedState, bind_addr: SocketAddr) -> Result<()>
 
     let router = Router::new()
         .route("/", get(root))
+        .route("/robots.txt", get(robots_txt))
         .route("/health", get(health))
         .route("/ready", get(ready))
         .route("/blocks", get(get_blocks))
@@ -186,6 +187,13 @@ async fn explorer_script() -> impl IntoResponse {
         HeaderValue::from_static("application/javascript; charset=utf-8"),
     );
     (headers, EXPLORER_JS).into_response()
+}
+
+async fn robots_txt() -> impl IntoResponse {
+    (
+        cache_control_header("public, max-age=600"),
+        "User-agent: *\nDisallow: /explorer/rooms/\n\nUser-agent: MJ12bot\nDisallow: /\n",
+    )
 }
 
 async fn health(
@@ -928,6 +936,73 @@ async fn explorer_dashboard(
         .to_owned()
     };
 
+    let block_trigger_reason = if summary.mempool_depth > 0 {
+        format!("Mempool has {} queued transfer(s)", format_integer(summary.mempool_depth))
+    } else if summary.pending_activated_supply_ants > 0 {
+        format!(
+            "Pending activated Web2 supply delta: {} ANTS",
+            format_integer(summary.pending_activated_supply_ants)
+        )
+    } else {
+        "No pending transfer or activation delta; next block waits for fresh work".to_owned()
+    };
+
+    let last_sync_label = summary
+        .last_web2_sync_at
+        .map(|timestamp| timestamp.to_rfc3339())
+        .unwrap_or_else(|| "No successful Web2 sync recorded yet".to_owned());
+
+    let sync_health_label = match summary.last_web2_sync_error.as_ref() {
+        Some(error) => format!("Degraded: {}", escape_html(error)),
+        None => "Healthy".to_owned(),
+    };
+
+    let block_diagnostics_html = format!(
+        r#"
+<section class="card section-surface">
+    <div class="section-head">
+        <div>
+            <p class="eyebrow">Block Trigger Diagnostics</p>
+            <h2>Why the next block will or will not be created</h2>
+        </div>
+        <span class="muted">This panel explains live consensus trigger state so operators can distinguish idle epochs from sync-related degradation.</span>
+    </div>
+    <div class="details details-strong signal-grid">
+        <div>
+            <span>Pending Block Work</span>
+            <strong>{pending_work}</strong>
+        </div>
+        <div>
+            <span>Trigger Reason</span>
+            <strong>{trigger_reason}</strong>
+        </div>
+        <div>
+            <span>Mempool Transfers</span>
+            <strong class="mono">{mempool_depth}</strong>
+        </div>
+        <div>
+            <span>Pending Activated Supply</span>
+            <strong class="mono">{pending_activation} ANTS</strong>
+        </div>
+        <div>
+            <span>Last Successful Web2 Sync</span>
+            <strong class="mono break-anywhere">{last_sync}</strong>
+        </div>
+        <div>
+            <span>Web2 Sync Health</span>
+            <strong class="break-anywhere">{sync_health}</strong>
+        </div>
+    </div>
+</section>
+"#,
+        pending_work = yes_no(summary.has_pending_block_work),
+        trigger_reason = escape_html(&block_trigger_reason),
+        mempool_depth = format_integer(summary.mempool_depth),
+        pending_activation = format_integer(summary.pending_activated_supply_ants),
+        last_sync = escape_html(&last_sync_label),
+        sync_health = sync_health_label,
+    );
+
     let transfer_panel_html = format!(
         r#"
 <section class="card section-surface">
@@ -1015,6 +1090,7 @@ async fn explorer_dashboard(
 </section>
 {executive_panel_html}
 {strategic_sections_html}
+{block_diagnostics_html}
 <section class="card section-surface">
     <div class="section-head"><div><p class="eyebrow">Ant Ledger</p><h2>Latest Blocks</h2></div><a class="action-ghost" href="/explorer/blocks">View all</a></div>
     <div class="list">{blocks_html}</div>
@@ -1026,6 +1102,7 @@ async fn explorer_dashboard(
         investor_cards_html = investor_cards_html,
         executive_panel_html = executive_panel_html,
         strategic_sections_html = strategic_sections_html,
+        block_diagnostics_html = block_diagnostics_html,
         blocks_html = blocks_html,
         transfer_panel_html = transfer_panel_html,
     );
@@ -1465,7 +1542,12 @@ async fn explorer_colony(
 
 async fn explorer_room(
     Path(room_key): Path<String>,
+    headers: HeaderMap,
 ) -> Result<Html<String>, (StatusCode, Json<ApiError>)> {
+    if should_short_circuit_room_bot_scan(&headers, &room_key) {
+        return Err(not_found(format!("room {room_key} not found")));
+    }
+
     let room = load_colony_room_profile_fast(&room_key)
         .await?
         .ok_or_else(|| not_found(format!("room {room_key} not found")))?;
@@ -2303,6 +2385,15 @@ fn explorer_dashboard_db_timeout() -> Duration {
         .unwrap_or_else(|| explorer_db_timeout().max(Duration::from_millis(8000)))
 }
 
+fn explorer_dashboard_soft_timeout() -> Duration {
+    std::env::var("ANET_EXPLORER_DASHBOARD_SOFT_TIMEOUT_MS")
+        .ok()
+        .and_then(|value| value.trim().parse::<u64>().ok())
+        .filter(|value| *value > 0)
+        .map(Duration::from_millis)
+        .unwrap_or_else(explorer_db_timeout)
+}
+
 async fn postgres_ready_fast() -> bool {
     matches!(timeout(explorer_db_timeout(), db::connect()).await, Ok(Ok(_)))
 }
@@ -2361,10 +2452,24 @@ async fn load_dashboard_metrics_fast() -> Result<db::DashboardMetrics, (StatusCo
 }
 
 async fn try_load_dashboard_metrics_fast() -> Option<db::DashboardMetrics> {
-    match load_dashboard_metrics_fast().await {
-        Ok(metrics) => Some(metrics),
-        Err((status, error)) => {
-            tracing::warn!(status = %status, message = %error.error, "explorer dashboard metrics unavailable");
+    let soft_timeout = explorer_dashboard_soft_timeout();
+
+    match timeout(soft_timeout, load_dashboard_metrics_fast()).await {
+        Ok(Ok(metrics)) => Some(metrics),
+        Ok(Err((status, error))) => {
+            tracing::warn!(
+                status = %status,
+                message = %error.error,
+                timeout_ms = soft_timeout.as_millis(),
+                "explorer dashboard metrics unavailable"
+            );
+            None
+        }
+        Err(_) => {
+            tracing::warn!(
+                timeout_ms = soft_timeout.as_millis(),
+                "explorer dashboard metrics skipped after soft timeout"
+            );
             None
         }
     }
@@ -2754,6 +2859,43 @@ fn request_prefers_html(headers: &HeaderMap) -> bool {
         .get(ACCEPT)
         .and_then(|value| value.to_str().ok())
         .map(|value| value.contains("text/html"))
+        .unwrap_or(false)
+}
+
+fn explorer_room_bot_guard_enabled() -> bool {
+    std::env::var("ANET_EXPLORER_ROOM_BOT_GUARD")
+        .ok()
+        .map(|value| value.trim().to_ascii_lowercase())
+        .map(|value| !matches!(value.as_str(), "0" | "false" | "off" | "no"))
+        .unwrap_or(true)
+}
+
+fn is_probable_room_scan_key(room_key: &str) -> bool {
+    room_key
+        .strip_prefix("referral-room-")
+        .map(|suffix| suffix.len() >= 3 && suffix.chars().all(|ch| ch.is_ascii_digit()))
+        .unwrap_or(false)
+}
+
+fn is_known_aggressive_crawler(user_agent: &str) -> bool {
+    let ua = user_agent.to_ascii_lowercase();
+    ua.contains("mj12bot")
+        || ua.contains("ahrefsbot")
+        || ua.contains("semrushbot")
+        || ua.contains("dotbot")
+        || ua.contains("bytespider")
+        || ua.contains("petalbot")
+}
+
+fn should_short_circuit_room_bot_scan(headers: &HeaderMap, room_key: &str) -> bool {
+    if !explorer_room_bot_guard_enabled() || !is_probable_room_scan_key(room_key) {
+        return false;
+    }
+
+    headers
+        .get(USER_AGENT)
+        .and_then(|value| value.to_str().ok())
+        .map(is_known_aggressive_crawler)
         .unwrap_or(false)
 }
 
