@@ -976,6 +976,29 @@ async fn explorer_dashboard(
         None => "Healthy".to_owned(),
     };
 
+    let global_user_mined_label = dashboard_metrics
+        .as_ref()
+        .map(|metrics| {
+            format!(
+                "{} ANET ({} ANTS)",
+                format_anet_display(metrics.total_accumulated_ants),
+                format_integer(metrics.total_accumulated_ants)
+            )
+        })
+        .unwrap_or_else(|| "Unavailable (Web2 metrics offline)".to_owned());
+
+    let activated_on_chain_label = format!(
+        "{} ANET ({} ANTS)",
+        format_anet_display(summary.total_ants),
+        format_integer(summary.total_ants)
+    );
+
+    let pending_activation_delta_label = format!(
+        "{} ANET ({} ANTS)",
+        format_anet_display(summary.pending_activated_supply_ants),
+        format_integer(summary.pending_activated_supply_ants)
+    );
+
     let block_diagnostics_html = format!(
         r#"
 <section class="card section-surface">
@@ -985,6 +1008,20 @@ async fn explorer_dashboard(
             <h2>Why the next block will or will not be created</h2>
         </div>
         <span class="muted">This panel explains live consensus trigger state so operators can distinguish idle epochs from sync-related degradation.</span>
+    </div>
+    <div class="details details-strong" style="margin-bottom: 16px;">
+        <div>
+            <span>Global User Mined</span>
+            <strong class="mono break-anywhere">{global_user_mined}</strong>
+        </div>
+        <div>
+            <span>Activated On-Chain</span>
+            <strong class="mono break-anywhere">{activated_on_chain}</strong>
+        </div>
+        <div>
+            <span>Pending Activation Delta</span>
+            <strong class="mono break-anywhere">{pending_activation_delta}</strong>
+        </div>
     </div>
     <div class="details details-strong signal-grid">
         <div>
@@ -1014,6 +1051,9 @@ async fn explorer_dashboard(
     </div>
 </section>
 "#,
+    global_user_mined = escape_html(&global_user_mined_label),
+    activated_on_chain = activated_on_chain_label,
+    pending_activation_delta = pending_activation_delta_label,
         pending_work = yes_no(summary.has_pending_block_work),
         trigger_reason = escape_html(&block_trigger_reason),
         mempool_depth = format_integer(summary.mempool_depth),
