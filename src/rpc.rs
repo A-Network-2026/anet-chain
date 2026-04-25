@@ -464,16 +464,15 @@ async fn explorer_dashboard(
 
     let transfer_only = query.view.as_deref() == Some("transfer");
 
-    let dashboard_metrics = if transfer_only {
-        None
+    let (dashboard_metrics, fallback_network_stats) = if transfer_only {
+        (None, None)
     } else {
-        try_load_dashboard_metrics_fast().await
-    };
-
-    let fallback_network_stats = if transfer_only || dashboard_metrics.is_some() {
-        None
-    } else {
-        try_load_network_stats_snapshot_fast().await
+        let (metrics, snapshot) = tokio::join!(
+            try_load_dashboard_metrics_fast(),
+            try_load_network_stats_snapshot_fast()
+        );
+        let snapshot = if metrics.is_some() { None } else { snapshot };
+        (metrics, snapshot)
     };
 
     let blocks_html = if latest_blocks.is_empty() {
@@ -2760,7 +2759,7 @@ fn network_stats_snapshot_cache_ttl() -> Duration {
 }
 
 fn explorer_network_stats_soft_timeout() -> Duration {
-    Duration::from_millis(700)
+    Duration::from_millis(1800)
 }
 
 async fn try_load_network_stats_snapshot_fast() -> Option<db::NetworkStatsSnapshot> {
