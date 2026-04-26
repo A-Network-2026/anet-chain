@@ -474,16 +474,13 @@ async fn explorer_dashboard(
     let (dashboard_metrics, fallback_network_stats, fallback_community_snapshot) = if transfer_only {
         (None, None, None)
     } else {
-        let (metrics, snapshot) = tokio::join!(
+        let (metrics, snapshot, community) = tokio::join!(
             try_load_dashboard_metrics_fast(),
-            try_load_network_stats_snapshot_fast()
+            try_load_network_stats_snapshot_fast(),
+            try_load_explorer_community_snapshot_fast()
         );
         let snapshot = if metrics.is_some() { None } else { snapshot };
-        let community = if metrics.is_some() {
-            None
-        } else {
-            try_load_explorer_community_snapshot_fast().await
-        };
+        let community = if metrics.is_some() { None } else { community };
         (metrics, snapshot, community)
     };
 
@@ -1024,6 +1021,28 @@ async fn explorer_dashboard(
         </div>
         <span class="muted">The explorer is live, but the additional Web2 worker analytics source is not currently reachable from this node.</span>
     </div>
+</section>
+<section class="grid grid-two">
+    <article class="card section-surface">
+        <div class="section-head">
+            <div>
+                <p class="eyebrow">ANT Territories</p>
+                <h2>All ANT Territories</h2>
+            </div>
+            <span class="muted">Territory analytics are warming up. Reload in a moment or increase dashboard timeout settings.</span>
+        </div>
+        <div class="country-list"><p class="muted">No territory snapshot available yet.</p></div>
+    </article>
+    <article class="card section-surface">
+        <div class="section-head">
+            <div>
+                <p class="eyebrow">Colony Chat</p>
+                <h2>Group Label Adoption</h2>
+            </div>
+            <span class="muted">Colony analytics are warming up. Reload in a moment or increase community snapshot timeout.</span>
+        </div>
+        <div class="group-grid"><p class="muted">No colony snapshot available yet.</p></div>
+    </article>
 </section>
 "#
         .to_owned()
@@ -2850,7 +2869,7 @@ fn explorer_community_soft_timeout() -> Duration {
         .and_then(|value| value.trim().parse::<u64>().ok())
         .filter(|value| *value > 0)
         .map(Duration::from_millis)
-        .unwrap_or_else(explorer_db_timeout)
+    .unwrap_or_else(|| explorer_db_timeout().max(Duration::from_millis(2200)))
 }
 
 async fn try_load_network_stats_snapshot_fast() -> Option<db::NetworkStatsSnapshot> {

@@ -438,6 +438,7 @@ pub async fn load_explorer_community_snapshot(client: &Client) -> Result<Explore
               AND COALESCE(successful_sessions, 0) > 0
             GROUP BY 1
             ORDER BY workers DESC, country ASC
+                        LIMIT 64
             "#,
             &[],
         )
@@ -475,43 +476,18 @@ pub async fn load_explorer_community_snapshot(client: &Client) -> Result<Explore
             let usage = client
                 .query(
                     r#"
-                    WITH owner_room_stats AS (
-                        SELECT
-                            COALESCE(NULLIF(TRIM(r.room_name), ''), 'Worker Ants') AS room_name,
-                            r.owner_user_id,
-                            COALESCE(NULLIF(TRIM(u.referral_code), ''), SPLIT_PART(u.email, '@', 1), 'User ' || r.owner_user_id::text) AS owner_label,
-                            COUNT(DISTINCT m.user_id)::bigint AS active_chat_ants,
-                            COUNT(m.id)::bigint AS message_count
-                        FROM referral_chat_rooms r
-                        LEFT JOIN referral_group_messages m
-                            ON m.room_key = r.room_key
-                        LEFT JOIN users u
-                            ON u.id = r.owner_user_id
-                        GROUP BY 1, 2, 3
-                    ),
-                    top_owners AS (
-                        SELECT
-                            room_name,
-                            owner_label,
-                            ROW_NUMBER() OVER (
-                                PARTITION BY room_name
-                                ORDER BY active_chat_ants DESC, message_count DESC, owner_user_id ASC
-                            ) AS owner_rank
-                        FROM owner_room_stats
-                    )
                     SELECT
                         COALESCE(NULLIF(TRIM(r.room_name), ''), 'Worker Ants') AS room_name,
                         COUNT(DISTINCT r.room_key)::bigint AS room_count,
                         COUNT(DISTINCT m.user_id)::bigint AS active_chat_ants,
                         COUNT(m.id)::bigint AS message_count,
-                        COALESCE(MAX(t.owner_label) FILTER (WHERE t.owner_rank = 1), 'No owner yet') AS top_owner_label
+                        'Open colony details'::text AS top_owner_label
                     FROM referral_chat_rooms r
                     LEFT JOIN referral_group_messages m
                         ON m.room_key = r.room_key
-                    LEFT JOIN top_owners t
-                        ON t.room_name = COALESCE(NULLIF(TRIM(r.room_name), ''), 'Worker Ants')
                     GROUP BY 1
                     ORDER BY room_count DESC, active_chat_ants DESC, room_name ASC
+                    LIMIT 64
                     "#,
                     &[],
                 )
