@@ -341,15 +341,19 @@ async fn explorer_login_submit(Form(form): Form<ExplorerLoginForm>) -> impl Into
         return (StatusCode::UNAUTHORIZED, Html(body)).into_response();
     }
 
-    let eligible = match load_web2_account_fast(&wallet).await {
-        Ok(Some(account)) => account.is_eligible,
-        Ok(None) => false,
-        Err(_) => {
-            let body = render_explorer_login_page(
-                Some("Unable to verify wallet eligibility right now. Please retry."),
-                &next,
-            );
-            return (StatusCode::SERVICE_UNAVAILABLE, Html(body)).into_response();
+    let eligible = if allow_ineligible_wallet_test_mode() {
+        true
+    } else {
+        match load_web2_account_fast(&wallet).await {
+            Ok(Some(account)) => account.is_eligible,
+            Ok(None) => false,
+            Err(_) => {
+                let body = render_explorer_login_page(
+                    Some("Unable to verify wallet eligibility right now. Please retry."),
+                    &next,
+                );
+                return (StatusCode::SERVICE_UNAVAILABLE, Html(body)).into_response();
+            }
         }
     };
 
@@ -3755,6 +3759,15 @@ fn explorer_auth_required() -> bool {
         .ok()
         .map(|value| value.trim().to_ascii_lowercase())
         .map(|value| !matches!(value.as_str(), "0" | "false" | "off" | "no"))
+        .unwrap_or(false)
+}
+
+fn allow_ineligible_wallet_test_mode() -> bool {
+    std::env::var("ANET_ALLOW_INELIGIBLE_WALLET_TEST")
+        .map(|value| {
+            let normalized = value.trim().to_ascii_lowercase();
+            normalized == "1" || normalized == "true" || normalized == "yes" || normalized == "on"
+        })
         .unwrap_or(false)
 }
 

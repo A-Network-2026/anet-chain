@@ -357,7 +357,9 @@ impl NodeState {
             .get(&transaction.from)
             .ok_or_else(|| anyhow!("sender account not found in state"))?;
 
-        if sender.sessions < crate::activation::MIN_SESSIONS_FOR_ANET {
+        if !Self::allow_ineligible_wallet_test_mode()
+            && sender.sessions < crate::activation::MIN_SESSIONS_FOR_ANET
+        {
             return Err(anyhow!(
                 "sender must complete at least {} Web2 sessions before spending mined ANTS/ANET or sending P2P",
                 crate::activation::MIN_SESSIONS_FOR_ANET
@@ -368,7 +370,9 @@ impl NodeState {
             anyhow!("recipient must complete at least 1000 Web2 sessions before receiving ANET")
         })?;
 
-        if recipient.sessions < crate::activation::MIN_SESSIONS_FOR_ANET {
+        if !Self::allow_ineligible_wallet_test_mode()
+            && recipient.sessions < crate::activation::MIN_SESSIONS_FOR_ANET
+        {
             return Err(anyhow!(
                 "recipient must complete at least {} Web2 sessions before participating in P2P ANET transfers",
                 crate::activation::MIN_SESSIONS_FOR_ANET
@@ -732,13 +736,27 @@ impl NodeState {
             .accounts
             .get_mut(address)
             .ok_or_else(|| anyhow!("account not found"))?;
-        if account.sessions < crate::activation::MIN_SESSIONS_FOR_ANET {
+        if !Self::allow_ineligible_wallet_test_mode()
+            && account.sessions < crate::activation::MIN_SESSIONS_FOR_ANET
+        {
             return Err(anyhow!(
                 "wallet must complete at least {} sessions before spending mined ANTS/ANET on native DEX",
                 crate::activation::MIN_SESSIONS_FOR_ANET
             ));
         }
         Ok(account)
+    }
+
+    fn allow_ineligible_wallet_test_mode() -> bool {
+        std::env::var("ANET_ALLOW_INELIGIBLE_WALLET_TEST")
+            .map(|value| {
+                let normalized = value.trim().to_ascii_lowercase();
+                normalized == "1"
+                    || normalized == "true"
+                    || normalized == "yes"
+                    || normalized == "on"
+            })
+            .unwrap_or(false)
     }
 
     pub fn has_block_in_epoch(&self, epoch_start: DateTime<Utc>) -> bool {
