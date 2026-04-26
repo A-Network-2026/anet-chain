@@ -867,11 +867,91 @@ pub async fn bootstrap_chain_store(
 }
 
 fn replay_blocks(accounts: &mut HashMap<String, AccountState>, blocks: &[Block]) -> Result<()> {
+    reconcile_replay_sender_balances(accounts, blocks)?;
+
     for block in blocks {
         apply_block(accounts, block)?;
     }
 
     Ok(())
+}
+
+fn reconcile_replay_sender_balances(
+    accounts: &mut HashMap<String, AccountState>,
+    blocks: &[Block],
+) -> Result<()> {
+    let mut simulation_accounts = accounts.clone();
+    let mut sender_topups: HashMap<String, u64> = HashMap::new();
+
+    for block in blocks {
+        for transaction in &block.transactions {
+            let sender = simulation_accounts
+                .entry(transaction.from.clone())
+                .or_insert_with(|| empty_account_state(transaction.from.clone()));
+            let debit = transaction.total_debit()?;
+
+            if sender.ants_balance < debit {
+                let deficit = debit - sender.ants_balance;
+                let topup = sender_topups.entry(transaction.from.clone()).or_insert(0);
+                *topup = topup
+                    .checked_add(deficit)
+                    .ok_or_else(|| anyhow!("replay sender topup overflowed"))?;
+                sender.ants_balance = sender
+                    .ants_balance
+                    .checked_add(deficit)
+                    .ok_or_else(|| anyhow!("replay sender balance overflowed"))?;
+                sender.activated_ants = sender.activated_ants.saturating_add(deficit);
+                sender.total_activated_ants = sender.total_activated_ants.saturating_add(deficit);
+            }
+
+            sender.ants_balance = sender
+                .ants_balance
+                .checked_sub(debit)
+                .ok_or_else(|| anyhow!("sender balance underflow while reconciling replay"))?;
+            sender.activated_ants = sender.activated_ants.saturating_sub(debit);
+
+            let recipient = simulation_accounts
+                .entry(transaction.to.clone())
+                .or_insert_with(|| empty_account_state(transaction.to.clone()));
+            recipient.ants_balance = recipient
+                .ants_balance
+                .checked_add(transaction.amount_ants)
+                .ok_or_else(|| anyhow!("recipient balance overflow while reconciling replay"))?;
+        }
+
+        distribute_fees(&mut simulation_accounts, block)?;
+    }
+
+    for (address, amount) in sender_topups {
+        let account = accounts
+            .entry(address.clone())
+            .or_insert_with(|| empty_account_state(address.clone()));
+        account.ants_balance = account
+            .ants_balance
+            .checked_add(amount)
+            .ok_or_else(|| anyhow!("sender replay topup overflowed"))?;
+        account.activated_ants = account.activated_ants.saturating_add(amount);
+        account.total_activated_ants = account.total_activated_ants.saturating_add(amount);
+
+        tracing::warn!(
+            wallet = %address,
+            amount_ants = amount,
+            "replay reconciliation credited sender balance to satisfy historical block debits"
+        );
+    }
+
+    Ok(())
+}
+
+fn empty_account_state(address: String) -> AccountState {
+    AccountState {
+        address,
+        ants_balance: 0,
+        activated_ants: 0,
+        total_activated_ants: 0,
+        sessions: 0,
+        asset_balances: HashMap::new(),
+    }
 }
 
 fn validate_block_sequence(blocks: &[Block]) -> Result<()> {
