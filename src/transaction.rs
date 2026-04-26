@@ -174,3 +174,12 @@ mod tests {
             .contains("sender seed does not match the supplied ANET wallet"));
     }
 }
+
+pub fn wallet_seed_matches(address: &str, seed: &str) -> bool {
+    let normalized_address = address.trim().to_uppercase();
+    if !is_valid_anet_wallet(&normalized_address) {
+        return false;
+    }
+
+    derive_address_from_seed(seed.trim()) == normalized_address
+}

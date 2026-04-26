@@ -7,9 +7,9 @@
 
 use anyhow::Result;
 use axum::{
-    extract::{Path, Query, State as AxumState},
+    extract::{Form, Path, Query, State as AxumState},
     http::{
-    header::{ACCEPT, CACHE_CONTROL, CONTENT_TYPE, USER_AGENT},
+    header::{ACCEPT, CACHE_CONTROL, CONTENT_TYPE, COOKIE, SET_COOKIE, USER_AGENT},
         HeaderMap, HeaderValue, Method, StatusCode,
     },
     response::{Html, IntoResponse, Redirect},
@@ -17,6 +17,7 @@ use axum::{
     Json, Router,
 };
 use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
 use tokio::sync::RwLock;
 use tokio::time::timeout;
 use tower_http::{compression::CompressionLayer, cors::{Any, CorsLayer}};
@@ -24,11 +25,12 @@ use tower_http::{compression::CompressionLayer, cors::{Any, CorsLayer}};
 use crate::{
     db,
     state::{self, AccountView, SharedState},
-    transaction::TransactionRequest,
+    transaction::{wallet_seed_matches, TransactionRequest},
 };
 
 const EXPLORER_CSS: &str = include_str!("explorer_assets/explorer.css");
 const EXPLORER_JS: &str = include_str!("explorer_assets/explorer.js");
+const EXPLORER_AUTH_COOKIE: &str = "anet_explorer_wallet";
 
 #[derive(Clone)]
 struct RpcContext {
@@ -138,6 +140,18 @@ struct ExplorerDashboardQuery {
 }
 
 #[derive(Debug, Deserialize, Default)]
+struct ExplorerLoginQuery {
+    next: Option<String>,
+}
+
+#[derive(Debug, Deserialize, Default)]
+struct ExplorerLoginForm {
+    wallet: String,
+    seed_phrase: String,
+    next: Option<String>,
+}
+
+#[derive(Debug, Deserialize, Default)]
 struct BlocksQuery {
     limit: Option<usize>,
 }
@@ -163,6 +177,8 @@ pub async fn run_server(state: SharedState, bind_addr: SocketAddr) -> Result<()>
         .route("/web2/account/:address", get(get_web2_account))
         .route("/account/full/:address", get(get_full_account))
         .route("/stats/investor", get(get_investor_metrics))
+        .route("/explorer/login", get(explorer_login_page).post(explorer_login_submit))
+        .route("/explorer/logout", post(explorer_logout))
         .route("/explorer", get(explorer_dashboard))
         .route("/explorer/assets/explorer.css", get(explorer_stylesheet))
         .route("/explorer/assets/explorer.js", get(explorer_script))
@@ -202,6 +218,89 @@ async fn explorer_script() -> impl IntoResponse {
         HeaderValue::from_static("application/javascript; charset=utf-8"),
     );
     (headers, EXPLORER_JS).into_response()
+}
+
+async fn explorer_login_page(
+    Query(query): Query<ExplorerLoginQuery>,
+    headers: HeaderMap,
+) -> impl IntoResponse {
+    let next = sanitize_explorer_next_path(query.next.as_deref());
+
+    if explorer_auth_required() && authenticated_wallet_from_headers(&headers).is_some() {
+        return Redirect::to(&next).into_response();
+    }
+
+    Html(render_explorer_login_page(None, &next)).into_response()
+}
+
+async fn explorer_login_submit(Form(form): Form<ExplorerLoginForm>) -> impl IntoResponse {
+    let next = sanitize_explorer_next_path(form.next.as_deref());
+
+    if !explorer_auth_required() {
+        return Redirect::to(&next).into_response();
+    }
+
+    if explorer_auth_secret().is_none() {
+        let body = render_explorer_login_page(
+            Some("Explorer auth is enabled but ANET_EXPLORER_AUTH_SECRET is not configured."),
+            &next,
+        );
+        return (StatusCode::SERVICE_UNAVAILABLE, Html(body)).into_response();
+    }
+
+    let wallet = form.wallet.trim().to_uppercase();
+    if wallet.is_empty() || form.seed_phrase.trim().is_empty() {
+        let body = render_explorer_login_page(
+            Some("Wallet and seed phrase are required."),
+            &next,
+        );
+        return (StatusCode::BAD_REQUEST, Html(body)).into_response();
+    }
+
+    if !wallet_seed_matches(&wallet, &form.seed_phrase) {
+        let body = render_explorer_login_page(
+            Some("Seed phrase does not match the provided ANET wallet."),
+            &next,
+        );
+        return (StatusCode::UNAUTHORIZED, Html(body)).into_response();
+    }
+
+    let eligible = match load_web2_account_fast(&wallet).await {
+        Ok(Some(account)) => account.is_eligible,
+        Ok(None) => false,
+        Err(_) => {
+            let body = render_explorer_login_page(
+                Some("Unable to verify wallet eligibility right now. Please retry."),
+                &next,
+            );
+            return (StatusCode::SERVICE_UNAVAILABLE, Html(body)).into_response();
+        }
+    };
+
+    if !eligible {
+        let body = render_explorer_login_page(
+            Some("This wallet is not eligible yet. Complete at least 1,000 sessions in-app."),
+            &next,
+        );
+        return (StatusCode::FORBIDDEN, Html(body)).into_response();
+    }
+
+    let cookie = build_wallet_session_cookie(&wallet);
+    let mut headers = HeaderMap::new();
+    if let Ok(value) = HeaderValue::from_str(&cookie) {
+        headers.insert(SET_COOKIE, value);
+    }
+
+    (headers, Redirect::to(&next)).into_response()
+}
+
+async fn explorer_logout() -> impl IntoResponse {
+    let mut headers = HeaderMap::new();
+    headers.insert(
+        SET_COOKIE,
+        HeaderValue::from_static("anet_explorer_wallet=; Path=/; Max-Age=0; HttpOnly; Secure; SameSite=Lax"),
+    );
+    (headers, Redirect::to("/explorer/login?next=%2Fexplorer")).into_response()
 }
 
 async fn robots_txt() -> impl IntoResponse {
@@ -344,9 +443,20 @@ async fn get_account(
 }
 
 async fn post_transaction(
+    headers: HeaderMap,
     AxumState(context): AxumState<RpcContext>,
     Json(request): Json<TransactionRequest>,
 ) -> Result<(StatusCode, Json<TransactionAccepted>), (StatusCode, Json<ApiError>)> {
+    if explorer_auth_required() {
+        let wallet = authenticated_wallet_from_headers(&headers)
+            .ok_or_else(|| unauthorized("wallet login is required".to_owned()))?;
+        if request.from.trim().to_uppercase() != wallet {
+            return Err(unauthorized(
+                "sender wallet must match authenticated wallet session".to_owned(),
+            ));
+        }
+    }
+
     let transaction = request.into_transaction().map_err(bad_request)?;
     let mut state = context.state.write().await;
     let transaction_id = state.queue_transaction(transaction).map_err(bad_request)?;
@@ -461,9 +571,14 @@ async fn get_investor_metrics(
 }
 
 async fn explorer_dashboard(
+    headers: HeaderMap,
     Query(query): Query<ExplorerDashboardQuery>,
     AxumState(context): AxumState<RpcContext>,
-) -> Html<String> {
+) -> impl IntoResponse {
+    if explorer_auth_required() && authenticated_wallet_from_headers(&headers).is_none() {
+        return Redirect::to("/explorer/login?next=%2Fexplorer").into_response();
+    }
+
     let (summary, latest_blocks) = {
         let state = context.state.read().await;
         (state.network_summary(), state.latest_blocks(8))
@@ -1223,7 +1338,7 @@ async fn explorer_dashboard(
             transfer_panel_html = transfer_panel_html,
         );
 
-        return Html(layout("Worker Transfer", &transfer_only_body));
+        return Html(layout("Worker Transfer", &transfer_only_body)).into_response();
     }
 
     let body = format!(
@@ -1274,7 +1389,7 @@ async fn explorer_dashboard(
         transfer_panel_html = transfer_panel_html,
     );
 
-    Html(layout("Explorer Dashboard", &body))
+    Html(layout("Explorer Dashboard", &body)).into_response()
 }
 
 async fn explorer_territory(
@@ -2521,6 +2636,10 @@ fn bad_request(error: impl ToString) -> (StatusCode, Json<ApiError>) {
     )
 }
 
+fn unauthorized(message: String) -> (StatusCode, Json<ApiError>) {
+    (StatusCode::UNAUTHORIZED, Json(ApiError { error: message }))
+}
+
 fn not_found(message: String) -> (StatusCode, Json<ApiError>) {
     (StatusCode::NOT_FOUND, Json(ApiError { error: message }))
 }
@@ -3214,6 +3333,145 @@ fn request_prefers_html(headers: &HeaderMap) -> bool {
         .and_then(|value| value.to_str().ok())
         .map(|value| value.contains("text/html"))
         .unwrap_or(false)
+}
+
+fn explorer_auth_required() -> bool {
+    std::env::var("ANET_EXPLORER_AUTH_REQUIRED")
+        .ok()
+        .map(|value| value.trim().to_ascii_lowercase())
+        .map(|value| !matches!(value.as_str(), "0" | "false" | "off" | "no"))
+        .unwrap_or(false)
+}
+
+fn explorer_auth_secret() -> Option<String> {
+    std::env::var("ANET_EXPLORER_AUTH_SECRET")
+        .ok()
+        .map(|value| value.trim().to_owned())
+        .filter(|value| !value.is_empty())
+}
+
+fn explorer_wallet_session_ttl_seconds() -> u64 {
+    std::env::var("ANET_EXPLORER_AUTH_TTL_SECONDS")
+        .ok()
+        .and_then(|value| value.trim().parse::<u64>().ok())
+        .filter(|value| *value > 0)
+        .unwrap_or(43_200)
+}
+
+fn unix_now_seconds() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|duration| duration.as_secs())
+        .unwrap_or(0)
+}
+
+fn sign_wallet_session(wallet: &str, expires_at: u64, secret: &str) -> String {
+    let payload = format!("{wallet}:{expires_at}:{secret}");
+    let mut hasher = Sha256::new();
+    hasher.update(payload.as_bytes());
+    hex::encode(hasher.finalize())
+}
+
+fn build_wallet_session_cookie(wallet: &str) -> String {
+    let secret = explorer_auth_secret().unwrap_or_default();
+    let expires_at = unix_now_seconds().saturating_add(explorer_wallet_session_ttl_seconds());
+    let signature = sign_wallet_session(wallet, expires_at, &secret);
+    let value = format!("{wallet}.{expires_at}.{signature}");
+    format!(
+        "{cookie_name}={value}; Path=/; Max-Age={max_age}; HttpOnly; Secure; SameSite=Lax",
+        cookie_name = EXPLORER_AUTH_COOKIE,
+        value = value,
+        max_age = explorer_wallet_session_ttl_seconds(),
+    )
+}
+
+fn extract_cookie_value(headers: &HeaderMap, name: &str) -> Option<String> {
+    headers
+        .get(COOKIE)
+        .and_then(|value| value.to_str().ok())
+        .and_then(|cookie_header| {
+            cookie_header
+                .split(';')
+                .map(str::trim)
+                .find_map(|pair| {
+                    let mut parts = pair.splitn(2, '=');
+                    let key = parts.next()?.trim();
+                    let value = parts.next()?.trim();
+                    if key == name {
+                        Some(value.to_owned())
+                    } else {
+                        None
+                    }
+                })
+        })
+}
+
+fn authenticated_wallet_from_headers(headers: &HeaderMap) -> Option<String> {
+    if !explorer_auth_required() {
+        return None;
+    }
+
+    let secret = explorer_auth_secret()?;
+    let raw = extract_cookie_value(headers, EXPLORER_AUTH_COOKIE)?;
+    let mut parts = raw.splitn(3, '.');
+    let wallet = parts.next()?.trim().to_uppercase();
+    let expires_at = parts.next()?.trim().parse::<u64>().ok()?;
+    let signature = parts.next()?.trim().to_owned();
+
+    if wallet.is_empty() || expires_at <= unix_now_seconds() {
+        return None;
+    }
+
+    let expected = sign_wallet_session(&wallet, expires_at, &secret);
+    if expected != signature {
+        return None;
+    }
+
+    Some(wallet)
+}
+
+fn sanitize_explorer_next_path(next: Option<&str>) -> String {
+    let next = next.unwrap_or("/explorer").trim();
+    if next.starts_with("/explorer") {
+        next.to_owned()
+    } else {
+        "/explorer".to_owned()
+    }
+}
+
+fn render_explorer_login_page(error: Option<&str>, next: &str) -> String {
+    let error_html = error
+        .map(|message| {
+            format!(
+                "<div class=\"tx-result error\" style=\"margin-top:0;\">{}</div>",
+                escape_html(message)
+            )
+        })
+        .unwrap_or_default();
+
+    let body = format!(
+        r#"
+<section class="hero compact-hero">
+    <p class="eyebrow">Wallet Access</p>
+    <h1>Explorer Wallet Login</h1>
+    <p class="hero-sub muted">This explorer is restricted to in-app ANET wallets. Sign in with your wallet and seed phrase, then transfer in ANET display units while chain settlement remains exact in ANTS.</p>
+</section>
+<section class="card section-surface">
+    {error_html}
+    <form class="tx-form" action="/explorer/login" method="post">
+        <label><span>ANET Wallet</span><input name="wallet" placeholder="ANET..." required /></label>
+        <label><span>Seed Phrase</span><input name="seed_phrase" type="password" placeholder="12-word wallet seed" required /></label>
+        <input type="hidden" name="next" value="{next}" />
+        <button type="submit">Login To Explorer</button>
+    </form>
+    <p class="muted" style="margin-top:14px;">Transfer policy remains unchanged: sender and recipient must each be eligible with at least 1,000 sessions.</p>
+</section>
+"#,
+        error_html = error_html,
+        next = escape_html(next),
+    );
+
+    layout("Explorer Wallet Login", &body)
 }
 
 fn explorer_room_bot_guard_enabled() -> bool {
