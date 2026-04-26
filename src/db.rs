@@ -1072,6 +1072,15 @@ pub async fn ensure_chain_initialized(
             .context("failed to load latest block metadata")?
             .ok_or_else(|| anyhow!("meta LAST_HASH points to missing block hash {last_hash}"))?;
         let height = row.get::<_, i64>(0).max(0) as u64;
+
+        client
+            .execute(
+                "INSERT INTO meta (key, value) VALUES ($1, $2) ON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value",
+                &[&"CHAIN_ID", &chain_id],
+            )
+            .await
+            .context("failed to refresh CHAIN_ID metadata")?;
+
         tracing::info!(height, "Loaded existing chain at height {}", height);
         return Ok(());
     }

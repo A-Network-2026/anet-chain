@@ -7,7 +7,7 @@ mod rpc;
 mod state;
 mod transaction;
 
-use std::{net::SocketAddr, path::PathBuf, sync::Arc};
+use std::{net::SocketAddr, path::Path, path::PathBuf, sync::Arc};
 
 use anyhow::{Context, Result};
 use clap::{CommandFactory, Parser};
@@ -72,6 +72,7 @@ async fn main() -> Result<()> {
             None if genesis_path.exists() => activation::load_genesis(&genesis_path)?,
             None => activation::activate_genesis(&genesis_path).await?,
         };
+        let loaded = migrate_genesis_chain_id_if_needed(loaded, &genesis_path)?;
         state::bootstrap_chain_store(&loaded, &chain_path).await?;
         tracing::info!("loaded PostgreSQL chain storage");
         genesis = Some(loaded);
@@ -83,6 +84,7 @@ async fn main() -> Result<()> {
             None if genesis_path.exists() => activation::load_genesis(&genesis_path)?,
             None => activation::activate_genesis(&genesis_path).await?,
         };
+        let loaded = migrate_genesis_chain_id_if_needed(loaded, &genesis_path)?;
 
         let epoch_seconds = resolve_epoch_seconds(cli.epoch_seconds)?;
 
@@ -175,6 +177,33 @@ async fn main() -> Result<()> {
     }
 
     Ok(())
+}
+
+fn migrate_genesis_chain_id_if_needed(
+    mut genesis: activation::GenesisConfig,
+    genesis_path: &Path,
+) -> Result<activation::GenesisConfig> {
+    let desired_chain_id = std::env::var("ANET_CHAIN_ID")
+        .ok()
+        .map(|value| value.trim().to_owned())
+        .filter(|value| !value.is_empty())
+        .unwrap_or_else(|| activation::CHAIN_ID.to_owned());
+
+    if genesis.chain_id == desired_chain_id {
+        return Ok(genesis);
+    }
+
+    let previous_chain_id = genesis.chain_id.clone();
+    genesis.chain_id = desired_chain_id.clone();
+    activation::write_genesis(genesis_path, &genesis)?;
+    tracing::warn!(
+        previous_chain_id = %previous_chain_id,
+        new_chain_id = %desired_chain_id,
+        path = %genesis_path.display(),
+        "updated persisted genesis chain_id to match private-mainnet configuration"
+    );
+
+    Ok(genesis)
 }
 
 fn resolve_bind_addr(bind: Option<String>) -> Result<SocketAddr> {
