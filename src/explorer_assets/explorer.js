@@ -16,6 +16,8 @@
     const toInput = document.getElementById('tx-to');
     const amountInput = document.getElementById('tx-amount');
     const feeInput = document.getElementById('tx-fee');
+    // Default minimum fee: 1000 ANTS = 0.00001 ANET
+    const MIN_FEE_ANET = 0.00001;
     const memoInput = document.getElementById('tx-memo');
     const seedInput = document.getElementById('tx-seed');
     const formatAnetInput = (ants) => {
@@ -57,6 +59,9 @@
         try {
             const amountAnts = parseAnetToAnts(amountInput.value, 'Amount');
             const feeAnts = parseAnetToAnts(feeInput.value, 'Fee');
+            if (feeAnts < MIN_FEE_ANET * ANTS_PER_ANET) {
+                throw new Error(`Fee must be at least 0.00001 ANET (1,000 ANTS)`);
+            }
             const response = await fetch('/transactions', {
                 method: 'POST',
                 headers: { 'Content-Type': 'application/json' },

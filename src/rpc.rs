@@ -1570,7 +1570,7 @@ async fn explorer_dashboard(
         <label><span>From Wallet</span><input id="tx-from" placeholder="ANET..." required /></label>
         <label><span>To Wallet</span><input id="tx-to" placeholder="ANET..." required /></label>
         <label><span>Amount (ANET)</span><input id="tx-amount" type="number" min="0.00000001" step="0.00000001" placeholder="0.04882812" required /></label>
-        <label><span>Fee (ANET)</span><input id="tx-fee" type="number" min="0" step="0.00000001" value="0" required /></label>
+        <label><span>Fee (ANET)</span><input id="tx-fee" type="number" min="0.00001" step="0.00000001" value="0.00001" required /><span class="field-hint">Minimum fee: 0.00001 ANET (1,000 ANTS)</span></label>
         <label><span>Memo (Optional)</span><input id="tx-memo" maxlength="160" placeholder="What this transfer is for" /></label>
         <label><span>Sender Seed Phrase</span><input id="tx-seed" type="password" placeholder="12-word wallet seed" required /></label>
         <button type="submit">Queue Transaction</button>

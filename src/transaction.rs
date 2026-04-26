@@ -6,6 +6,11 @@ use sha2::{Digest, Sha256};
 
 const ANET_ADDRESS_PREFIX: &str = "ANET";
 
+/// Minimum transaction fee: 1 000 ANTS (0.00001 ANET).
+/// Every transfer must include at least this fee, which is
+/// distributed equally across all validator wallets in the block.
+pub const MIN_FEE_ANTS: u64 = 1_000;
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Transaction {
     pub from: String,
@@ -77,6 +82,12 @@ impl Transaction {
 
         if self.amount_ants == 0 {
             return Err(anyhow!("transaction amount must be greater than zero"));
+        }
+
+        if self.fee_ants < MIN_FEE_ANTS {
+            return Err(anyhow!(
+                "transaction fee must be at least {MIN_FEE_ANTS} ANTS (0.00001 ANET)"
+            ));
         }
 
         if !is_valid_anet_wallet(&self.from) {
