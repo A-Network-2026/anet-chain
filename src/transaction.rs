@@ -91,8 +91,14 @@ impl Transaction {
             return Err(anyhow!("transaction memo must be 160 characters or fewer"));
         }
 
-        if self.memo.chars().any(|ch| ch.is_control() && !matches!(ch, '\n' | '\r' | '\t')) {
-            return Err(anyhow!("transaction memo contains unsupported control characters"));
+        if self
+            .memo
+            .chars()
+            .any(|ch| ch.is_control() && !matches!(ch, '\n' | '\r' | '\t'))
+        {
+            return Err(anyhow!(
+                "transaction memo contains unsupported control characters"
+            ));
         }
 
         Ok(())
@@ -152,7 +158,9 @@ mod tests {
             sender_seed: seed.to_owned(),
         };
 
-        let transaction = request.into_transaction().expect("transaction should validate");
+        let transaction = request
+            .into_transaction()
+            .expect("transaction should validate");
         assert_eq!(transaction.amount_ants, 100);
         assert_eq!(transaction.memo, "Payroll settlement");
     }
@@ -165,10 +173,13 @@ mod tests {
             amount_ants: 100,
             fee_ants: 1,
             memo: String::new(),
-            sender_seed: "apple banana cat dog earth fire gold house ice jungle king lemon".to_owned(),
+            sender_seed: "apple banana cat dog earth fire gold house ice jungle king lemon"
+                .to_owned(),
         };
 
-        let error = request.into_transaction().expect_err("transaction should fail");
+        let error = request
+            .into_transaction()
+            .expect_err("transaction should fail");
         assert!(error
             .to_string()
             .contains("sender seed does not match the supplied ANET wallet"));

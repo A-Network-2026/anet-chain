@@ -35,9 +35,13 @@ pub async fn activate_genesis(path: &Path) -> Result<GenesisConfig> {
         .into_iter()
         .map(|row| GenesisAccount {
             address: row.wallet_address,
-            ants_balance: row.ants_balance.max(row.sessions.saturating_mul(ANTS_PER_SESSION)),
+            ants_balance: row
+                .ants_balance
+                .max(row.sessions.saturating_mul(ANTS_PER_SESSION)),
             sessions: row.sessions,
-            total_activated_ants: row.ants_balance.max(row.sessions.saturating_mul(ANTS_PER_SESSION)),
+            total_activated_ants: row
+                .ants_balance
+                .max(row.sessions.saturating_mul(ANTS_PER_SESSION)),
         })
         .collect();
 

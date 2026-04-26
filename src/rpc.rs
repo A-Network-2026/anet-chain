@@ -1,4 +1,4 @@
-﻿use std::{
+use std::{
     collections::HashMap,
     net::SocketAddr,
     sync::OnceLock,
@@ -9,7 +9,7 @@ use anyhow::Result;
 use axum::{
     extract::{Form, Path, Query, State as AxumState},
     http::{
-    header::{ACCEPT, CACHE_CONTROL, CONTENT_TYPE, COOKIE, SET_COOKIE, USER_AGENT},
+        header::{ACCEPT, CACHE_CONTROL, CONTENT_TYPE, COOKIE, SET_COOKIE, USER_AGENT},
         HeaderMap, HeaderValue, Method, StatusCode,
     },
     response::{Html, IntoResponse, Redirect},
@@ -20,7 +20,10 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use tokio::sync::RwLock;
 use tokio::time::timeout;
-use tower_http::{compression::CompressionLayer, cors::{Any, CorsLayer}};
+use tower_http::{
+    compression::CompressionLayer,
+    cors::{Any, CorsLayer},
+};
 
 use crate::{
     db,
@@ -63,13 +66,26 @@ struct CachedValue<T> {
 
 static DASHBOARD_METRICS_CACHE: OnceLock<RwLock<Option<CachedDashboardMetrics>>> = OnceLock::new();
 static DASHBOARD_METRICS_BACKOFF_UNTIL: OnceLock<RwLock<Option<Instant>>> = OnceLock::new();
-static NETWORK_STATS_SNAPSHOT_CACHE: OnceLock<RwLock<Option<CachedNetworkStatsSnapshot>>> = OnceLock::new();
-static EXPLORER_COMMUNITY_SNAPSHOT_CACHE: OnceLock<RwLock<Option<CachedExplorerCommunitySnapshot>>> = OnceLock::new();
-static TERRITORY_COLONY_USAGE_CACHE: OnceLock<RwLock<HashMap<String, CachedValue<Vec<db::ColonyGroupUsageRow>>>>> = OnceLock::new();
-static TERRITORY_ROOM_PROFILES_CACHE: OnceLock<RwLock<HashMap<String, CachedValue<Vec<db::ColonyRoomProfileRow>>>>> = OnceLock::new();
-static COLONY_ROOM_PROFILES_CACHE: OnceLock<RwLock<HashMap<String, CachedValue<Vec<db::ColonyRoomProfileRow>>>>> = OnceLock::new();
-static ROOM_PROFILE_CACHE: OnceLock<RwLock<HashMap<String, CachedValue<Option<db::ColonyRoomProfileRow>>>>> = OnceLock::new();
-static WEB2_ACCOUNT_CACHE: OnceLock<RwLock<HashMap<String, CachedValue<Option<db::Web2AccountRow>>>>> = OnceLock::new();
+static NETWORK_STATS_SNAPSHOT_CACHE: OnceLock<RwLock<Option<CachedNetworkStatsSnapshot>>> =
+    OnceLock::new();
+static EXPLORER_COMMUNITY_SNAPSHOT_CACHE: OnceLock<
+    RwLock<Option<CachedExplorerCommunitySnapshot>>,
+> = OnceLock::new();
+static TERRITORY_COLONY_USAGE_CACHE: OnceLock<
+    RwLock<HashMap<String, CachedValue<Vec<db::ColonyGroupUsageRow>>>>,
+> = OnceLock::new();
+static TERRITORY_ROOM_PROFILES_CACHE: OnceLock<
+    RwLock<HashMap<String, CachedValue<Vec<db::ColonyRoomProfileRow>>>>,
+> = OnceLock::new();
+static COLONY_ROOM_PROFILES_CACHE: OnceLock<
+    RwLock<HashMap<String, CachedValue<Vec<db::ColonyRoomProfileRow>>>>,
+> = OnceLock::new();
+static ROOM_PROFILE_CACHE: OnceLock<
+    RwLock<HashMap<String, CachedValue<Option<db::ColonyRoomProfileRow>>>>,
+> = OnceLock::new();
+static WEB2_ACCOUNT_CACHE: OnceLock<
+    RwLock<HashMap<String, CachedValue<Option<db::Web2AccountRow>>>>,
+> = OnceLock::new();
 
 #[derive(Debug, Serialize)]
 struct ApiError {
@@ -234,7 +250,10 @@ pub async fn run_server(state: SharedState, bind_addr: SocketAddr) -> Result<()>
         .route("/web2/account/:address", get(get_web2_account))
         .route("/account/full/:address", get(get_full_account))
         .route("/stats/investor", get(get_investor_metrics))
-        .route("/explorer/login", get(explorer_login_page).post(explorer_login_submit))
+        .route(
+            "/explorer/login",
+            get(explorer_login_page).post(explorer_login_submit),
+        )
         .route("/explorer/logout", post(explorer_logout))
         .route("/explorer", get(explorer_dashboard))
         .route("/explorer/assets/explorer.css", get(explorer_stylesheet))
@@ -264,7 +283,10 @@ async fn root() -> impl IntoResponse {
 
 async fn explorer_stylesheet() -> impl IntoResponse {
     let mut headers = cache_control_header("public, max-age=3600, stale-while-revalidate=86400");
-    headers.insert(CONTENT_TYPE, HeaderValue::from_static("text/css; charset=utf-8"));
+    headers.insert(
+        CONTENT_TYPE,
+        HeaderValue::from_static("text/css; charset=utf-8"),
+    );
     (headers, EXPLORER_CSS).into_response()
 }
 
@@ -307,10 +329,7 @@ async fn explorer_login_submit(Form(form): Form<ExplorerLoginForm>) -> impl Into
 
     let wallet = form.wallet.trim().to_uppercase();
     if wallet.is_empty() || form.seed_phrase.trim().is_empty() {
-        let body = render_explorer_login_page(
-            Some("Wallet and seed phrase are required."),
-            &next,
-        );
+        let body = render_explorer_login_page(Some("Wallet and seed phrase are required."), &next);
         return (StatusCode::BAD_REQUEST, Html(body)).into_response();
     }
 
@@ -355,7 +374,9 @@ async fn explorer_logout() -> impl IntoResponse {
     let mut headers = HeaderMap::new();
     headers.insert(
         SET_COOKIE,
-        HeaderValue::from_static("anet_explorer_wallet=; Path=/; Max-Age=0; HttpOnly; Secure; SameSite=Lax"),
+        HeaderValue::from_static(
+            "anet_explorer_wallet=; Path=/; Max-Age=0; HttpOnly; Secure; SameSite=Lax",
+        ),
     );
     (headers, Redirect::to("/explorer/login?next=%2Fexplorer")).into_response()
 }
@@ -562,7 +583,9 @@ async fn post_dex_mint_asset(
     Json(request): Json<DexMintAssetRequest>,
 ) -> Result<(StatusCode, Json<DexMintAssetResponse>), (StatusCode, Json<ApiError>)> {
     if request_prefers_html(&headers) {
-        return Err(bad_request(anyhow::anyhow!("HTML requests are not supported for this endpoint")));
+        return Err(bad_request(anyhow::anyhow!(
+            "HTML requests are not supported for this endpoint"
+        )));
     }
 
     let expected_key = std::env::var("ANET_DEX_ADMIN_KEY").unwrap_or_default();
@@ -826,7 +849,8 @@ async fn explorer_dashboard(
 
     let transfer_only = query.view.as_deref() == Some("transfer");
 
-    let (dashboard_metrics, fallback_network_stats, fallback_community_snapshot) = if transfer_only {
+    let (dashboard_metrics, fallback_network_stats, fallback_community_snapshot) = if transfer_only
+    {
         (None, None, None)
     } else {
         let (metrics, snapshot, community) = tokio::join!(
@@ -1052,8 +1076,12 @@ async fn explorer_dashboard(
             "Production accumulation feed is ahead of Layer 1"
         };
         let activated_share = percentage(summary.total_ants, metrics.total_accumulated_ants.max(1));
-        let claimed_share = percentage(metrics.total_anet_claimed_ants, metrics.total_accumulated_ants.max(1));
-        let worker_activity_share = percentage(metrics.total_active_miners, metrics.total_workers.max(1));
+        let claimed_share = percentage(
+            metrics.total_anet_claimed_ants,
+            metrics.total_accumulated_ants.max(1),
+        );
+        let worker_activity_share =
+            percentage(metrics.total_active_miners, metrics.total_workers.max(1));
 
         format!(
             r#"
@@ -1404,7 +1432,10 @@ async fn explorer_dashboard(
     };
 
     let block_trigger_reason = if summary.mempool_depth > 0 {
-        format!("Mempool has {} queued transfer(s)", format_integer(summary.mempool_depth))
+        format!(
+            "Mempool has {} queued transfer(s)",
+            format_integer(summary.mempool_depth)
+        )
     } else if summary.pending_activated_supply_ants > 0 {
         format!(
             "Pending activated Web2 supply delta: {} ANTS",
@@ -1514,9 +1545,9 @@ async fn explorer_dashboard(
     </div>
 </section>
 "#,
-    global_user_mined = escape_html(&global_user_mined_label),
-    activated_on_chain = activated_on_chain_label,
-    pending_activation_delta = pending_activation_delta_label,
+        global_user_mined = escape_html(&global_user_mined_label),
+        activated_on_chain = activated_on_chain_label,
+        pending_activation_delta = pending_activation_delta_label,
         pending_work = yes_no(summary.has_pending_block_work),
         trigger_reason = escape_html(&block_trigger_reason),
         mempool_depth = format_integer(summary.mempool_depth),
@@ -1653,7 +1684,10 @@ async fn explorer_territory(
     let territory_colonies = load_territory_colony_usage_fast(&territory.country).await?;
     let territory_rooms = load_territory_room_profiles_fast(&territory.country).await?;
 
-    let territory_room_count = territory_colonies.iter().map(|row| row.room_count).sum::<u64>();
+    let territory_room_count = territory_colonies
+        .iter()
+        .map(|row| row.room_count)
+        .sum::<u64>();
     let territory_active_ants = territory_colonies
         .iter()
         .map(|row| row.active_chat_ants)
@@ -1889,7 +1923,10 @@ async fn explorer_colony(
         selected_usage.active_chat_ants,
         metrics.total_group_participants.max(1),
     );
-    let message_share = percentage(selected_usage.message_count, metrics.total_group_messages.max(1));
+    let message_share = percentage(
+        selected_usage.message_count,
+        metrics.total_group_messages.max(1),
+    );
 
     let mut leaderboard_rows = metrics.group_usage.clone();
     for label in preferred_colony_labels() {
@@ -2142,7 +2179,11 @@ async fn explorer_room(
         messages_24h = format_integer(room.messages_24h),
         messages_7d = format_integer(room.messages_7d),
         messages_30d = format_integer(room.messages_30d),
-        last_activity_at = escape_html(room.last_activity_at.as_deref().unwrap_or("No activity yet")),
+        last_activity_at = escape_html(
+            room.last_activity_at
+                .as_deref()
+                .unwrap_or("No activity yet")
+        ),
         room_created_at = escape_html(room.room_created_at.as_deref().unwrap_or("Unknown")),
         room_updated_at = escape_html(room.room_updated_at.as_deref().unwrap_or("Unknown")),
         owner_user_id = format_integer(room.owner_user_id),
@@ -2250,7 +2291,8 @@ async fn explorer_api(AxumState(context): AxumState<RpcContext>) -> Html<String>
         .as_ref()
         .map(|block| {
             if block.miners.is_empty() {
-                "<p class=\"muted\">No validator wallets were recorded for the latest block.</p>".to_owned()
+                "<p class=\"muted\">No validator wallets were recorded for the latest block.</p>"
+                    .to_owned()
             } else {
                 format!(
                     "<div class=\"wallet-list\">{}</div>",
@@ -2263,7 +2305,9 @@ async fn explorer_api(AxumState(context): AxumState<RpcContext>) -> Html<String>
                 )
             }
         })
-        .unwrap_or_else(|| "<p class=\"muted\">No block validators are available yet.</p>".to_owned());
+        .unwrap_or_else(|| {
+            "<p class=\"muted\">No block validators are available yet.</p>".to_owned()
+        });
     let sample_account_link = sample_account
         .as_ref()
         .map(|address| wallet_pill(address))
@@ -2434,7 +2478,7 @@ async fn explorer_health(AxumState(context): AxumState<RpcContext>) -> Html<Stri
 </section>
 "#,
         chain_id = summary.chain_id,
-    latest_block_card = latest_block_card,
+        latest_block_card = latest_block_card,
         postgres_state = if postgres_ready { "ONLINE" } else { "DEGRADED" },
         countdown = seconds_to_countdown(summary.seconds_until_epoch_end),
         epoch_end = summary.current_epoch_end.to_rfc3339(),
@@ -2459,7 +2503,11 @@ async fn explorer_search(
 
     if needle.chars().all(|ch| ch.is_ascii_digit()) {
         if let Ok(height) = needle.parse::<u64>() {
-            if state.blocks.iter().any(|block| block.block_height == height) {
+            if state
+                .blocks
+                .iter()
+                .any(|block| block.block_height == height)
+            {
                 return Ok(Redirect::to(&format!("/explorer/blocks/{height}")).into_response());
             }
         }
@@ -2471,7 +2519,9 @@ async fn explorer_search(
     }
 
     if let Some(block) = state.block_by_id(needle) {
-        return Ok(Redirect::to(&format!("/explorer/blocks/{}", block.block_height)).into_response());
+        return Ok(
+            Redirect::to(&format!("/explorer/blocks/{}", block.block_height)).into_response(),
+        );
     }
 
     let summary = state.network_summary();
@@ -2504,7 +2554,10 @@ async fn explorer_search(
 "#,
         needle = needle,
         chain_id = summary.chain_id,
-        latest_block = summary.latest_block_height.map(|height| format!("#{height}")).unwrap_or_else(|| "Pending".to_owned()),
+        latest_block = summary
+            .latest_block_height
+            .map(|height| format!("#{height}"))
+            .unwrap_or_else(|| "Pending".to_owned()),
         epoch_end = summary.current_epoch_end.to_rfc3339(),
     );
 
@@ -2648,12 +2701,30 @@ async fn explorer_account(
         return Err(not_found(format!("account {address} not found")));
     }
 
-    let onchain_ants = onchain.as_ref().map(|account| account.ants_balance).unwrap_or(0);
-    let web2_ants = web2.as_ref().map(|account| account.ants_balance).unwrap_or(0);
+    let onchain_ants = onchain
+        .as_ref()
+        .map(|account| account.ants_balance)
+        .unwrap_or(0);
+    let web2_ants = web2
+        .as_ref()
+        .map(|account| account.ants_balance)
+        .unwrap_or(0);
     let sessions = web2.as_ref().map(|account| account.sessions).unwrap_or(0);
-    let status = if onchain.is_some() { "ACTIVATED" } else { "NOT_ACTIVATED" };
-    let phase = if onchain.is_some() { "Activated" } else { "Colony Phase" };
-    let pending_label = if onchain.is_some() { "Activated" } else { "Pending Genesis" };
+    let status = if onchain.is_some() {
+        "ACTIVATED"
+    } else {
+        "NOT_ACTIVATED"
+    };
+    let phase = if onchain.is_some() {
+        "Activated"
+    } else {
+        "Colony Phase"
+    };
+    let pending_label = if onchain.is_some() {
+        "Activated"
+    } else {
+        "Pending Genesis"
+    };
     let eligible = web2
         .as_ref()
         .map(|account| yes_no(account.is_eligible))
@@ -2724,14 +2795,23 @@ async fn explorer_account(
         }
     }
 
-    let current_role = if onchain.as_ref().map(|account| account.is_validator).unwrap_or(false) {
+    let current_role = if onchain
+        .as_ref()
+        .map(|account| account.is_validator)
+        .unwrap_or(false)
+    {
         "ACTIVE VALIDATOR"
-    } else if web2.as_ref().map(|account| account.is_eligible).unwrap_or(false) {
+    } else if web2
+        .as_ref()
+        .map(|account| account.is_eligible)
+        .unwrap_or(false)
+    {
         "ELIGIBLE WORKER"
     } else {
         "STANDARD WORKER"
     };
-    let last_activity_label = last_activity_at.unwrap_or_else(|| "No on-chain activity yet".to_owned());
+    let last_activity_label =
+        last_activity_at.unwrap_or_else(|| "No on-chain activity yet".to_owned());
     let settlement_note = format!(
         "Confirmed transfers appear below only after they are included in a TPoW block. Once a transfer is listed here, it is already credited or debited on-chain. New mempool transfers normally reflect after the next {} block closes at {}.",
         format_transfer_epoch_label(summary.epoch_seconds),
@@ -2920,20 +3000,24 @@ fn explorer_dashboard_soft_timeout() -> Duration {
         .unwrap_or_else(explorer_db_timeout)
 }
 
-    fn explorer_dashboard_backoff_duration() -> Duration {
-        std::env::var("ANET_EXPLORER_DASHBOARD_BACKOFF_MS")
+fn explorer_dashboard_backoff_duration() -> Duration {
+    std::env::var("ANET_EXPLORER_DASHBOARD_BACKOFF_MS")
         .ok()
         .and_then(|value| value.trim().parse::<u64>().ok())
         .filter(|value| *value > 0)
         .map(Duration::from_millis)
         .unwrap_or_else(|| Duration::from_secs(10))
-    }
-
-async fn postgres_ready_fast() -> bool {
-    matches!(timeout(explorer_db_timeout(), db::connect()).await, Ok(Ok(_)))
 }
 
-async fn load_dashboard_metrics_fast() -> Result<db::DashboardMetrics, (StatusCode, Json<ApiError>)> {
+async fn postgres_ready_fast() -> bool {
+    matches!(
+        timeout(explorer_db_timeout(), db::connect()).await,
+        Ok(Ok(_))
+    )
+}
+
+async fn load_dashboard_metrics_fast() -> Result<db::DashboardMetrics, (StatusCode, Json<ApiError>)>
+{
     let cache_ttl = dashboard_metrics_cache_ttl();
     let cache = dashboard_metrics_cache();
     {
@@ -2948,14 +3032,24 @@ async fn load_dashboard_metrics_fast() -> Result<db::DashboardMetrics, (StatusCo
     let timeout_window = explorer_dashboard_db_timeout();
     let fresh_metrics = async {
         let client = timeout(timeout_window, db::connect())
-        .await
-        .map_err(|_| service_unavailable(format!("postgres connect timed out after {} ms", timeout_window.as_millis())))?
-        .map_err(service_unavailable)?;
+            .await
+            .map_err(|_| {
+                service_unavailable(format!(
+                    "postgres connect timed out after {} ms",
+                    timeout_window.as_millis()
+                ))
+            })?
+            .map_err(service_unavailable)?;
 
         timeout(timeout_window, db::load_dashboard_metrics(&client))
-        .await
-        .map_err(|_| service_unavailable(format!("postgres metrics query timed out after {} ms", timeout_window.as_millis())))?
-        .map_err(service_unavailable)
+            .await
+            .map_err(|_| {
+                service_unavailable(format!(
+                    "postgres metrics query timed out after {} ms",
+                    timeout_window.as_millis()
+                ))
+            })?
+            .map_err(service_unavailable)
     }
     .await;
 
@@ -3055,20 +3149,35 @@ async fn load_territory_colony_usage_fast(
     territory: &str,
 ) -> Result<Vec<db::ColonyGroupUsageRow>, (StatusCode, Json<ApiError>)> {
     let cache_ttl = detail_query_cache_ttl();
-    if let Some(cached) = read_cached_key(territory_colony_usage_cache(), territory, cache_ttl).await {
+    if let Some(cached) =
+        read_cached_key(territory_colony_usage_cache(), territory, cache_ttl).await
+    {
         return Ok(cached);
     }
 
     let timeout_window = explorer_db_timeout();
     let client = timeout(timeout_window, db::connect())
         .await
-        .map_err(|_| service_unavailable(format!("postgres connect timed out after {} ms", timeout_window.as_millis())))?
+        .map_err(|_| {
+            service_unavailable(format!(
+                "postgres connect timed out after {} ms",
+                timeout_window.as_millis()
+            ))
+        })?
         .map_err(service_unavailable)?;
 
-    let rows = timeout(timeout_window, db::load_territory_colony_usage(&client, territory))
-        .await
-        .map_err(|_| service_unavailable(format!("postgres territory colony query timed out after {} ms", timeout_window.as_millis())))?
-        .map_err(service_unavailable)?;
+    let rows = timeout(
+        timeout_window,
+        db::load_territory_colony_usage(&client, territory),
+    )
+    .await
+    .map_err(|_| {
+        service_unavailable(format!(
+            "postgres territory colony query timed out after {} ms",
+            timeout_window.as_millis()
+        ))
+    })?
+    .map_err(service_unavailable)?;
 
     write_cached_key(territory_colony_usage_cache(), territory, rows.clone()).await;
     Ok(rows)
@@ -3078,20 +3187,35 @@ async fn load_territory_room_profiles_fast(
     territory: &str,
 ) -> Result<Vec<db::ColonyRoomProfileRow>, (StatusCode, Json<ApiError>)> {
     let cache_ttl = detail_query_cache_ttl();
-    if let Some(cached) = read_cached_key(territory_room_profiles_cache(), territory, cache_ttl).await {
+    if let Some(cached) =
+        read_cached_key(territory_room_profiles_cache(), territory, cache_ttl).await
+    {
         return Ok(cached);
     }
 
     let timeout_window = explorer_db_timeout();
     let client = timeout(timeout_window, db::connect())
         .await
-        .map_err(|_| service_unavailable(format!("postgres connect timed out after {} ms", timeout_window.as_millis())))?
+        .map_err(|_| {
+            service_unavailable(format!(
+                "postgres connect timed out after {} ms",
+                timeout_window.as_millis()
+            ))
+        })?
         .map_err(service_unavailable)?;
 
-    let rows = timeout(timeout_window, db::load_territory_room_profiles(&client, territory))
-        .await
-        .map_err(|_| service_unavailable(format!("postgres territory room query timed out after {} ms", timeout_window.as_millis())))?
-        .map_err(service_unavailable)?;
+    let rows = timeout(
+        timeout_window,
+        db::load_territory_room_profiles(&client, territory),
+    )
+    .await
+    .map_err(|_| {
+        service_unavailable(format!(
+            "postgres territory room query timed out after {} ms",
+            timeout_window.as_millis()
+        ))
+    })?
+    .map_err(service_unavailable)?;
 
     write_cached_key(territory_room_profiles_cache(), territory, rows.clone()).await;
     Ok(rows)
@@ -3101,20 +3225,35 @@ async fn load_colony_room_profiles_fast(
     colony_label: &str,
 ) -> Result<Vec<db::ColonyRoomProfileRow>, (StatusCode, Json<ApiError>)> {
     let cache_ttl = detail_query_cache_ttl();
-    if let Some(cached) = read_cached_key(colony_room_profiles_cache(), colony_label, cache_ttl).await {
+    if let Some(cached) =
+        read_cached_key(colony_room_profiles_cache(), colony_label, cache_ttl).await
+    {
         return Ok(cached);
     }
 
     let timeout_window = explorer_db_timeout();
     let client = timeout(timeout_window, db::connect())
         .await
-        .map_err(|_| service_unavailable(format!("postgres connect timed out after {} ms", timeout_window.as_millis())))?
+        .map_err(|_| {
+            service_unavailable(format!(
+                "postgres connect timed out after {} ms",
+                timeout_window.as_millis()
+            ))
+        })?
         .map_err(service_unavailable)?;
 
-    let rows = timeout(timeout_window, db::load_colony_room_profiles(&client, colony_label))
-        .await
-        .map_err(|_| service_unavailable(format!("postgres room query timed out after {} ms", timeout_window.as_millis())))?
-        .map_err(service_unavailable)?;
+    let rows = timeout(
+        timeout_window,
+        db::load_colony_room_profiles(&client, colony_label),
+    )
+    .await
+    .map_err(|_| {
+        service_unavailable(format!(
+            "postgres room query timed out after {} ms",
+            timeout_window.as_millis()
+        ))
+    })?
+    .map_err(service_unavailable)?;
 
     write_cached_key(colony_room_profiles_cache(), colony_label, rows.clone()).await;
     Ok(rows)
@@ -3131,13 +3270,26 @@ async fn load_colony_room_profile_fast(
     let timeout_window = explorer_db_timeout();
     let client = timeout(timeout_window, db::connect())
         .await
-        .map_err(|_| service_unavailable(format!("postgres connect timed out after {} ms", timeout_window.as_millis())))?
+        .map_err(|_| {
+            service_unavailable(format!(
+                "postgres connect timed out after {} ms",
+                timeout_window.as_millis()
+            ))
+        })?
         .map_err(service_unavailable)?;
 
-    let row = timeout(timeout_window, db::load_colony_room_profile(&client, room_key))
-        .await
-        .map_err(|_| service_unavailable(format!("postgres room profile query timed out after {} ms", timeout_window.as_millis())))?
-        .map_err(service_unavailable)?;
+    let row = timeout(
+        timeout_window,
+        db::load_colony_room_profile(&client, room_key),
+    )
+    .await
+    .map_err(|_| {
+        service_unavailable(format!(
+            "postgres room profile query timed out after {} ms",
+            timeout_window.as_millis()
+        ))
+    })?
+    .map_err(service_unavailable)?;
 
     write_cached_key(room_profile_cache(), room_key, row.clone()).await;
     Ok(row)
@@ -3154,12 +3306,22 @@ async fn load_web2_account_fast(
     let timeout_window = explorer_db_timeout();
     let client = timeout(timeout_window, db::connect())
         .await
-        .map_err(|_| service_unavailable(format!("postgres connect timed out after {} ms", timeout_window.as_millis())))?
+        .map_err(|_| {
+            service_unavailable(format!(
+                "postgres connect timed out after {} ms",
+                timeout_window.as_millis()
+            ))
+        })?
         .map_err(service_unavailable)?;
 
     let account = timeout(timeout_window, db::load_web2_account(&client, address))
         .await
-        .map_err(|_| service_unavailable(format!("postgres account query timed out after {} ms", timeout_window.as_millis())))?
+        .map_err(|_| {
+            service_unavailable(format!(
+                "postgres account query timed out after {} ms",
+                timeout_window.as_millis()
+            ))
+        })?
         .map_err(service_unavailable)?;
 
     write_cached_key(web2_account_cache(), address, account.clone()).await;
@@ -3182,8 +3344,7 @@ fn network_stats_snapshot_cache() -> &'static RwLock<Option<CachedNetworkStatsSn
     NETWORK_STATS_SNAPSHOT_CACHE.get_or_init(|| RwLock::new(None))
 }
 
-fn explorer_community_snapshot_cache()
--> &'static RwLock<Option<CachedExplorerCommunitySnapshot>> {
+fn explorer_community_snapshot_cache() -> &'static RwLock<Option<CachedExplorerCommunitySnapshot>> {
     EXPLORER_COMMUNITY_SNAPSHOT_CACHE.get_or_init(|| RwLock::new(None))
 }
 
@@ -3228,7 +3389,7 @@ fn explorer_community_soft_timeout() -> Duration {
         .and_then(|value| value.trim().parse::<u64>().ok())
         .filter(|value| *value > 0)
         .map(Duration::from_millis)
-    .unwrap_or_else(|| explorer_db_timeout().max(Duration::from_millis(2200)))
+        .unwrap_or_else(|| explorer_db_timeout().max(Duration::from_millis(2200)))
 }
 
 async fn try_load_network_stats_snapshot_fast() -> Option<db::NetworkStatsSnapshot> {
@@ -3329,23 +3490,28 @@ async fn try_load_explorer_community_snapshot_fast() -> Option<db::ExplorerCommu
     }
 }
 
-fn territory_colony_usage_cache() -> &'static RwLock<HashMap<String, CachedValue<Vec<db::ColonyGroupUsageRow>>>> {
+fn territory_colony_usage_cache(
+) -> &'static RwLock<HashMap<String, CachedValue<Vec<db::ColonyGroupUsageRow>>>> {
     TERRITORY_COLONY_USAGE_CACHE.get_or_init(|| RwLock::new(HashMap::new()))
 }
 
-fn territory_room_profiles_cache() -> &'static RwLock<HashMap<String, CachedValue<Vec<db::ColonyRoomProfileRow>>>> {
+fn territory_room_profiles_cache(
+) -> &'static RwLock<HashMap<String, CachedValue<Vec<db::ColonyRoomProfileRow>>>> {
     TERRITORY_ROOM_PROFILES_CACHE.get_or_init(|| RwLock::new(HashMap::new()))
 }
 
-fn colony_room_profiles_cache() -> &'static RwLock<HashMap<String, CachedValue<Vec<db::ColonyRoomProfileRow>>>> {
+fn colony_room_profiles_cache(
+) -> &'static RwLock<HashMap<String, CachedValue<Vec<db::ColonyRoomProfileRow>>>> {
     COLONY_ROOM_PROFILES_CACHE.get_or_init(|| RwLock::new(HashMap::new()))
 }
 
-fn room_profile_cache() -> &'static RwLock<HashMap<String, CachedValue<Option<db::ColonyRoomProfileRow>>>> {
+fn room_profile_cache(
+) -> &'static RwLock<HashMap<String, CachedValue<Option<db::ColonyRoomProfileRow>>>> {
     ROOM_PROFILE_CACHE.get_or_init(|| RwLock::new(HashMap::new()))
 }
 
-fn web2_account_cache() -> &'static RwLock<HashMap<String, CachedValue<Option<db::Web2AccountRow>>>> {
+fn web2_account_cache() -> &'static RwLock<HashMap<String, CachedValue<Option<db::Web2AccountRow>>>>
+{
     WEB2_ACCOUNT_CACHE.get_or_init(|| RwLock::new(HashMap::new()))
 }
 
@@ -3491,7 +3657,10 @@ fn render_transfer_row(
     let memo_html = if tx.memo.trim().is_empty() {
         "<span class=\"muted\">No memo</span>".to_owned()
     } else {
-        format!("<span class=\"tx-memo\">Memo: {}</span>", escape_html(&tx.memo))
+        format!(
+            "<span class=\"tx-memo\">Memo: {}</span>",
+            escape_html(&tx.memo)
+        )
     };
 
     format!(
@@ -3508,7 +3677,11 @@ fn render_transfer_row(
 
 fn render_pending_transfer_row(tx: &crate::transaction::Transaction, incoming: bool) -> String {
     let counterparty = if incoming { &tx.from } else { &tx.to };
-    let direction = if incoming { "Awaiting Credit" } else { "Awaiting Debit" };
+    let direction = if incoming {
+        "Awaiting Credit"
+    } else {
+        "Awaiting Debit"
+    };
     let fee_label = if incoming {
         "Fee paid by sender".to_owned()
     } else {
@@ -3517,7 +3690,10 @@ fn render_pending_transfer_row(tx: &crate::transaction::Transaction, incoming: b
     let memo_html = if tx.memo.trim().is_empty() {
         "<span class=\"muted\">No memo</span>".to_owned()
     } else {
-        format!("<span class=\"tx-memo\">Memo: {}</span>", escape_html(&tx.memo))
+        format!(
+            "<span class=\"tx-memo\">Memo: {}</span>",
+            escape_html(&tx.memo)
+        )
     };
 
     format!(
@@ -3630,19 +3806,16 @@ fn extract_cookie_value(headers: &HeaderMap, name: &str) -> Option<String> {
         .get(COOKIE)
         .and_then(|value| value.to_str().ok())
         .and_then(|cookie_header| {
-            cookie_header
-                .split(';')
-                .map(str::trim)
-                .find_map(|pair| {
-                    let mut parts = pair.splitn(2, '=');
-                    let key = parts.next()?.trim();
-                    let value = parts.next()?.trim();
-                    if key == name {
-                        Some(value.to_owned())
-                    } else {
-                        None
-                    }
-                })
+            cookie_header.split(';').map(str::trim).find_map(|pair| {
+                let mut parts = pair.splitn(2, '=');
+                let key = parts.next()?.trim();
+                let value = parts.next()?.trim();
+                if key == name {
+                    Some(value.to_owned())
+                } else {
+                    None
+                }
+            })
         })
 }
 
@@ -3752,7 +3925,11 @@ fn should_short_circuit_room_bot_scan(headers: &HeaderMap, room_key: &str) -> bo
 }
 
 fn nav_class(active: bool) -> &'static str {
-    if active { "active" } else { "" }
+    if active {
+        "active"
+    } else {
+        ""
+    }
 }
 
 fn seconds_to_countdown(seconds: i64) -> String {
@@ -3788,7 +3965,11 @@ fn format_transfer_epoch_label(epoch_seconds: u64) -> String {
 }
 
 fn yes_no(value: bool) -> &'static str {
-    if value { "Yes" } else { "No" }
+    if value {
+        "Yes"
+    } else {
+        "No"
+    }
 }
 
 fn format_integer(value: u64) -> String {
@@ -3867,4 +4048,3 @@ fn preferred_colony_labels() -> [&'static str; 7] {
         "Soldier Ants",
     ]
 }
-

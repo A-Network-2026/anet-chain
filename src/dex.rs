@@ -93,7 +93,10 @@ pub fn normalize_token_symbol(symbol: &str) -> Result<String> {
     if token.len() > 16 {
         return Err(anyhow!("token symbol must be 16 characters or fewer"));
     }
-    if !token.chars().all(|ch| ch.is_ascii_alphanumeric() || ch == '_' || ch == '-') {
+    if !token
+        .chars()
+        .all(|ch| ch.is_ascii_alphanumeric() || ch == '_' || ch == '-')
+    {
         return Err(anyhow!("token symbol may contain only A-Z, 0-9, _ or -"));
     }
     Ok(token)
@@ -108,7 +111,9 @@ pub fn validate_fee_bps(fee_bps: u16) -> Result<u16> {
 
 pub fn initial_lp_units(anet_reserve_ants: u128, token_reserve_units: u128) -> Result<u128> {
     if anet_reserve_ants == 0 || token_reserve_units == 0 {
-        return Err(anyhow!("initial liquidity amounts must be greater than zero"));
+        return Err(anyhow!(
+            "initial liquidity amounts must be greater than zero"
+        ));
     }
     let product = anet_reserve_ants
         .checked_mul(token_reserve_units)
@@ -137,7 +142,11 @@ pub fn quote_amount_out(
     let fee_num = u128::from(validate_fee_bps(fee_bps)?);
 
     let amount_in_after_fee = amount_in
-        .checked_mul(fee_den.checked_sub(fee_num).ok_or_else(|| anyhow!("invalid fee"))?)
+        .checked_mul(
+            fee_den
+                .checked_sub(fee_num)
+                .ok_or_else(|| anyhow!("invalid fee"))?,
+        )
         .ok_or_else(|| anyhow!("swap amount overflowed"))?
         / fee_den;
 

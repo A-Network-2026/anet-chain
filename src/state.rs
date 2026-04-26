@@ -1,8 +1,4 @@
-use std::{
-    collections::HashMap,
-    path::PathBuf,
-    sync::Arc,
-};
+use std::{collections::HashMap, path::PathBuf, sync::Arc};
 
 use anyhow::{anyhow, Result};
 use chrono::{DateTime, Utc};
@@ -12,8 +8,8 @@ use tokio::sync::RwLock;
 use crate::{
     activation::{GenesisConfig, ANTS_PER_ANET},
     block::Block,
-    dex::{self, DexLiquidityResult, DexPool, DexPoolView, DexQuoteView, DexSwapResult},
     db,
+    dex::{self, DexLiquidityResult, DexPool, DexPoolView, DexQuoteView, DexSwapResult},
     transaction::Transaction,
 };
 
@@ -108,7 +104,8 @@ impl NodeState {
         }
 
         let chain_db = db::connect().await?;
-        db::ensure_chain_initialized(chain_db.as_ref(), &genesis.chain_id, genesis.genesis_time).await?;
+        db::ensure_chain_initialized(chain_db.as_ref(), &genesis.chain_id, genesis.genesis_time)
+            .await?;
         let blocks = db::load_chain_blocks(chain_db.as_ref()).await?;
         validate_block_sequence(&blocks)?;
         let mut eligible_miners = accounts
@@ -153,14 +150,16 @@ impl NodeState {
         validators.dedup();
         self.eligible_miners = validators;
         for validator in &self.eligible_miners {
-            self.accounts.entry(validator.clone()).or_insert(AccountState {
-                address: validator.clone(),
-                ants_balance: 0,
-                activated_ants: 0,
-                total_activated_ants: 0,
-                sessions: 0,
-                asset_balances: HashMap::new(),
-            });
+            self.accounts
+                .entry(validator.clone())
+                .or_insert(AccountState {
+                    address: validator.clone(),
+                    ants_balance: 0,
+                    activated_ants: 0,
+                    total_activated_ants: 0,
+                    sessions: 0,
+                    asset_balances: HashMap::new(),
+                });
         }
     }
 
@@ -290,8 +289,13 @@ impl NodeState {
 
     pub fn network_summary(&self) -> NetworkSummary {
         let now = Utc::now();
-        let (current_epoch_start, current_epoch_end) = crate::consensus::current_epoch_window(now, self.epoch_seconds);
-        let accounts_total_ants: u64 = self.accounts.values().map(|account| account.ants_balance).sum();
+        let (current_epoch_start, current_epoch_end) =
+            crate::consensus::current_epoch_window(now, self.epoch_seconds);
+        let accounts_total_ants: u64 = self
+            .accounts
+            .values()
+            .map(|account| account.ants_balance)
+            .sum();
         let chain_activated_ants: u64 = self
             .blocks
             .iter()
@@ -360,10 +364,9 @@ impl NodeState {
             ));
         }
 
-        let recipient = self
-            .accounts
-            .get(&transaction.to)
-            .ok_or_else(|| anyhow!("recipient must complete at least 1000 Web2 sessions before receiving ANET"))?;
+        let recipient = self.accounts.get(&transaction.to).ok_or_else(|| {
+            anyhow!("recipient must complete at least 1000 Web2 sessions before receiving ANET")
+        })?;
 
         if recipient.sessions < crate::activation::MIN_SESSIONS_FOR_ANET {
             return Err(anyhow!(
@@ -474,10 +477,8 @@ impl NodeState {
         debit_asset(account, &symbol, token_amount_units)?;
 
         let fee_bps = dex::validate_fee_bps(fee_bps.unwrap_or(dex::DEFAULT_FEE_BPS))?;
-        let total_lp_units = dex::initial_lp_units(
-            u128::from(anet_amount_ants),
-            u128::from(token_amount_units),
-        )?;
+        let total_lp_units =
+            dex::initial_lp_units(u128::from(anet_amount_ants), u128::from(token_amount_units))?;
 
         let mut lp_positions = HashMap::new();
         lp_positions.insert(provider.clone(), total_lp_units);
@@ -821,7 +822,10 @@ impl NodeState {
     }
 }
 
-pub async fn bootstrap_chain_store(genesis: &GenesisConfig, _chain_path: &std::path::Path) -> Result<()> {
+pub async fn bootstrap_chain_store(
+    genesis: &GenesisConfig,
+    _chain_path: &std::path::Path,
+) -> Result<()> {
     let chain_db = db::connect().await?;
     db::ensure_chain_initialized(chain_db.as_ref(), &genesis.chain_id, genesis.genesis_time).await
 }
@@ -841,7 +845,10 @@ fn validate_block_sequence(blocks: &[Block]) -> Result<()> {
     for (index, block) in blocks.iter().enumerate() {
         block.validate_structure()?;
         if !block.validate_hash()? {
-            return Err(anyhow!("stored block {} failed hash validation", block.block_height));
+            return Err(anyhow!(
+                "stored block {} failed hash validation",
+                block.block_height
+            ));
         }
         if block.block_height != index as u64 {
             return Err(anyhow!(
@@ -884,14 +891,16 @@ fn apply_block(accounts: &mut HashMap<String, AccountState>, block: &Block) -> R
             .ok_or_else(|| anyhow!("sender balance underflow while applying block"))?;
         sender.activated_ants = sender.activated_ants.saturating_sub(debit);
 
-        let recipient = accounts.entry(transaction.to.clone()).or_insert(AccountState {
-            address: transaction.to.clone(),
-            ants_balance: 0,
-            activated_ants: 0,
-            total_activated_ants: 0,
-            sessions: 0,
-            asset_balances: HashMap::new(),
-        });
+        let recipient = accounts
+            .entry(transaction.to.clone())
+            .or_insert(AccountState {
+                address: transaction.to.clone(),
+                ants_balance: 0,
+                activated_ants: 0,
+                total_activated_ants: 0,
+                sessions: 0,
+                asset_balances: HashMap::new(),
+            });
         recipient.ants_balance = recipient
             .ants_balance
             .checked_add(transaction.amount_ants)

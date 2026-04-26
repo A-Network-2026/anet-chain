@@ -97,7 +97,10 @@ impl Block {
 
     pub fn validate_structure(&self) -> Result<()> {
         if self.epoch_end <= self.epoch_start {
-            anyhow::bail!("stored block {} has invalid epoch window", self.block_height);
+            anyhow::bail!(
+                "stored block {} has invalid epoch window",
+                self.block_height
+            );
         }
 
         for transaction in &self.transactions {

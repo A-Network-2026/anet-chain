@@ -1,8 +1,8 @@
 mod activation;
 mod block;
 mod consensus;
-mod dex;
 mod db;
+mod dex;
 mod rpc;
 mod state;
 mod transaction;
@@ -11,11 +11,15 @@ use std::{net::SocketAddr, path::PathBuf, sync::Arc};
 
 use anyhow::{Context, Result};
 use clap::{CommandFactory, Parser};
-use tokio::time::{self, Duration};
 use tokio::sync::RwLock;
+use tokio::time::{self, Duration};
 
 #[derive(Debug, Parser)]
-#[command(author, version, about = "ANET Layer 1 private mainnet node with Genesis Activation")]
+#[command(
+    author,
+    version,
+    about = "ANET Layer 1 private mainnet node with Genesis Activation"
+)]
 struct Cli {
     #[arg(long)]
     init_genesis: bool,
@@ -108,7 +112,10 @@ async fn main() -> Result<()> {
             }
             Err(error) => {
                 node_state.mark_web2_sync_failure(error.to_string());
-                tracing::warn!(?error, "postgres sync unavailable; starting from local activated snapshot");
+                tracing::warn!(
+                    ?error,
+                    "postgres sync unavailable; starting from local activated snapshot"
+                );
             }
         }
 
@@ -146,7 +153,10 @@ async fn main() -> Result<()> {
                                 }
                                 Err(error) => {
                                     state.mark_web2_sync_failure(error.to_string());
-                                    tracing::warn!(?error, "failed to apply periodic Web2 activation sync");
+                                    tracing::warn!(
+                                        ?error,
+                                        "failed to apply periodic Web2 activation sync"
+                                    );
                                 }
                             }
                         }
@@ -190,13 +200,11 @@ fn resolve_epoch_seconds(epoch_seconds: Option<u64>) -> Result<u64> {
 
     match value {
         Some(value) => {
-            let parsed = value
-                .parse::<u64>()
-                .with_context(|| {
-                    format!(
-                        "failed to parse ANET_BLOCK_TIME_SECONDS or ANET_EPOCH_SECONDS value {value}"
-                    )
-                })?;
+            let parsed = value.parse::<u64>().with_context(|| {
+                format!(
+                    "failed to parse ANET_BLOCK_TIME_SECONDS or ANET_EPOCH_SECONDS value {value}"
+                )
+            })?;
             validate_epoch_seconds(parsed)
         }
         None => Ok(consensus::DEFAULT_EPOCH_SECONDS),
@@ -212,7 +220,8 @@ fn validate_epoch_seconds(epoch_seconds: u64) -> Result<u64> {
 }
 
 fn init_tracing() {
-    let filter = std::env::var("RUST_LOG").unwrap_or_else(|_| "info,anet_private_mainnet=info".to_owned());
+    let filter =
+        std::env::var("RUST_LOG").unwrap_or_else(|_| "info,anet_private_mainnet=info".to_owned());
     tracing_subscriber::fmt()
         .with_env_filter(filter)
         .with_target(false)
@@ -252,11 +261,10 @@ fn sync_interval_seconds() -> Result<Option<u64>> {
 }
 
 fn resolve_path(path: Option<PathBuf>, env_key: &str, default: &str) -> PathBuf {
-    path
-        .or_else(|| {
-            std::env::var_os(env_key)
-                .filter(|value| !value.is_empty())
-                .map(PathBuf::from)
-        })
-        .unwrap_or_else(|| PathBuf::from(default))
+    path.or_else(|| {
+        std::env::var_os(env_key)
+            .filter(|value| !value.is_empty())
+            .map(PathBuf::from)
+    })
+    .unwrap_or_else(|| PathBuf::from(default))
 }

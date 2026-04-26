@@ -184,8 +184,8 @@ pub async fn load_genesis_accounts(client: &Client) -> Result<Vec<MiningAccountR
     let capabilities = ledger_capabilities(client).await?;
     let query = build_ledger_query(
         &capabilities,
-                &format!(
-                        r#"
+        &format!(
+            r#"
         SELECT
             wallet_address,
                         effective_sessions AS sessions,
@@ -196,8 +196,8 @@ pub async fn load_genesis_accounts(client: &Client) -> Result<Vec<MiningAccountR
                     AND effective_sessions >= {min_sessions}::bigint
         ORDER BY wallet_address ASC
                 "#,
-                        min_sessions = MIN_SESSIONS_FOR_ANET,
-                ),
+            min_sessions = MIN_SESSIONS_FOR_ANET,
+        ),
     );
 
     let rows = client
@@ -219,8 +219,8 @@ pub async fn load_eligible_validators(client: &Client) -> Result<Vec<String>> {
     let capabilities = ledger_capabilities(client).await?;
     let query = build_ledger_query(
         &capabilities,
-                &format!(
-                        r#"
+        &format!(
+            r#"
         SELECT wallet_address
         FROM ledger
         WHERE wallet_address IS NOT NULL
@@ -230,8 +230,8 @@ pub async fn load_eligible_validators(client: &Client) -> Result<Vec<String>> {
                     AND effective_sessions >= {min_sessions}::bigint
         ORDER BY wallet_address ASC
                 "#,
-                        min_sessions = MIN_SESSIONS_FOR_ANET,
-                ),
+            min_sessions = MIN_SESSIONS_FOR_ANET,
+        ),
     );
 
     let rows = client
@@ -239,7 +239,10 @@ pub async fn load_eligible_validators(client: &Client) -> Result<Vec<String>> {
         .await
         .context("failed to load eligible validators")?;
 
-    Ok(rows.into_iter().map(|row| row.get::<_, String>(0)).collect())
+    Ok(rows
+        .into_iter()
+        .map(|row| row.get::<_, String>(0))
+        .collect())
 }
 
 pub async fn load_web2_account(client: &Client, address: &str) -> Result<Option<Web2AccountRow>> {
@@ -324,7 +327,10 @@ pub async fn load_dashboard_metrics(client: &Client) -> Result<DashboardMetrics>
         .context("failed to load worker dashboard totals")?;
 
     let registered = client
-        .query_one("SELECT COUNT(*)::bigint AS total_registered FROM users", &[])
+        .query_one(
+            "SELECT COUNT(*)::bigint AS total_registered FROM users",
+            &[],
+        )
         .await
         .context("failed to load registered worker account total")?;
 
@@ -425,7 +431,9 @@ pub async fn load_dashboard_metrics(client: &Client) -> Result<DashboardMetrics>
     })
 }
 
-pub async fn load_explorer_community_snapshot(client: &Client) -> Result<ExplorerCommunitySnapshot> {
+pub async fn load_explorer_community_snapshot(
+    client: &Client,
+) -> Result<ExplorerCommunitySnapshot> {
     let country_rows = client
         .query(
             r#"
@@ -740,9 +748,16 @@ async fn ledger_capabilities(client: &Client) -> Result<LedgerCapabilities> {
                 has_is_banned: table_has_column(client, "users", "is_banned").await?,
                 has_is_deleted: table_has_column(client, "users", "is_deleted").await?,
                 has_is_flagged: table_has_column(client, "users", "is_flagged").await?,
-                has_migration_wallet_address: table_has_column(client, "users", "migration_wallet_address").await?,
-                has_ms_is_flagged: table_has_column(client, "mining_sessions", "is_flagged").await?,
-                has_successful_sessions: table_has_column(client, "users", "successful_sessions").await?,
+                has_migration_wallet_address: table_has_column(
+                    client,
+                    "users",
+                    "migration_wallet_address",
+                )
+                .await?,
+                has_ms_is_flagged: table_has_column(client, "mining_sessions", "is_flagged")
+                    .await?,
+                has_successful_sessions: table_has_column(client, "users", "successful_sessions")
+                    .await?,
                 has_total_sessions: table_has_column(client, "users", "total_sessions").await?,
             })
         })
@@ -756,7 +771,8 @@ async fn explorer_schema_capabilities(client: &Client) -> Result<ExplorerSchemaC
         .get_or_try_init(|| async {
             Ok::<ExplorerSchemaCapabilities, anyhow::Error>(ExplorerSchemaCapabilities {
                 has_referral_chat_rooms: table_exists(client, "referral_chat_rooms").await?,
-                has_referral_group_messages: table_exists(client, "referral_group_messages").await?,
+                has_referral_group_messages: table_exists(client, "referral_group_messages")
+                    .await?,
             })
         })
         .await?;
@@ -815,12 +831,15 @@ fn build_ledger_query(capabilities: &LedgerCapabilities, selection_sql: &str) ->
     } else {
         "0::bigint"
     };
-    let stored_ants_balance_expr = match (capabilities.has_ants_balance, capabilities.has_ant_balance) {
-        (true, true) => "GREATEST(COALESCE(u.ants_balance, 0)::bigint, COALESCE(u.ant_balance, 0)::bigint)",
-        (true, false) => "COALESCE(u.ants_balance, 0)::bigint",
-        (false, true) => "COALESCE(u.ant_balance, 0)::bigint",
-        (false, false) => "0::bigint",
-    };
+    let stored_ants_balance_expr =
+        match (capabilities.has_ants_balance, capabilities.has_ant_balance) {
+            (true, true) => {
+                "GREATEST(COALESCE(u.ants_balance, 0)::bigint, COALESCE(u.ant_balance, 0)::bigint)"
+            }
+            (true, false) => "COALESCE(u.ants_balance, 0)::bigint",
+            (false, true) => "COALESCE(u.ant_balance, 0)::bigint",
+            (false, false) => "0::bigint",
+        };
     let is_banned_expr = if capabilities.has_is_banned {
         "COALESCE(u.is_banned, false)"
     } else {
@@ -892,7 +911,8 @@ fn database_connection_string() -> Result<String> {
 
     let host = env::var("DB_HOST").context("DB_HOST is required when DATABASE_URL is not set")?;
     let user = env::var("DB_USER").context("DB_USER is required when DATABASE_URL is not set")?;
-    let password = env::var("DB_PASS").context("DB_PASS is required when DATABASE_URL is not set")?;
+    let password =
+        env::var("DB_PASS").context("DB_PASS is required when DATABASE_URL is not set")?;
     let dbname = env::var("DB_NAME").context("DB_NAME is required when DATABASE_URL is not set")?;
     let port = env::var("DB_PORT").unwrap_or_else(|_| "5432".to_owned());
 
@@ -966,7 +986,10 @@ pub async fn ensure_blockchain_tables(client: &Client) -> Result<()> {
 
 pub async fn get_last_hash(client: &Client) -> Result<Option<String>> {
     let row = client
-        .query_opt("SELECT value FROM meta WHERE key = $1", &[&LAST_HASH_META_KEY])
+        .query_opt(
+            "SELECT value FROM meta WHERE key = $1",
+            &[&LAST_HASH_META_KEY],
+        )
         .await
         .context("failed to read LAST_HASH from meta table")?;
 
@@ -1041,7 +1064,10 @@ pub async fn ensure_chain_initialized(
 
     if let Some(last_hash) = get_last_hash(client).await? {
         let row = client
-            .query_opt("SELECT height FROM blocks WHERE hash = $1 LIMIT 1", &[&last_hash])
+            .query_opt(
+                "SELECT height FROM blocks WHERE hash = $1 LIMIT 1",
+                &[&last_hash],
+            )
             .await
             .context("failed to load latest block metadata")?
             .ok_or_else(|| anyhow!("meta LAST_HASH points to missing block hash {last_hash}"))?;
