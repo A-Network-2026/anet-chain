@@ -1,11 +1,11 @@
 services:
   - type: web
-    name: anet-testnet
+    name: anet-private-mainnet
     env: rust
     plan: starter
     healthCheckPath: /health
     buildCommand: cargo build --release
-    startCommand: ./target/release/anet-testnet --bootstrap --start-node
+    startCommand: ./target/release/anet-private-mainnet --bootstrap --start-node
     disks:
       - name: anet-data
         mountPath: /var/data/anet

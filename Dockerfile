@@ -20,7 +20,7 @@ RUN apt-get update \
     && rm -rf /var/lib/apt/lists/* \
     && useradd --system --create-home --home-dir /app anet
 
-COPY --from=builder /app/target/release/anet-testnet /usr/local/bin/anet-testnet
+COPY --from=builder /app/target/release/anet-private-mainnet /usr/local/bin/anet-private-mainnet
 COPY config ./config
 
 RUN mkdir -p /app/data /var/data/anet/config /var/data/anet/data \
@@ -29,4 +29,4 @@ RUN mkdir -p /app/data /var/data/anet/config /var/data/anet/data \
 ENV PORT=8080
 EXPOSE 8080
 
-CMD ["anet-testnet", "--bootstrap", "--start-node"]
+CMD ["anet-private-mainnet", "--bootstrap", "--start-node"]

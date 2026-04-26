@@ -1,6 +1,7 @@
 mod activation;
 mod block;
 mod consensus;
+mod dex;
 mod db;
 mod rpc;
 mod state;
@@ -14,7 +15,7 @@ use tokio::time::{self, Duration};
 use tokio::sync::RwLock;
 
 #[derive(Debug, Parser)]
-#[command(author, version, about = "ANET Layer 1 TPoW testnet node with Genesis Activation")]
+#[command(author, version, about = "ANET Layer 1 private mainnet node with Genesis Activation")]
 struct Cli {
     #[arg(long)]
     init_genesis: bool,
@@ -211,7 +212,7 @@ fn validate_epoch_seconds(epoch_seconds: u64) -> Result<u64> {
 }
 
 fn init_tracing() {
-    let filter = std::env::var("RUST_LOG").unwrap_or_else(|_| "info,anet_testnet=info".to_owned());
+    let filter = std::env::var("RUST_LOG").unwrap_or_else(|_| "info,anet_private_mainnet=info".to_owned());
     tracing_subscriber::fmt()
         .with_env_filter(filter)
         .with_target(false)

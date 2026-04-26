@@ -1,12 +1,12 @@
-# ANET Layer 1 Testnet
+# ANET Layer 1 Private Mainnet
 
-Rust-based ANET Layer 1 testnet node for A-Network. It performs Genesis Activation from the Web2 Ant Ledger into `config/genesis.json`, keeps ledger accounting in ANTS, displays balances in ANET, runs a fee-only Time-Based Proof-of-Work (TPoW) chain on fast transfer epochs, and can continuously settle newly mined Web2 ANTS into the running testnet.
+Rust-based ANET Layer 1 private-mainnet node for A-Network. It performs Genesis Activation from the Web2 Ant Ledger into `config/genesis.json`, keeps ledger accounting in ANTS, displays balances in ANET, runs a fee-only Time-Based Proof-of-Work (TPoW) chain on fast transfer epochs, and can continuously settle newly mined Web2 ANTS into the running network.
 
 ## Design rules
 
 - `1 completed session = 4,882,812 ANTS`
 - `100,000,000 ANTS = 1 ANET`
-- No new ANET minting exists on this testnet
+- No new ANET minting exists on this private mainnet
 - The Ant Ledger becomes the chain at Genesis Activation
 - Web2 miners still complete 6-hour proof-of-time sessions in the backend
 - Layer 1 transfer blocks can run independently at a much faster cadence
@@ -51,6 +51,45 @@ Use `.env.example` as the template for PostgreSQL and runtime settings.
 - `GET /web2/account/:address`
 - `GET /account/full/:address`
 
+Native DEX API (Layer 1):
+
+- `GET /dex/pools`
+- `GET /dex/pools/:symbol`
+- `POST /dex/assets/mint` (private-mainnet bootstrap; requires `ANET_DEX_ADMIN_KEY`)
+- `POST /dex/pools/create`
+- `POST /dex/pools/add-liquidity`
+- `POST /dex/swap/quote`
+- `POST /dex/swap/execute`
+
+Notes:
+
+- DEX actions are wallet-seed authorized in the same way as transfers.
+- Wallet must have at least `1,000` completed sessions to use DEX routes.
+- DEX pools are native to this Layer 1 node and use ANET (ANTS units) against an additional network asset symbol (example: `USDA`).
+
+Create pool payload example:
+
+```json
+{
+  "provider": "ANET1234567890ABCDEF1234567890ABCDEF1234",
+  "sender_seed": "your 12 word ANET wallet seed phrase",
+  "token_symbol": "USDA",
+  "anet_amount_ants": 500000000,
+  "token_amount_units": 500000,
+  "fee_bps": 30
+}
+```
+
+Swap quote payload example:
+
+```json
+{
+  "token_symbol": "USDA",
+  "amount_in": 10000000,
+  "anet_to_token": true
+}
+```
+
 ## Explorer
 
 - `/explorer` dashboard
@@ -71,7 +110,7 @@ Example transaction payload:
 }
 ```
 
-The current testnet keeps compatibility with the existing Web2 ANET wallet model, so transfer authorization is seed-based for now. Do not reuse production seeds in public demos. The long-term next step is a proper public-key signature migration.
+The current private mainnet keeps compatibility with the existing Web2 ANET wallet model, so transfer authorization is seed-based for now. The long-term next step is a proper public-key signature migration.
 
 ## GitHub fork + Render quick start
 
@@ -80,7 +119,7 @@ If you want to run this from your fork of `https://github.com/A-Network-2026/ane
 1. Fork the repository into your own GitHub account.
 2. In the fork settings, keep the default branch as `main`.
 3. In Render, create a new `Web Service` from that forked repository.
-4. Set the Root Directory to `A Network/anet-testnet` if Render asks for a subdirectory.
+4. Set the Root Directory to `A Network/anet-private-mainnet` if Render asks for a subdirectory.
 5. Render can use the included `render.yaml`, or you can enter the same values manually.
 
 Manual Render values:
@@ -88,7 +127,7 @@ Manual Render values:
 ```text
 Environment: Rust
 Build Command: cargo build --release
-Start Command: ./target/release/anet-testnet --bootstrap --start-node
+Start Command: ./target/release/anet-private-mainnet --bootstrap --start-node
 Health Check Path: /health
 ```
 
@@ -105,6 +144,7 @@ ANET_EXPLORER_DASHBOARD_CACHE_MS=5000
 ANET_EXPLORER_DASHBOARD_SOFT_TIMEOUT_MS=1500
 ANET_EXPLORER_DASHBOARD_BACKOFF_MS=10000
 ANET_EXPLORER_ROOM_BOT_GUARD=true
+ANET_DEX_ADMIN_KEY=replace-with-long-random-secret
 ANET_GENESIS_PATH=/var/data/anet/config/genesis.json
 ANET_CHAIN_PATH=/var/data/anet/data/chain.json
 ```
@@ -144,20 +184,20 @@ The included `render.yaml` builds the Rust service, starts it with `--bootstrap 
 Build the container:
 
 ```bash
-docker build -t anet-testnet .
+docker build -t anet-private-mainnet .
 ```
 
 Run the node with PostgreSQL settings:
 
 ```bash
-docker run --rm -p 8080:8080 --env-file .env anet-testnet
+docker run --rm -p 8080:8080 --env-file .env anet-private-mainnet
 ```
 
 The container starts the node with `--bootstrap --start-node` and persists chain data under `/app/data` inside the container.
 
 ## CI
 
-GitHub Actions workflow `.github/workflows/anet-testnet-ci.yml` runs on testnet changes and performs:
+GitHub Actions workflow `.github/workflows/anet-private-mainnet-ci.yml` runs on private-mainnet changes and performs:
 
 - `cargo fmt --check`
 - `cargo clippy -D warnings`
@@ -167,16 +207,16 @@ GitHub Actions workflow `.github/workflows/anet-testnet-ci.yml` runs on testnet 
 
 ## Releases and GHCR
 
-GitHub Actions workflow `.github/workflows/anet-testnet-release.yml` publishes deployable outputs:
+GitHub Actions workflow `.github/workflows/anet-private-mainnet-release.yml` publishes deployable outputs:
 
-- on `main`, it builds and pushes the container image to `ghcr.io/<owner>/anet-testnet`
-- on version tags like `v1.0.0`, it also publishes `anet-testnet-linux-amd64.tar.gz` as a GitHub release asset
+- on `main`, it builds and pushes the container image to `ghcr.io/<owner>/anet-private-mainnet`
+- on version tags like `v1.0.0`, it also publishes `anet-private-mainnet-linux-amd64.tar.gz` as a GitHub release asset
 - every release workflow run uploads the bundled binary plus config as a workflow artifact
 
 Pull the published container image:
 
 ```bash
-docker pull ghcr.io/<owner>/anet-testnet:latest
+docker pull ghcr.io/<owner>/anet-private-mainnet:latest
 ```
 
 ## Production notes

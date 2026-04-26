@@ -6,7 +6,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::db;
 
-pub const CHAIN_ID: &str = "anet-testnet-1";
+pub const CHAIN_ID: &str = "anet-private-mainnet-1";
 pub const ANTS_PER_SESSION: u64 = 4_882_812;
 pub const ANTS_PER_ANET: u64 = 100_000_000;
 pub const MIN_SESSIONS_FOR_ANET: u64 = 1_000;

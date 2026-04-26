@@ -156,6 +156,56 @@ struct BlocksQuery {
     limit: Option<usize>,
 }
 
+#[derive(Debug, Deserialize)]
+struct DexMintAssetRequest {
+    address: String,
+    token_symbol: String,
+    amount: u64,
+    admin_key: String,
+}
+
+#[derive(Debug, Serialize)]
+struct DexMintAssetResponse {
+    address: String,
+    token_symbol: String,
+    balance: u64,
+}
+
+#[derive(Debug, Deserialize)]
+struct DexCreatePoolRequest {
+    provider: String,
+    sender_seed: String,
+    token_symbol: String,
+    anet_amount_ants: u64,
+    token_amount_units: u64,
+    fee_bps: Option<u16>,
+}
+
+#[derive(Debug, Deserialize)]
+struct DexAddLiquidityRequest {
+    provider: String,
+    sender_seed: String,
+    token_symbol: String,
+    anet_amount_ants: u64,
+    token_amount_units: u64,
+}
+
+#[derive(Debug, Deserialize)]
+struct DexSwapQuoteRequest {
+    token_symbol: String,
+    amount_in: u64,
+    anet_to_token: bool,
+}
+
+#[derive(Debug, Deserialize)]
+struct DexSwapExecuteRequest {
+    trader: String,
+    sender_seed: String,
+    token_symbol: String,
+    amount_in: u64,
+    anet_to_token: bool,
+}
+
 pub async fn run_server(state: SharedState, bind_addr: SocketAddr) -> Result<()> {
     let context = RpcContext { state };
     let cors = CorsLayer::new()
@@ -174,6 +224,13 @@ pub async fn run_server(state: SharedState, bind_addr: SocketAddr) -> Result<()>
         .route("/accounts/:address", get(get_account))
         .route("/transactions", post(post_transaction))
         .route("/transaction", post(post_transaction))
+        .route("/dex/pools", get(get_dex_pools))
+        .route("/dex/pools/:symbol", get(get_dex_pool))
+        .route("/dex/assets/mint", post(post_dex_mint_asset))
+        .route("/dex/pools/create", post(post_dex_create_pool))
+        .route("/dex/pools/add-liquidity", post(post_dex_add_liquidity))
+        .route("/dex/swap/quote", post(post_dex_swap_quote))
+        .route("/dex/swap/execute", post(post_dex_swap_execute))
         .route("/web2/account/:address", get(get_web2_account))
         .route("/account/full/:address", get(get_full_account))
         .route("/stats/investor", get(get_investor_metrics))
@@ -468,6 +525,189 @@ async fn post_transaction(
             status: "queued",
         }),
     ))
+}
+
+async fn get_dex_pools(
+    headers: HeaderMap,
+    AxumState(context): AxumState<RpcContext>,
+) -> impl IntoResponse {
+    if request_prefers_html(&headers) {
+        return Redirect::to("/explorer/api").into_response();
+    }
+
+    let state = context.state.read().await;
+    Json(state.dex_pool_list()).into_response()
+}
+
+async fn get_dex_pool(
+    headers: HeaderMap,
+    Path(symbol): Path<String>,
+    AxumState(context): AxumState<RpcContext>,
+) -> Result<impl IntoResponse, (StatusCode, Json<ApiError>)> {
+    if request_prefers_html(&headers) {
+        return Ok(Redirect::to("/explorer/api").into_response());
+    }
+
+    let state = context.state.read().await;
+    let pool = state
+        .dex_pool_view(&symbol)
+        .map_err(bad_request)?
+        .ok_or_else(|| not_found(format!("pool for {symbol} not found")))?;
+    Ok(Json(pool).into_response())
+}
+
+async fn post_dex_mint_asset(
+    headers: HeaderMap,
+    AxumState(context): AxumState<RpcContext>,
+    Json(request): Json<DexMintAssetRequest>,
+) -> Result<(StatusCode, Json<DexMintAssetResponse>), (StatusCode, Json<ApiError>)> {
+    if request_prefers_html(&headers) {
+        return Err(bad_request(anyhow::anyhow!("HTML requests are not supported for this endpoint")));
+    }
+
+    let expected_key = std::env::var("ANET_DEX_ADMIN_KEY").unwrap_or_default();
+    if expected_key.is_empty() {
+        return Err(service_unavailable(
+            "ANET_DEX_ADMIN_KEY is not configured".to_owned(),
+        ));
+    }
+    if request.admin_key.trim() != expected_key {
+        return Err(unauthorized("invalid admin key".to_owned()));
+    }
+
+    let normalized_address = request.address.trim().to_uppercase();
+    let mut state = context.state.write().await;
+    let balance = state
+        .dex_mint_test_asset(&normalized_address, &request.token_symbol, request.amount)
+        .map_err(bad_request)?;
+
+    Ok((
+        StatusCode::OK,
+        Json(DexMintAssetResponse {
+            address: normalized_address,
+            token_symbol: request.token_symbol.trim().to_ascii_uppercase(),
+            balance,
+        }),
+    ))
+}
+
+async fn post_dex_create_pool(
+    headers: HeaderMap,
+    AxumState(context): AxumState<RpcContext>,
+    Json(request): Json<DexCreatePoolRequest>,
+) -> Result<impl IntoResponse, (StatusCode, Json<ApiError>)> {
+    if explorer_auth_required() {
+        let wallet = authenticated_wallet_from_headers(&headers)
+            .ok_or_else(|| unauthorized("wallet login is required".to_owned()))?;
+        if request.provider.trim().to_uppercase() != wallet {
+            return Err(unauthorized(
+                "provider wallet must match authenticated wallet session".to_owned(),
+            ));
+        }
+    }
+
+    if !wallet_seed_matches(&request.provider, &request.sender_seed) {
+        return Err(unauthorized(
+            "sender seed does not match provider wallet".to_owned(),
+        ));
+    }
+
+    let mut state = context.state.write().await;
+    let result = state
+        .dex_create_pool(
+            &request.provider,
+            &request.token_symbol,
+            request.anet_amount_ants,
+            request.token_amount_units,
+            request.fee_bps,
+        )
+        .map_err(bad_request)?;
+
+    Ok((StatusCode::CREATED, Json(result)).into_response())
+}
+
+async fn post_dex_add_liquidity(
+    headers: HeaderMap,
+    AxumState(context): AxumState<RpcContext>,
+    Json(request): Json<DexAddLiquidityRequest>,
+) -> Result<impl IntoResponse, (StatusCode, Json<ApiError>)> {
+    if explorer_auth_required() {
+        let wallet = authenticated_wallet_from_headers(&headers)
+            .ok_or_else(|| unauthorized("wallet login is required".to_owned()))?;
+        if request.provider.trim().to_uppercase() != wallet {
+            return Err(unauthorized(
+                "provider wallet must match authenticated wallet session".to_owned(),
+            ));
+        }
+    }
+
+    if !wallet_seed_matches(&request.provider, &request.sender_seed) {
+        return Err(unauthorized(
+            "sender seed does not match provider wallet".to_owned(),
+        ));
+    }
+
+    let mut state = context.state.write().await;
+    let result = state
+        .dex_add_liquidity(
+            &request.provider,
+            &request.token_symbol,
+            request.anet_amount_ants,
+            request.token_amount_units,
+        )
+        .map_err(bad_request)?;
+
+    Ok((StatusCode::OK, Json(result)).into_response())
+}
+
+async fn post_dex_swap_quote(
+    AxumState(context): AxumState<RpcContext>,
+    Json(request): Json<DexSwapQuoteRequest>,
+) -> Result<impl IntoResponse, (StatusCode, Json<ApiError>)> {
+    let state = context.state.read().await;
+    let quote = state
+        .dex_quote(
+            &request.token_symbol,
+            request.amount_in,
+            request.anet_to_token,
+        )
+        .map_err(bad_request)?;
+
+    Ok((StatusCode::OK, Json(quote)).into_response())
+}
+
+async fn post_dex_swap_execute(
+    headers: HeaderMap,
+    AxumState(context): AxumState<RpcContext>,
+    Json(request): Json<DexSwapExecuteRequest>,
+) -> Result<impl IntoResponse, (StatusCode, Json<ApiError>)> {
+    if explorer_auth_required() {
+        let wallet = authenticated_wallet_from_headers(&headers)
+            .ok_or_else(|| unauthorized("wallet login is required".to_owned()))?;
+        if request.trader.trim().to_uppercase() != wallet {
+            return Err(unauthorized(
+                "trader wallet must match authenticated wallet session".to_owned(),
+            ));
+        }
+    }
+
+    if !wallet_seed_matches(&request.trader, &request.sender_seed) {
+        return Err(unauthorized(
+            "sender seed does not match trader wallet".to_owned(),
+        ));
+    }
+
+    let mut state = context.state.write().await;
+    let result = state
+        .dex_swap(
+            &request.trader,
+            &request.token_symbol,
+            request.amount_in,
+            request.anet_to_token,
+        )
+        .map_err(bad_request)?;
+
+    Ok((StatusCode::OK, Json(result)).into_response())
 }
 
 async fn get_web2_account(
@@ -1288,7 +1528,7 @@ async fn explorer_dashboard(
     let transfer_panel_html = format!(
         r#"
 <section class="card section-surface">
-    <div class="section-head"><div><p class="eyebrow">Worker Transfer</p><h2>Transfer</h2></div><span class="muted">Submit a testnet transfer to the mempool for inclusion in the next fast transfer block. This form uses ANET for user input, while the chain stores exact values in ANTS where 100,000,000 ANTS = 1 ANET.</span></div>
+    <div class="section-head"><div><p class="eyebrow">Worker Transfer</p><h2>Transfer</h2></div><span class="muted">Submit a private-mainnet transfer to the mempool for inclusion in the next fast transfer block. This form uses ANET for user input, while the chain stores exact values in ANTS where 100,000,000 ANTS = 1 ANET.</span></div>
     <div class="details details-strong" style="margin-bottom: 18px;">
         <div><span>Input Unit</span><strong class="mono">ANET</strong></div>
         <div><span>Chain Unit</span><strong class="mono">ANTS</strong></div>
@@ -3184,8 +3424,8 @@ fn layout(title: &str, body: &str) -> String {
             <div class=\"sidebar-section\">
                 <p class=\"sidebar-label\">Overview</p>
                 <div class=\"sidebar-note\">
-                    <strong>ANET Layer 1</strong>
-                    This explorer tracks the Ant Ledger in real time, including worker balances, block formation, validator readiness, and ANT-denominated transaction fees.
+                    <strong>ANET Layer 1 Private Mainnet</strong>
+                    This explorer tracks the private-mainnet Ant Ledger in real time, including worker balances, block formation, validator readiness, and ANT-denominated transaction fees.
                 </div>
             </div>
         </aside>

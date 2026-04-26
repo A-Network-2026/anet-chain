@@ -37,7 +37,7 @@ impl TransactionRequest {
 
         if sender_seed.is_empty() {
             return Err(anyhow!(
-                "sender seed is required for testnet transaction authorization"
+                "sender seed is required for private mainnet transaction authorization"
             ));
         }
 

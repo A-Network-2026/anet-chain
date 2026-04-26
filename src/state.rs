@@ -12,6 +12,7 @@ use tokio::sync::RwLock;
 use crate::{
     activation::{GenesisConfig, ANTS_PER_ANET},
     block::Block,
+    dex::{self, DexLiquidityResult, DexPool, DexPoolView, DexQuoteView, DexSwapResult},
     db,
     transaction::Transaction,
 };
@@ -28,6 +29,7 @@ pub struct AccountState {
     pub activated_ants: u64,
     pub total_activated_ants: u64,
     pub sessions: u64,
+    pub asset_balances: HashMap<String, u64>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -75,6 +77,7 @@ pub struct NodeState {
     pub blocks: Vec<Block>,
     pub chain_db: Arc<tokio_postgres::Client>,
     pub pending_activated_supply_ants: u64,
+    pub dex_pools: HashMap<String, DexPool>,
     pub genesis_path: PathBuf,
     pub epoch_seconds: u64,
     pub last_web2_sync_at: Option<DateTime<Utc>>,
@@ -99,6 +102,7 @@ impl NodeState {
                     activated_ants: account.ants_balance,
                     total_activated_ants,
                     sessions: account.sessions,
+                    asset_balances: HashMap::new(),
                 },
             );
         }
@@ -126,6 +130,7 @@ impl NodeState {
             blocks,
             chain_db,
             pending_activated_supply_ants: 0,
+            dex_pools: HashMap::new(),
             genesis_path,
             epoch_seconds,
             last_web2_sync_at: None,
@@ -154,6 +159,7 @@ impl NodeState {
                 activated_ants: 0,
                 total_activated_ants: 0,
                 sessions: 0,
+                asset_balances: HashMap::new(),
             });
         }
     }
@@ -180,6 +186,7 @@ impl NodeState {
                     activated_ants: 0,
                     total_activated_ants: 0,
                     sessions: 0,
+                    asset_balances: HashMap::new(),
                 });
 
             if activated.sessions > entry.sessions {
@@ -249,10 +256,6 @@ impl NodeState {
             accounts_updated,
             credited_ants,
         })
-    }
-
-    pub fn last_epoch_start(&self) -> Option<DateTime<Utc>> {
-        self.blocks.last().map(|block| block.epoch_start)
     }
 
     pub fn all_blocks(&self) -> Vec<Block> {
@@ -352,7 +355,7 @@ impl NodeState {
 
         if sender.sessions < crate::activation::MIN_SESSIONS_FOR_ANET {
             return Err(anyhow!(
-                "sender must complete at least {} Web2 sessions before transferring ANET",
+                "sender must complete at least {} Web2 sessions before spending mined ANTS/ANET or sending P2P",
                 crate::activation::MIN_SESSIONS_FOR_ANET
             ));
         }
@@ -364,7 +367,7 @@ impl NodeState {
 
         if recipient.sessions < crate::activation::MIN_SESSIONS_FOR_ANET {
             return Err(anyhow!(
-                "recipient must complete at least {} Web2 sessions before receiving ANET",
+                "recipient must complete at least {} Web2 sessions before participating in P2P ANET transfers",
                 crate::activation::MIN_SESSIONS_FOR_ANET
             ));
         }
@@ -403,6 +406,338 @@ impl NodeState {
 
     pub fn has_pending_block_work(&self) -> bool {
         !self.mempool.is_empty() || self.pending_activated_supply_ants > 0
+    }
+
+    pub fn dex_pool_list(&self) -> Vec<DexPoolView> {
+        let mut pools = self
+            .dex_pools
+            .values()
+            .map(DexPool::view)
+            .collect::<Vec<_>>();
+        pools.sort_by(|left, right| left.pair_id.cmp(&right.pair_id));
+        pools
+    }
+
+    pub fn dex_pool_view(&self, token_symbol: &str) -> Result<Option<DexPoolView>> {
+        let key = dex::pool_key(token_symbol)?;
+        Ok(self.dex_pools.get(&key).map(DexPool::view))
+    }
+
+    pub fn dex_mint_test_asset(
+        &mut self,
+        address: &str,
+        token_symbol: &str,
+        amount: u64,
+    ) -> Result<u64> {
+        if amount == 0 {
+            return Err(anyhow!("mint amount must be greater than zero"));
+        }
+
+        let symbol = dex::normalize_token_symbol(token_symbol)?;
+        let account = self
+            .accounts
+            .get_mut(&address.trim().to_uppercase())
+            .ok_or_else(|| anyhow!("account not found"))?;
+
+        let new_balance = account
+            .asset_balances
+            .get(&symbol)
+            .copied()
+            .unwrap_or(0)
+            .checked_add(amount)
+            .ok_or_else(|| anyhow!("asset balance overflowed"))?;
+        account.asset_balances.insert(symbol, new_balance);
+        Ok(new_balance)
+    }
+
+    pub fn dex_create_pool(
+        &mut self,
+        provider: &str,
+        token_symbol: &str,
+        anet_amount_ants: u64,
+        token_amount_units: u64,
+        fee_bps: Option<u16>,
+    ) -> Result<DexLiquidityResult> {
+        let provider = provider.trim().to_uppercase();
+        let symbol = dex::normalize_token_symbol(token_symbol)?;
+        let pair_id = dex::pool_key(&symbol)?;
+
+        if self.dex_pools.contains_key(&pair_id) {
+            return Err(anyhow!("pool already exists"));
+        }
+        if anet_amount_ants == 0 || token_amount_units == 0 {
+            return Err(anyhow!("initial liquidity must be greater than zero"));
+        }
+
+        let account = self.ensure_eligible_account_mut(&provider)?;
+        debit_anet(account, anet_amount_ants)?;
+        debit_asset(account, &symbol, token_amount_units)?;
+
+        let fee_bps = dex::validate_fee_bps(fee_bps.unwrap_or(dex::DEFAULT_FEE_BPS))?;
+        let total_lp_units = dex::initial_lp_units(
+            u128::from(anet_amount_ants),
+            u128::from(token_amount_units),
+        )?;
+
+        let mut lp_positions = HashMap::new();
+        lp_positions.insert(provider.clone(), total_lp_units);
+
+        let pool = DexPool {
+            pair_id: pair_id.clone(),
+            token_symbol: symbol,
+            anet_reserve_ants: u128::from(anet_amount_ants),
+            token_reserve_units: u128::from(token_amount_units),
+            total_lp_units,
+            fee_bps,
+            lp_positions,
+            updated_at: Utc::now(),
+        };
+
+        self.dex_pools.insert(pair_id.clone(), pool);
+
+        Ok(DexLiquidityResult {
+            pair_id,
+            provider,
+            lp_minted: total_lp_units.to_string(),
+            total_lp_units: total_lp_units.to_string(),
+        })
+    }
+
+    pub fn dex_add_liquidity(
+        &mut self,
+        provider: &str,
+        token_symbol: &str,
+        anet_amount_ants: u64,
+        token_amount_units: u64,
+    ) -> Result<DexLiquidityResult> {
+        let provider = provider.trim().to_uppercase();
+        let pair_id = dex::pool_key(token_symbol)?;
+        if anet_amount_ants == 0 || token_amount_units == 0 {
+            return Err(anyhow!("liquidity amounts must be greater than zero"));
+        }
+
+        let (pool_token_symbol, pool_anet_reserve, pool_token_reserve, pool_total_lp) = {
+            let pool = self
+                .dex_pools
+                .get(&pair_id)
+                .ok_or_else(|| anyhow!("pool not found"))?;
+            (
+                pool.token_symbol.clone(),
+                pool.anet_reserve_ants,
+                pool.token_reserve_units,
+                pool.total_lp_units,
+            )
+        };
+
+        let required_token = u128::from(anet_amount_ants)
+            .checked_mul(pool_token_reserve)
+            .ok_or_else(|| anyhow!("required token overflowed"))?
+            / pool_anet_reserve;
+        let provided_token = u128::from(token_amount_units);
+        let drift = required_token.abs_diff(provided_token);
+        if drift > 1 {
+            return Err(anyhow!(
+                "liquidity ratio mismatch: expected roughly {required_token} {}, got {provided_token}",
+                pool_token_symbol
+            ));
+        }
+
+        let minted_lp = u128::from(anet_amount_ants)
+            .checked_mul(pool_total_lp)
+            .ok_or_else(|| anyhow!("LP mint overflowed"))?
+            / pool_anet_reserve;
+        if minted_lp == 0 {
+            return Err(anyhow!("liquidity contribution is too small"));
+        }
+
+        {
+            let account = self.ensure_eligible_account_mut(&provider)?;
+            debit_anet(account, anet_amount_ants)?;
+            debit_asset(account, &pool_token_symbol, token_amount_units)?;
+        }
+
+        let pool = self
+            .dex_pools
+            .get_mut(&pair_id)
+            .ok_or_else(|| anyhow!("pool not found"))?;
+
+        pool.anet_reserve_ants = pool
+            .anet_reserve_ants
+            .checked_add(u128::from(anet_amount_ants))
+            .ok_or_else(|| anyhow!("pool ANET reserve overflowed"))?;
+        pool.token_reserve_units = pool
+            .token_reserve_units
+            .checked_add(u128::from(token_amount_units))
+            .ok_or_else(|| anyhow!("pool token reserve overflowed"))?;
+        pool.total_lp_units = pool
+            .total_lp_units
+            .checked_add(minted_lp)
+            .ok_or_else(|| anyhow!("pool LP overflowed"))?;
+        *pool.lp_positions.entry(provider.clone()).or_insert(0) += minted_lp;
+        pool.updated_at = Utc::now();
+
+        Ok(DexLiquidityResult {
+            pair_id,
+            provider,
+            lp_minted: minted_lp.to_string(),
+            total_lp_units: pool.total_lp_units.to_string(),
+        })
+    }
+
+    pub fn dex_quote(
+        &self,
+        token_symbol: &str,
+        amount_in: u64,
+        anet_to_token: bool,
+    ) -> Result<DexQuoteView> {
+        let pair_id = dex::pool_key(token_symbol)?;
+        let pool = self
+            .dex_pools
+            .get(&pair_id)
+            .ok_or_else(|| anyhow!("pool not found"))?;
+
+        let (reserve_in, reserve_out, direction) = if anet_to_token {
+            (
+                pool.anet_reserve_ants,
+                pool.token_reserve_units,
+                format!("ANET->{}", pool.token_symbol),
+            )
+        } else {
+            (
+                pool.token_reserve_units,
+                pool.anet_reserve_ants,
+                format!("{}->ANET", pool.token_symbol),
+            )
+        };
+
+        let (amount_out, fee_paid, price_impact_bps) =
+            dex::quote_amount_out(reserve_in, reserve_out, u128::from(amount_in), pool.fee_bps)?;
+        let min_out_1pct_slippage = amount_out
+            .checked_mul(99)
+            .ok_or_else(|| anyhow!("slippage math overflowed"))?
+            / 100;
+
+        Ok(DexQuoteView {
+            pair_id,
+            direction,
+            amount_in: amount_in.to_string(),
+            amount_out: amount_out.to_string(),
+            fee_paid: fee_paid.to_string(),
+            min_out_1pct_slippage: min_out_1pct_slippage.to_string(),
+            price_impact_bps,
+        })
+    }
+
+    pub fn dex_swap(
+        &mut self,
+        trader: &str,
+        token_symbol: &str,
+        amount_in: u64,
+        anet_to_token: bool,
+    ) -> Result<DexSwapResult> {
+        let trader = trader.trim().to_uppercase();
+        let pair_id = dex::pool_key(token_symbol)?;
+        if amount_in == 0 {
+            return Err(anyhow!("swap amount must be greater than zero"));
+        }
+
+        let (pool_token_symbol, pool_fee_bps, reserve_in, reserve_out, direction) = {
+            let pool = self
+                .dex_pools
+                .get(&pair_id)
+                .ok_or_else(|| anyhow!("pool not found"))?;
+            let (reserve_in, reserve_out, direction) = if anet_to_token {
+                (
+                    pool.anet_reserve_ants,
+                    pool.token_reserve_units,
+                    format!("ANET->{}", pool.token_symbol),
+                )
+            } else {
+                (
+                    pool.token_reserve_units,
+                    pool.anet_reserve_ants,
+                    format!("{}->ANET", pool.token_symbol),
+                )
+            };
+            (
+                pool.token_symbol.clone(),
+                pool.fee_bps,
+                reserve_in,
+                reserve_out,
+                direction,
+            )
+        };
+
+        let (amount_out, fee_paid, _) =
+            dex::quote_amount_out(reserve_in, reserve_out, u128::from(amount_in), pool_fee_bps)?;
+
+        {
+            let account = self.ensure_eligible_account_mut(&trader)?;
+            if anet_to_token {
+                debit_anet(account, amount_in)?;
+                credit_asset(
+                    account,
+                    &pool_token_symbol,
+                    u64::try_from(amount_out).map_err(|_| anyhow!("swap output overflowed"))?,
+                )?;
+            } else {
+                debit_asset(account, &pool_token_symbol, amount_in)?;
+                credit_anet(
+                    account,
+                    u64::try_from(amount_out).map_err(|_| anyhow!("swap output overflowed"))?,
+                )?;
+            }
+        }
+
+        let pool = self
+            .dex_pools
+            .get_mut(&pair_id)
+            .ok_or_else(|| anyhow!("pool not found"))?;
+
+        if anet_to_token {
+            pool.anet_reserve_ants = pool
+                .anet_reserve_ants
+                .checked_add(u128::from(amount_in))
+                .ok_or_else(|| anyhow!("pool reserve overflowed"))?;
+            pool.token_reserve_units = pool
+                .token_reserve_units
+                .checked_sub(amount_out)
+                .ok_or_else(|| anyhow!("pool token reserve underflowed"))?;
+        } else {
+            pool.token_reserve_units = pool
+                .token_reserve_units
+                .checked_add(u128::from(amount_in))
+                .ok_or_else(|| anyhow!("pool reserve overflowed"))?;
+            pool.anet_reserve_ants = pool
+                .anet_reserve_ants
+                .checked_sub(amount_out)
+                .ok_or_else(|| anyhow!("pool ANET reserve underflowed"))?;
+        }
+
+        pool.updated_at = Utc::now();
+
+        Ok(DexSwapResult {
+            pair_id,
+            trader,
+            direction,
+            amount_in: amount_in.to_string(),
+            amount_out: amount_out.to_string(),
+            fee_paid: fee_paid.to_string(),
+        })
+    }
+
+    fn ensure_eligible_account_mut(&mut self, address: &str) -> Result<&mut AccountState> {
+        let account = self
+            .accounts
+            .get_mut(address)
+            .ok_or_else(|| anyhow!("account not found"))?;
+        if account.sessions < crate::activation::MIN_SESSIONS_FOR_ANET {
+            return Err(anyhow!(
+                "wallet must complete at least {} sessions before spending mined ANTS/ANET on native DEX",
+                crate::activation::MIN_SESSIONS_FOR_ANET
+            ));
+        }
+        Ok(account)
     }
 
     pub fn has_block_in_epoch(&self, epoch_start: DateTime<Utc>) -> bool {
@@ -459,11 +794,6 @@ impl NodeState {
         );
 
         Ok(block)
-    }
-
-    pub fn persist(&self) -> Result<()> {
-        // PostgreSQL writes are committed per statement in db::store_block_and_update_tip.
-        Ok(())
     }
 
     fn persist_genesis_snapshot(&self) -> Result<()> {
@@ -560,6 +890,7 @@ fn apply_block(accounts: &mut HashMap<String, AccountState>, block: &Block) -> R
             activated_ants: 0,
             total_activated_ants: 0,
             sessions: 0,
+            asset_balances: HashMap::new(),
         });
         recipient.ants_balance = recipient
             .ants_balance
@@ -584,6 +915,7 @@ fn distribute_fees(accounts: &mut HashMap<String, AccountState>, block: &Block) 
                 activated_ants: 0,
                 total_activated_ants: 0,
                 sessions: 0,
+                asset_balances: HashMap::new(),
             });
         reserve.ants_balance = reserve
             .ants_balance
@@ -600,6 +932,7 @@ fn distribute_fees(accounts: &mut HashMap<String, AccountState>, block: &Block) 
             activated_ants: 0,
             total_activated_ants: 0,
             sessions: 0,
+            asset_balances: HashMap::new(),
         });
         account.ants_balance = account
             .ants_balance
@@ -616,6 +949,7 @@ fn distribute_fees(accounts: &mut HashMap<String, AccountState>, block: &Block) 
                 activated_ants: 0,
                 total_activated_ants: 0,
                 sessions: 0,
+                asset_balances: HashMap::new(),
             });
         reserve.ants_balance = reserve
             .ants_balance
@@ -630,4 +964,42 @@ pub fn format_anet_fixed(ants: u64) -> String {
     let whole = ants / ANTS_PER_ANET;
     let fractional = ants % ANTS_PER_ANET;
     format!("{whole}.{fractional:08}")
+}
+
+fn debit_anet(account: &mut AccountState, amount: u64) -> Result<()> {
+    account.ants_balance = account
+        .ants_balance
+        .checked_sub(amount)
+        .ok_or_else(|| anyhow!("insufficient ANET balance"))?;
+    account.activated_ants = account.activated_ants.saturating_sub(amount);
+    Ok(())
+}
+
+fn credit_anet(account: &mut AccountState, amount: u64) -> Result<()> {
+    account.ants_balance = account
+        .ants_balance
+        .checked_add(amount)
+        .ok_or_else(|| anyhow!("ANET balance overflowed"))?;
+    Ok(())
+}
+
+fn debit_asset(account: &mut AccountState, symbol: &str, amount: u64) -> Result<()> {
+    let balance = account.asset_balances.get(symbol).copied().unwrap_or(0);
+    if balance < amount {
+        return Err(anyhow!("insufficient {symbol} balance"));
+    }
+    let next = balance
+        .checked_sub(amount)
+        .ok_or_else(|| anyhow!("asset balance underflowed"))?;
+    account.asset_balances.insert(symbol.to_owned(), next);
+    Ok(())
+}
+
+fn credit_asset(account: &mut AccountState, symbol: &str, amount: u64) -> Result<()> {
+    let balance = account.asset_balances.get(symbol).copied().unwrap_or(0);
+    let next = balance
+        .checked_add(amount)
+        .ok_or_else(|| anyhow!("asset balance overflowed"))?;
+    account.asset_balances.insert(symbol.to_owned(), next);
+    Ok(())
 }
