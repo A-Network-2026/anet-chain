@@ -48,6 +48,12 @@ struct CachedNetworkStatsSnapshot {
 }
 
 #[derive(Clone)]
+struct CachedExplorerCommunitySnapshot {
+    snapshot: db::ExplorerCommunitySnapshot,
+    cached_at: Instant,
+}
+
+#[derive(Clone)]
 struct CachedValue<T> {
     value: T,
     cached_at: Instant,
@@ -56,6 +62,7 @@ struct CachedValue<T> {
 static DASHBOARD_METRICS_CACHE: OnceLock<RwLock<Option<CachedDashboardMetrics>>> = OnceLock::new();
 static DASHBOARD_METRICS_BACKOFF_UNTIL: OnceLock<RwLock<Option<Instant>>> = OnceLock::new();
 static NETWORK_STATS_SNAPSHOT_CACHE: OnceLock<RwLock<Option<CachedNetworkStatsSnapshot>>> = OnceLock::new();
+static EXPLORER_COMMUNITY_SNAPSHOT_CACHE: OnceLock<RwLock<Option<CachedExplorerCommunitySnapshot>>> = OnceLock::new();
 static TERRITORY_COLONY_USAGE_CACHE: OnceLock<RwLock<HashMap<String, CachedValue<Vec<db::ColonyGroupUsageRow>>>>> = OnceLock::new();
 static TERRITORY_ROOM_PROFILES_CACHE: OnceLock<RwLock<HashMap<String, CachedValue<Vec<db::ColonyRoomProfileRow>>>>> = OnceLock::new();
 static COLONY_ROOM_PROFILES_CACHE: OnceLock<RwLock<HashMap<String, CachedValue<Vec<db::ColonyRoomProfileRow>>>>> = OnceLock::new();
@@ -464,15 +471,20 @@ async fn explorer_dashboard(
 
     let transfer_only = query.view.as_deref() == Some("transfer");
 
-    let (dashboard_metrics, fallback_network_stats) = if transfer_only {
-        (None, None)
+    let (dashboard_metrics, fallback_network_stats, fallback_community_snapshot) = if transfer_only {
+        (None, None, None)
     } else {
         let (metrics, snapshot) = tokio::join!(
             try_load_dashboard_metrics_fast(),
             try_load_network_stats_snapshot_fast()
         );
         let snapshot = if metrics.is_some() { None } else { snapshot };
-        (metrics, snapshot)
+        let community = if metrics.is_some() {
+            None
+        } else {
+            try_load_explorer_community_snapshot_fast().await
+        };
+        (metrics, snapshot, community)
     };
 
     let blocks_html = if latest_blocks.is_empty() {
@@ -748,29 +760,29 @@ async fn explorer_dashboard(
         String::new()
     };
 
-    let strategic_sections_html = if let Some(metrics) = dashboard_metrics.as_ref() {
-        let country_rows_html = if metrics.top_countries.is_empty() {
-            "<p class=\"muted\">Worldwide worker distribution is not available yet.</p>".to_owned()
-        } else {
-            let max_workers = metrics
-                .top_countries
-                .iter()
-                .map(|row| row.workers)
-                .max()
-                .unwrap_or(1);
+    let render_country_rows_html = |top_countries: &[db::DashboardCountryRow]| {
+        if top_countries.is_empty() {
+            return "<p class=\"muted\">Worldwide worker distribution is not available yet.</p>"
+                .to_owned();
+        }
 
-            metrics
-                .top_countries
-                .iter()
-                .map(|row| {
-                    let width = if max_workers == 0 {
-                        0.0
-                    } else {
-                        ((row.workers as f64 / max_workers as f64) * 100.0).max(8.0)
-                    };
+        let max_workers = top_countries
+            .iter()
+            .map(|row| row.workers)
+            .max()
+            .unwrap_or(1);
 
-                    format!(
-                        r#"
+        top_countries
+            .iter()
+            .map(|row| {
+                let width = if max_workers == 0 {
+                    0.0
+                } else {
+                    ((row.workers as f64 / max_workers as f64) * 100.0).max(8.0)
+                };
+
+                format!(
+                    r#"
         <a class="country-row link-card" href="/explorer/territories/{slug}">
             <div class="country-meta">
                 <strong>{country}</strong>
@@ -779,16 +791,17 @@ async fn explorer_dashboard(
             <div class="country-bar"><span style="width: {width:.2}%;"></span></div>
         </a>
 "#,
-                        slug = territory_slug(&row.country),
-                        country = row.country,
-                        workers = format_integer(row.workers),
-                        width = width,
-                    )
-                })
-                .collect::<Vec<_>>()
-                .join("")
-        };
+                    slug = territory_slug(&row.country),
+                    country = row.country,
+                    workers = format_integer(row.workers),
+                    width = width,
+                )
+            })
+            .collect::<Vec<_>>()
+            .join("")
+    };
 
+    let render_group_cards_html = |group_usage: &[db::ColonyGroupUsageRow]| {
         let preferred_groups = [
             "Worker Ants",
             "Queen Ant",
@@ -802,7 +815,7 @@ async fn explorer_dashboard(
         let mut group_cards = preferred_groups
             .iter()
             .map(|label| {
-                let usage = metrics.group_usage.iter().find(|row| row.room_name == *label);
+                let usage = group_usage.iter().find(|row| row.room_name == *label);
                 let room_count = usage.map(|row| row.room_count).unwrap_or(0);
                 let active_chat_ants = usage.map(|row| row.active_chat_ants).unwrap_or(0);
                 let message_count = usage.map(|row| row.message_count).unwrap_or(0);
@@ -835,8 +848,7 @@ async fn explorer_dashboard(
             .collect::<Vec<_>>();
 
         group_cards.extend(
-            metrics
-                .group_usage
+            group_usage
                 .iter()
                 .filter(|row| !preferred_groups.contains(&row.room_name.as_str()))
                 .map(|row| {
@@ -863,7 +875,12 @@ async fn explorer_dashboard(
                 }),
         );
 
-        let group_cards_html = group_cards.join("");
+        group_cards.join("")
+    };
+
+    let strategic_sections_html = if let Some(metrics) = dashboard_metrics.as_ref() {
+        let country_rows_html = render_country_rows_html(&metrics.top_countries);
+        let group_cards_html = render_group_cards_html(&metrics.group_usage);
 
         format!(
             r#"
@@ -949,6 +966,51 @@ async fn explorer_dashboard(
             } else {
                 "Mining Paused"
             },
+            country_rows_html = country_rows_html,
+            group_cards_html = group_cards_html,
+        )
+    } else if let Some(snapshot) = fallback_community_snapshot.as_ref() {
+        let country_rows_html = render_country_rows_html(&snapshot.top_countries);
+        let group_cards_html = render_group_cards_html(&snapshot.group_usage);
+
+        format!(
+            r#"
+<section class="card section-surface">
+    <div class="section-head">
+        <div>
+            <p class="eyebrow">Investor Snapshot</p>
+            <h2>Extended production metrics are temporarily unavailable</h2>
+        </div>
+        <span class="muted">The explorer is live, but heavy Web2 analytics timed out. Territory and colony views below are served from a lightweight snapshot.</span>
+    </div>
+</section>
+<section class="grid grid-two">
+    <article class="card section-surface">
+        <div class="section-head">
+            <div>
+                <p class="eyebrow">ANT Territories</p>
+                <h2>All ANT Territories</h2>
+            </div>
+            <span class="muted">{countries} indexed territories from lightweight worker-distribution reads.</span>
+        </div>
+        <div class="country-list">{country_rows_html}</div>
+    </article>
+    <article class="card section-surface">
+        <div class="section-head">
+            <div>
+                <p class="eyebrow">Colony Chat</p>
+                <h2>Group Label Adoption</h2>
+            </div>
+            <span class="muted">{rooms} colony rooms, {participants} active ants, and {messages} tracked messages from lightweight chat aggregation.</span>
+        </div>
+        <div class="group-grid">{group_cards_html}</div>
+    </article>
+</section>
+"#,
+            countries = format_integer(snapshot.country_count),
+            rooms = format_integer(snapshot.total_colony_rooms),
+            participants = format_integer(snapshot.total_group_participants),
+            messages = format_integer(snapshot.total_group_messages),
             country_rows_html = country_rows_html,
             group_cards_html = group_cards_html,
         )
@@ -2742,6 +2804,11 @@ fn network_stats_snapshot_cache() -> &'static RwLock<Option<CachedNetworkStatsSn
     NETWORK_STATS_SNAPSHOT_CACHE.get_or_init(|| RwLock::new(None))
 }
 
+fn explorer_community_snapshot_cache()
+-> &'static RwLock<Option<CachedExplorerCommunitySnapshot>> {
+    EXPLORER_COMMUNITY_SNAPSHOT_CACHE.get_or_init(|| RwLock::new(None))
+}
+
 fn dashboard_metrics_cache_ttl() -> Duration {
     std::env::var("ANET_EXPLORER_DASHBOARD_CACHE_MS")
         .ok()
@@ -2764,8 +2831,26 @@ fn network_stats_snapshot_cache_ttl() -> Duration {
     Duration::from_secs(30)
 }
 
+fn explorer_community_snapshot_cache_ttl() -> Duration {
+    std::env::var("ANET_EXPLORER_COMMUNITY_CACHE_MS")
+        .ok()
+        .and_then(|value| value.trim().parse::<u64>().ok())
+        .filter(|value| *value > 0)
+        .map(Duration::from_millis)
+        .unwrap_or_else(|| Duration::from_secs(30))
+}
+
 fn explorer_network_stats_soft_timeout() -> Duration {
     Duration::from_millis(1800)
+}
+
+fn explorer_community_soft_timeout() -> Duration {
+    std::env::var("ANET_EXPLORER_COMMUNITY_SOFT_TIMEOUT_MS")
+        .ok()
+        .and_then(|value| value.trim().parse::<u64>().ok())
+        .filter(|value| *value > 0)
+        .map(Duration::from_millis)
+        .unwrap_or_else(explorer_db_timeout)
 }
 
 async fn try_load_network_stats_snapshot_fast() -> Option<db::NetworkStatsSnapshot> {
@@ -2812,6 +2897,55 @@ async fn try_load_network_stats_snapshot_fast() -> Option<db::NetworkStatsSnapsh
                 "lightweight network stats snapshot timed out"
             );
             let cache = network_stats_snapshot_cache().read().await;
+            cache.as_ref().map(|cached| cached.snapshot.clone())
+        }
+    }
+}
+
+async fn try_load_explorer_community_snapshot_fast() -> Option<db::ExplorerCommunitySnapshot> {
+    let cache_ttl = explorer_community_snapshot_cache_ttl();
+    {
+        let cache = explorer_community_snapshot_cache().read().await;
+        if let Some(cached) = cache.as_ref() {
+            if cached.cached_at.elapsed() < cache_ttl {
+                return Some(cached.snapshot.clone());
+            }
+        }
+    }
+
+    let timeout_window = explorer_community_soft_timeout();
+    let snapshot = timeout(timeout_window, async {
+        let client = db::connect().await.map_err(service_unavailable)?;
+        db::load_explorer_community_snapshot(client.as_ref())
+            .await
+            .map_err(service_unavailable)
+    })
+    .await;
+
+    match snapshot {
+        Ok(Ok(snapshot)) => {
+            let mut cache = explorer_community_snapshot_cache().write().await;
+            *cache = Some(CachedExplorerCommunitySnapshot {
+                snapshot: snapshot.clone(),
+                cached_at: Instant::now(),
+            });
+            Some(snapshot)
+        }
+        Ok(Err((status, error))) => {
+            tracing::warn!(
+                status = %status,
+                message = %error.error,
+                "lightweight explorer community snapshot unavailable"
+            );
+            let cache = explorer_community_snapshot_cache().read().await;
+            cache.as_ref().map(|cached| cached.snapshot.clone())
+        }
+        Err(_) => {
+            tracing::warn!(
+                timeout_ms = timeout_window.as_millis(),
+                "lightweight explorer community snapshot timed out"
+            );
+            let cache = explorer_community_snapshot_cache().read().await;
             cache.as_ref().map(|cached| cached.snapshot.clone())
         }
     }

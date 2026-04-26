@@ -91,6 +91,16 @@ pub struct NetworkStatsSnapshot {
     pub is_mining_active: bool,
 }
 
+#[derive(Debug, Clone, Serialize)]
+pub struct ExplorerCommunitySnapshot {
+    pub country_count: u64,
+    pub top_countries: Vec<DashboardCountryRow>,
+    pub total_colony_rooms: u64,
+    pub total_group_participants: u64,
+    pub total_group_messages: u64,
+    pub group_usage: Vec<ColonyGroupUsageRow>,
+}
+
 const HALVING_INTERVAL: u64 = 500_000;
 const MAX_HALVING_STAGE: u64 = 3;
 
@@ -342,6 +352,73 @@ pub async fn load_dashboard_metrics(client: &Client) -> Result<DashboardMetrics>
         .await
         .context("failed to load network stats")?;
 
+    let community = load_explorer_community_snapshot(client)
+        .await
+        .context("failed to load explorer community snapshot")?;
+
+    let total_sessions = user_stats.get::<_, i64>(5).max(0) as u64;
+    let halving_stage = (total_sessions / HALVING_INTERVAL).min(MAX_HALVING_STAGE);
+    let progress_sessions = if halving_stage >= MAX_HALVING_STAGE {
+        HALVING_INTERVAL
+    } else {
+        total_sessions % HALVING_INTERVAL
+    };
+    let remaining_sessions_to_halving = if halving_stage >= MAX_HALVING_STAGE {
+        0
+    } else {
+        HALVING_INTERVAL.saturating_sub(progress_sessions)
+    };
+    let next_halving_progress = if halving_stage >= MAX_HALVING_STAGE {
+        100.0
+    } else {
+        ((progress_sessions as f64 / HALVING_INTERVAL as f64) * 100.0 * 100.0).round() / 100.0
+    };
+    let current_reward_per_session_ants = ANTS_PER_SESSION / 2_u64.pow(halving_stage as u32);
+    let next_reward_per_session_ants = ANTS_PER_SESSION
+        / 2_u64.pow((halving_stage.min(MAX_HALVING_STAGE.saturating_sub(1)) + 1) as u32);
+
+    let total_accumulated_ants = network_stats
+        .as_ref()
+        .map(|row| row.get::<_, i64>(0).max(0) as u64)
+        .unwrap_or(0);
+    let total_anet_claimed_ants = network_stats
+        .as_ref()
+        .map(|row| row.get::<_, i64>(1).max(0) as u64)
+        .unwrap_or(0);
+    let is_mining_active = network_stats
+        .as_ref()
+        .map(|row| row.get::<_, bool>(2))
+        .unwrap_or(false);
+
+    Ok(DashboardMetrics {
+        total_accumulated_ants,
+        total_anet_claimed_ants,
+        total_registered_accounts: registered.get::<_, i64>(0).max(0) as u64,
+        total_real_miners: real_miners.get::<_, i64>(0).max(0) as u64,
+        total_workers: user_stats.get::<_, i64>(0).max(0) as u64,
+        users_online: user_stats.get::<_, i64>(1).max(0) as u64,
+        total_active_miners: user_stats.get::<_, i64>(2).max(0) as u64,
+        total_eligible_users: user_stats.get::<_, i64>(3).max(0) as u64,
+        total_converted_users: user_stats.get::<_, i64>(4).max(0) as u64,
+        total_sessions,
+        is_mining_active,
+        halving_stage,
+        max_halving_stage: MAX_HALVING_STAGE,
+        halving_interval: HALVING_INTERVAL,
+        remaining_sessions_to_halving,
+        next_halving_progress,
+        current_reward_per_session_ants,
+        next_reward_per_session_ants,
+        country_count: community.country_count,
+        top_countries: community.top_countries,
+        total_colony_rooms: community.total_colony_rooms,
+        total_group_participants: community.total_group_participants,
+        total_group_messages: community.total_group_messages,
+        group_usage: community.group_usage,
+    })
+}
+
+pub async fn load_explorer_community_snapshot(client: &Client) -> Result<ExplorerCommunitySnapshot> {
     let country_rows = client
         .query(
             r#"
@@ -453,59 +530,7 @@ pub async fn load_dashboard_metrics(client: &Client) -> Result<DashboardMetrics>
             (0, 0, 0, Vec::new())
         };
 
-    let total_sessions = user_stats.get::<_, i64>(5).max(0) as u64;
-    let halving_stage = (total_sessions / HALVING_INTERVAL).min(MAX_HALVING_STAGE);
-    let progress_sessions = if halving_stage >= MAX_HALVING_STAGE {
-        HALVING_INTERVAL
-    } else {
-        total_sessions % HALVING_INTERVAL
-    };
-    let remaining_sessions_to_halving = if halving_stage >= MAX_HALVING_STAGE {
-        0
-    } else {
-        HALVING_INTERVAL.saturating_sub(progress_sessions)
-    };
-    let next_halving_progress = if halving_stage >= MAX_HALVING_STAGE {
-        100.0
-    } else {
-        ((progress_sessions as f64 / HALVING_INTERVAL as f64) * 100.0 * 100.0).round() / 100.0
-    };
-    let current_reward_per_session_ants = ANTS_PER_SESSION / 2_u64.pow(halving_stage as u32);
-    let next_reward_per_session_ants = ANTS_PER_SESSION
-        / 2_u64.pow((halving_stage.min(MAX_HALVING_STAGE.saturating_sub(1)) + 1) as u32);
-
-    let total_accumulated_ants = network_stats
-        .as_ref()
-        .map(|row| row.get::<_, i64>(0).max(0) as u64)
-        .unwrap_or(0);
-    let total_anet_claimed_ants = network_stats
-        .as_ref()
-        .map(|row| row.get::<_, i64>(1).max(0) as u64)
-        .unwrap_or(0);
-    let is_mining_active = network_stats
-        .as_ref()
-        .map(|row| row.get::<_, bool>(2))
-        .unwrap_or(false);
-
-    Ok(DashboardMetrics {
-        total_accumulated_ants,
-        total_anet_claimed_ants,
-        total_registered_accounts: registered.get::<_, i64>(0).max(0) as u64,
-        total_real_miners: real_miners.get::<_, i64>(0).max(0) as u64,
-        total_workers: user_stats.get::<_, i64>(0).max(0) as u64,
-        users_online: user_stats.get::<_, i64>(1).max(0) as u64,
-        total_active_miners: user_stats.get::<_, i64>(2).max(0) as u64,
-        total_eligible_users: user_stats.get::<_, i64>(3).max(0) as u64,
-        total_converted_users: user_stats.get::<_, i64>(4).max(0) as u64,
-        total_sessions,
-        is_mining_active,
-        halving_stage,
-        max_halving_stage: MAX_HALVING_STAGE,
-        halving_interval: HALVING_INTERVAL,
-        remaining_sessions_to_halving,
-        next_halving_progress,
-        current_reward_per_session_ants,
-        next_reward_per_session_ants,
+    Ok(ExplorerCommunitySnapshot {
         country_count: country_rows.len() as u64,
         top_countries,
         total_colony_rooms,
