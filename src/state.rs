@@ -457,6 +457,24 @@ impl NodeState {
         Ok(new_balance)
     }
 
+    pub fn admin_credit_anet_test(&mut self, address: &str, amount_ants: u64) -> Result<u64> {
+        if amount_ants == 0 {
+            return Err(anyhow!("mint amount must be greater than zero"));
+        }
+
+        let account = self
+            .accounts
+            .get_mut(&address.trim().to_uppercase())
+            .ok_or_else(|| anyhow!("account not found"))?;
+
+        let new_balance = account
+            .ants_balance
+            .checked_add(amount_ants)
+            .ok_or_else(|| anyhow!("ANET balance overflowed"))?;
+        account.ants_balance = new_balance;
+        Ok(new_balance)
+    }
+
     pub fn dex_create_pool(
         &mut self,
         provider: &str,

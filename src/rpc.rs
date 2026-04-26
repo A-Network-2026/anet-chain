@@ -180,11 +180,25 @@ struct DexMintAssetRequest {
     admin_key: String,
 }
 
+#[derive(Debug, Deserialize)]
+struct AdminMintAnetRequest {
+    address: String,
+    amount_ants: u64,
+    admin_key: String,
+}
+
 #[derive(Debug, Serialize)]
 struct DexMintAssetResponse {
     address: String,
     token_symbol: String,
     balance: u64,
+}
+
+#[derive(Debug, Serialize)]
+struct AdminMintAnetResponse {
+    address: String,
+    ants_balance: u64,
+    anet_balance: String,
 }
 
 #[derive(Debug, Deserialize)]
@@ -243,6 +257,7 @@ pub async fn run_server(state: SharedState, bind_addr: SocketAddr) -> Result<()>
         .route("/dex/pools", get(get_dex_pools))
         .route("/dex/pools/:symbol", get(get_dex_pool))
         .route("/dex/assets/mint", post(post_dex_mint_asset))
+        .route("/admin/anet/mint", post(post_admin_mint_anet))
         .route("/dex/pools/create", post(post_dex_create_pool))
         .route("/dex/pools/add-liquidity", post(post_dex_add_liquidity))
         .route("/dex/swap/quote", post(post_dex_swap_quote))
@@ -616,6 +631,63 @@ async fn post_dex_mint_asset(
             balance,
         }),
     ))
+}
+
+async fn post_admin_mint_anet(
+    headers: HeaderMap,
+    AxumState(context): AxumState<RpcContext>,
+    Json(request): Json<AdminMintAnetRequest>,
+) -> Result<(StatusCode, Json<AdminMintAnetResponse>), (StatusCode, Json<ApiError>)> {
+    if request_prefers_html(&headers) {
+        return Err(bad_request(anyhow::anyhow!(
+            "HTML requests are not supported for this endpoint"
+        )));
+    }
+
+    if !anet_test_faucet_enabled() {
+        return Err(service_unavailable(
+            "ANET_TEST_FAUCET_ENABLED is not enabled".to_owned(),
+        ));
+    }
+
+    let expected_key = dex_admin_key_required()?;
+    if request.admin_key.trim() != expected_key {
+        return Err(unauthorized("invalid admin key".to_owned()));
+    }
+
+    let normalized_address = request.address.trim().to_uppercase();
+    let mut state = context.state.write().await;
+    let ants_balance = state
+        .admin_credit_anet_test(&normalized_address, request.amount_ants)
+        .map_err(bad_request)?;
+
+    Ok((
+        StatusCode::OK,
+        Json(AdminMintAnetResponse {
+            address: normalized_address,
+            ants_balance,
+            anet_balance: state::format_anet_fixed(ants_balance),
+        }),
+    ))
+}
+
+fn dex_admin_key_required() -> Result<String, (StatusCode, Json<ApiError>)> {
+    let expected_key = std::env::var("ANET_DEX_ADMIN_KEY").unwrap_or_default();
+    if expected_key.is_empty() {
+        return Err(service_unavailable(
+            "ANET_DEX_ADMIN_KEY is not configured".to_owned(),
+        ));
+    }
+    Ok(expected_key)
+}
+
+fn anet_test_faucet_enabled() -> bool {
+    std::env::var("ANET_TEST_FAUCET_ENABLED")
+        .map(|value| {
+            let normalized = value.trim().to_ascii_lowercase();
+            normalized == "1" || normalized == "true" || normalized == "yes" || normalized == "on"
+        })
+        .unwrap_or(false)
 }
 
 async fn post_dex_create_pool(
