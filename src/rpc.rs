@@ -881,6 +881,11 @@ async fn explorer_dashboard(
     };
 
     let hero_metrics_html = if let Some(metrics) = dashboard_metrics.as_ref() {
+        let worldwide_workers = format!(
+            "{} real miners in {} countries",
+            format_integer(metrics.total_real_miners),
+            format_integer(metrics.country_count)
+        );
         format!(
             r#"
         <div>
@@ -901,11 +906,7 @@ async fn explorer_dashboard(
         </div>
 "#,
             accumulated_anet = state::format_anet_fixed(metrics.total_accumulated_ants),
-            worldwide_workers = format!(
-                "{} real miners in {} countries",
-                format_integer(metrics.total_real_miners),
-                format_integer(metrics.country_count)
-            ),
+            worldwide_workers = worldwide_workers,
             sessions_left = format_integer(metrics.remaining_sessions_to_halving),
             group_participants = format_integer(metrics.total_group_participants),
             group_rooms = format_integer(metrics.total_colony_rooms),
@@ -1556,8 +1557,7 @@ async fn explorer_dashboard(
         sync_health = sync_health_label,
     );
 
-    let transfer_panel_html = format!(
-        r#"
+    let transfer_panel_html = r#"
 <section class="card section-surface">
     <div class="section-head"><div><p class="eyebrow">Worker Transfer</p><h2>Transfer</h2></div><span class="muted">Submit a private-mainnet transfer to the mempool for inclusion in the next fast transfer block. This form uses ANET for user input, while the chain stores exact values in ANTS where 100,000,000 ANTS = 1 ANET.</span></div>
     <div class="details details-strong" style="margin-bottom: 18px;">
@@ -1578,8 +1578,7 @@ async fn explorer_dashboard(
     <div id="tx-result" class="tx-result muted">Enter values in ANET. The explorer converts them into exact integer ANTS before submission so the chain can record the transfer precisely. Transactions remain in the mempool until the next TPoW transfer block is created.</div>
 </section>
 <script src="/explorer/assets/explorer.js" defer></script>
-"#,
-    );
+"#.to_owned();
 
     if transfer_only {
         let prefilled_wallet = query.from.as_deref().unwrap_or("");
