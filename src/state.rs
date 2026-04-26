@@ -1,26 +1,23 @@
 use std::{
     collections::HashMap,
-    fs,
-    path::{Path, PathBuf},
+    path::PathBuf,
     sync::Arc,
 };
 
-use anyhow::{anyhow, Context, Result};
-use chrono::{DateTime, Duration as ChronoDuration, Utc};
+use anyhow::{anyhow, Result};
+use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
-use sled::Db;
 use tokio::sync::RwLock;
 
 use crate::{
     activation::{GenesisConfig, ANTS_PER_ANET},
     block::Block,
+    db,
     transaction::Transaction,
 };
 
 pub const SYSTEM_FEE_RESERVE_ADDRESS: &str = "__tpow_fee_reserve__";
 const MAX_MEMPOOL_TRANSACTIONS: usize = 10_000;
-const LAST_HASH_KEY: &[u8] = b"LAST_HASH";
-const BLOCK_KEY_PREFIX: &[u8] = b"BLOCK:";
 
 pub type SharedState = Arc<RwLock<NodeState>>;
 
@@ -62,13 +59,6 @@ pub struct NetworkSummary {
     pub last_web2_sync_error: Option<String>,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
-struct ChainStore {
-    chain_id: String,
-    genesis_time: DateTime<Utc>,
-    blocks: Vec<Block>,
-}
-
 #[derive(Debug, Clone, Serialize)]
 pub struct ActivationSyncResult {
     pub accounts_updated: usize,
@@ -83,20 +73,19 @@ pub struct NodeState {
     pub eligible_miners: Vec<String>,
     pub mempool: Vec<Transaction>,
     pub blocks: Vec<Block>,
-    pub chain_db: Db,
+    pub chain_db: Arc<tokio_postgres::Client>,
     pub pending_activated_supply_ants: u64,
     pub genesis_path: PathBuf,
-    pub chain_path: PathBuf,
     pub epoch_seconds: u64,
     pub last_web2_sync_at: Option<DateTime<Utc>>,
     pub last_web2_sync_error: Option<String>,
 }
 
 impl NodeState {
-    pub fn from_genesis(
+    pub async fn from_genesis(
         genesis: GenesisConfig,
         genesis_path: PathBuf,
-        chain_path: PathBuf,
+        _chain_path: PathBuf,
         epoch_seconds: u64,
     ) -> Result<Self> {
         let mut accounts = HashMap::new();
@@ -114,11 +103,10 @@ impl NodeState {
             );
         }
 
-        let db_path = resolve_chain_db_path(&chain_path);
-        let chain_db = open_blockchain_db(&db_path)?;
-        migrate_legacy_chain_json_if_needed(&chain_path, &chain_db, &genesis.chain_id, genesis.genesis_time)?;
-        ensure_chain_initialized(&chain_db, &genesis.chain_id, genesis.genesis_time)?;
-        let blocks = load_blockchain(&chain_db)?;
+        let chain_db = db::connect().await?;
+        db::ensure_chain_initialized(chain_db.as_ref(), &genesis.chain_id, genesis.genesis_time).await?;
+        let blocks = db::load_chain_blocks(chain_db.as_ref()).await?;
+        validate_block_sequence(&blocks)?;
         let mut eligible_miners = accounts
             .values()
             .filter(|account| account.sessions >= crate::activation::MIN_SESSIONS_FOR_ANET)
@@ -139,7 +127,6 @@ impl NodeState {
             chain_db,
             pending_activated_supply_ants: 0,
             genesis_path,
-            chain_path: db_path,
             epoch_seconds,
             last_web2_sync_at: None,
             last_web2_sync_error: None,
@@ -425,7 +412,7 @@ impl NodeState {
             .unwrap_or(false)
     }
 
-    pub fn create_block(
+    pub async fn create_block(
         &mut self,
         epoch_start: DateTime<Utc>,
         epoch_end: DateTime<Utc>,
@@ -435,7 +422,9 @@ impl NodeState {
             .last()
             .map(|block| block.block_height.saturating_add(1))
             .unwrap_or(0);
-        let previous_hash = get_latest_hash(&self.chain_db)?.unwrap_or_else(|| "GENESIS".to_owned());
+        let previous_hash = db::get_last_hash(self.chain_db.as_ref())
+            .await?
+            .unwrap_or_else(|| "GENESIS".to_owned());
         let miners = self.eligible_miners.clone();
         let transactions = std::mem::take(&mut self.mempool);
         let activated_supply_ants = std::mem::take(&mut self.pending_activated_supply_ants);
@@ -456,9 +445,8 @@ impl NodeState {
             return Err(anyhow!("generated block hash failed validation"));
         }
 
-        persist_block_to_db(&self.chain_db, &block)?;
+        db::store_block_and_update_tip(self.chain_db.as_ref(), &block).await?;
         self.blocks.push(block.clone());
-        self.persist()?;
 
         tracing::info!(
             block_height = block.block_height,
@@ -474,9 +462,7 @@ impl NodeState {
     }
 
     pub fn persist(&self) -> Result<()> {
-        self.chain_db
-            .flush()
-            .with_context(|| format!("failed to flush chain database at {}", self.chain_path.display()))?;
+        // PostgreSQL writes are committed per statement in db::store_block_and_update_tip.
         Ok(())
     }
 
@@ -505,214 +491,9 @@ impl NodeState {
     }
 }
 
-pub fn bootstrap_chain_store(genesis: &GenesisConfig, chain_path: &Path) -> Result<()> {
-    let db_path = resolve_chain_db_path(chain_path);
-    let chain_db = open_blockchain_db(&db_path)?;
-    migrate_legacy_chain_json_if_needed(chain_path, &chain_db, &genesis.chain_id, genesis.genesis_time)?;
-    ensure_chain_initialized(&chain_db, &genesis.chain_id, genesis.genesis_time)?;
-    chain_db
-        .flush()
-        .with_context(|| format!("failed to flush chain database at {}", db_path.display()))?;
-    Ok(())
-}
-
-pub fn init_blockchain(db_path: &Path, chain_id: &str, genesis_time: DateTime<Utc>) -> Result<Db> {
-    let chain_db = open_blockchain_db(db_path)?;
-    ensure_chain_initialized(&chain_db, chain_id, genesis_time)?;
-    Ok(chain_db)
-}
-
-pub fn load_blockchain(chain_db: &Db) -> Result<Vec<Block>> {
-    let mut blocks = Vec::new();
-    let mut current_hash = match get_latest_hash(chain_db)? {
-        Some(hash) => hash,
-        None => return Ok(blocks),
-    };
-
-    loop {
-        let key = block_key(&current_hash);
-        let block_bytes = chain_db
-            .get(&key)
-            .with_context(|| format!("failed to load block by hash {current_hash}"))?
-            .ok_or_else(|| anyhow!("chain tip references missing block hash {current_hash}"))?;
-
-        let block: Block = bincode::deserialize(&block_bytes)
-            .with_context(|| format!("failed to decode block for hash {current_hash}"))?;
-        blocks.push(block.clone());
-
-        if block.previous_hash == "GENESIS" {
-            break;
-        }
-        current_hash = block.previous_hash;
-    }
-
-    blocks.reverse();
-    validate_block_sequence(&blocks)?;
-    Ok(blocks)
-}
-
-pub fn add_block(chain_db: &Db, data: &str) -> Result<Block> {
-    let now = Utc::now();
-    let blocks = load_blockchain(chain_db)?;
-    let block_height = blocks
-        .last()
-        .map(|block| block.block_height.saturating_add(1))
-        .unwrap_or(0);
-    let previous_hash = get_latest_hash(chain_db)?.unwrap_or_else(|| "GENESIS".to_owned());
-
-    let block = Block::new(
-        block_height,
-        now,
-        now + ChronoDuration::seconds(1),
-        previous_hash,
-        Vec::new(),
-        0,
-        Vec::new(),
-    )?;
-
-    persist_block_to_db(chain_db, &block)?;
-    tracing::info!(
-        block_height = block.block_height,
-        hash = %block.hash,
-        data_len = data.len(),
-        "added block through add_block(data)"
-    );
-    Ok(block)
-}
-
-pub fn get_latest_hash(chain_db: &Db) -> Result<Option<String>> {
-    chain_db
-        .get(LAST_HASH_KEY)
-        .context("failed to read LAST_HASH from blockchain DB")
-        .and_then(|maybe_hash| {
-            maybe_hash
-                .map(|bytes| {
-                    String::from_utf8(bytes.to_vec())
-                        .context("LAST_HASH contains invalid UTF-8 data")
-                })
-                .transpose()
-        })
-}
-
-fn open_blockchain_db(db_path: &Path) -> Result<Db> {
-    if let Some(parent) = db_path.parent() {
-        fs::create_dir_all(parent).with_context(|| {
-            format!("failed to create blockchain DB parent directory {}", parent.display())
-        })?;
-    }
-
-    sled::open(db_path).with_context(|| format!("failed to open blockchain DB at {}", db_path.display()))
-}
-
-fn ensure_chain_initialized(chain_db: &Db, chain_id: &str, genesis_time: DateTime<Utc>) -> Result<()> {
-    if get_latest_hash(chain_db)?.is_some() {
-        let blocks = load_blockchain(chain_db)?;
-        let height = blocks.last().map(|block| block.block_height).unwrap_or(0);
-        tracing::info!(height, "Loaded existing chain at height {}", height);
-        return Ok(());
-    }
-
-    let genesis_block = Block::new(
-        0,
-        genesis_time,
-        genesis_time + ChronoDuration::seconds(1),
-        "GENESIS".to_owned(),
-        Vec::new(),
-        0,
-        Vec::new(),
-    )?;
-    persist_block_to_db(chain_db, &genesis_block)?;
-    chain_db
-        .insert(b"CHAIN_ID", chain_id.as_bytes())
-        .context("failed to persist CHAIN_ID metadata")?;
-    chain_db
-        .insert(b"GENESIS_TIME", genesis_time.to_rfc3339().as_bytes())
-        .context("failed to persist GENESIS_TIME metadata")?;
-    chain_db.flush().context("failed to flush new genesis block to DB")?;
-    tracing::info!("Created genesis block");
-    Ok(())
-}
-
-fn persist_block_to_db(chain_db: &Db, block: &Block) -> Result<()> {
-    let key = block_key(&block.hash);
-    if chain_db
-        .contains_key(&key)
-        .with_context(|| format!("failed to check existing block hash {}", block.hash))?
-    {
-        return Err(anyhow!("refusing to overwrite existing block hash {}", block.hash));
-    }
-
-    let encoded = bincode::serialize(block)
-        .with_context(|| format!("failed to serialize block {}", block.block_height))?;
-    chain_db
-        .insert(&key, encoded)
-        .with_context(|| format!("failed to store block {}", block.block_height))?;
-    chain_db
-        .insert(LAST_HASH_KEY, block.hash.as_bytes())
-        .context("failed to update LAST_HASH")?;
-    Ok(())
-}
-
-fn migrate_legacy_chain_json_if_needed(
-    legacy_chain_path: &Path,
-    chain_db: &Db,
-    chain_id: &str,
-    genesis_time: DateTime<Utc>,
-) -> Result<()> {
-    if get_latest_hash(chain_db)?.is_some() {
-        return Ok(());
-    }
-
-    if !legacy_chain_path.exists() || legacy_chain_path.extension().and_then(|ext| ext.to_str()) != Some("json") {
-        return Ok(());
-    }
-
-    let contents = fs::read_to_string(legacy_chain_path)
-        .with_context(|| format!("failed to read legacy chain file {}", legacy_chain_path.display()))?;
-    let chain: ChainStore = serde_json::from_str(&contents)
-        .with_context(|| format!("failed to parse legacy chain file {}", legacy_chain_path.display()))?;
-
-    if chain.chain_id != chain_id {
-        return Err(anyhow!(
-            "legacy chain file {} belongs to chain_id {} instead of {}",
-            legacy_chain_path.display(),
-            chain.chain_id,
-            chain_id
-        ));
-    }
-    if chain.genesis_time != genesis_time {
-        return Err(anyhow!(
-            "legacy chain file {} genesis_time does not match genesis.json",
-            legacy_chain_path.display()
-        ));
-    }
-
-    validate_block_sequence(&chain.blocks)?;
-    for block in &chain.blocks {
-        persist_block_to_db(chain_db, block)?;
-    }
-
-    if let Some(height) = chain.blocks.last().map(|block| block.block_height) {
-        tracing::info!(height, "migrated legacy JSON chain into sled at height {}", height);
-    }
-
-    chain_db.flush().context("failed to flush migrated legacy blocks")?;
-    Ok(())
-}
-
-pub(crate) fn resolve_chain_db_path(chain_path: &Path) -> PathBuf {
-    if chain_path.extension().and_then(|ext| ext.to_str()) == Some("json") {
-        chain_path.with_extension("sled")
-    } else {
-        chain_path.to_path_buf()
-    }
-}
-
-fn block_key(hash: &str) -> Vec<u8> {
-    let mut key = Vec::with_capacity(BLOCK_KEY_PREFIX.len() + hash.len());
-    key.extend_from_slice(BLOCK_KEY_PREFIX);
-    key.extend_from_slice(hash.as_bytes());
-    key
+pub async fn bootstrap_chain_store(genesis: &GenesisConfig, _chain_path: &std::path::Path) -> Result<()> {
+    let chain_db = db::connect().await?;
+    db::ensure_chain_initialized(chain_db.as_ref(), &genesis.chain_id, genesis.genesis_time).await
 }
 
 fn replay_blocks(accounts: &mut HashMap<String, AccountState>, blocks: &[Block]) -> Result<()> {

@@ -1,13 +1,18 @@
 use std::{env, sync::Arc};
 
 use anyhow::{anyhow, Context, Result};
+use chrono::{DateTime, Duration as ChronoDuration, Utc};
 use native_tls::TlsConnector;
 use postgres_native_tls::MakeTlsConnector;
 use serde::Serialize;
+use serde_json::Value;
 use tokio::sync::OnceCell;
 use tokio_postgres::{Client, NoTls};
 
-use crate::activation::{ANTS_PER_SESSION, MIN_SESSIONS_FOR_ANET};
+use crate::{
+    activation::{ANTS_PER_SESSION, MIN_SESSIONS_FOR_ANET},
+    block::Block,
+};
 
 #[derive(Debug, Clone)]
 pub struct MiningAccountRow {
@@ -126,6 +131,8 @@ struct ExplorerSchemaCapabilities {
     has_referral_chat_rooms: bool,
     has_referral_group_messages: bool,
 }
+
+const LAST_HASH_META_KEY: &str = "LAST_HASH";
 
 pub async fn connect() -> Result<Arc<Client>> {
     let client = SHARED_DB_CLIENT
@@ -955,4 +962,146 @@ pub async fn load_network_stats_snapshot(client: &Client) -> Result<NetworkStats
             .map(|row| row.get::<_, bool>(2))
             .unwrap_or(false),
     })
+}
+
+pub async fn ensure_blockchain_tables(client: &Client) -> Result<()> {
+    client
+        .batch_execute(
+            r#"
+            CREATE TABLE IF NOT EXISTS blocks (
+                hash TEXT PRIMARY KEY,
+                previous_hash TEXT,
+                height BIGINT,
+                data JSONB,
+                timestamp BIGINT
+            );
+
+            CREATE TABLE IF NOT EXISTS meta (
+                key TEXT PRIMARY KEY,
+                value TEXT
+            );
+            "#,
+        )
+        .await
+        .context("failed to ensure blockchain tables")?;
+
+    Ok(())
+}
+
+pub async fn get_last_hash(client: &Client) -> Result<Option<String>> {
+    let row = client
+        .query_opt("SELECT value FROM meta WHERE key = $1", &[&LAST_HASH_META_KEY])
+        .await
+        .context("failed to read LAST_HASH from meta table")?;
+
+    Ok(row.map(|row| row.get::<_, String>(0)))
+}
+
+pub async fn load_chain_blocks(client: &Client) -> Result<Vec<Block>> {
+    let mut blocks = Vec::new();
+    let mut current_hash = match get_last_hash(client).await? {
+        Some(hash) => hash,
+        None => return Ok(blocks),
+    };
+
+    loop {
+        let row = client
+            .query_opt(
+                "SELECT data FROM blocks WHERE hash = $1 LIMIT 1",
+                &[&current_hash],
+            )
+            .await
+            .with_context(|| format!("failed to load block by hash {current_hash}"))?
+            .ok_or_else(|| anyhow!("chain tip references missing block hash {current_hash}"))?;
+
+        let payload = row.get::<_, Value>(0);
+        let block: Block = serde_json::from_value(payload)
+            .with_context(|| format!("failed to decode block JSON for hash {current_hash}"))?;
+
+        blocks.push(block.clone());
+        if block.previous_hash == "GENESIS" {
+            break;
+        }
+
+        current_hash = block.previous_hash;
+    }
+
+    blocks.reverse();
+    Ok(blocks)
+}
+
+pub async fn store_block_and_update_tip(client: &Client, block: &Block) -> Result<()> {
+    let data = serde_json::to_value(block)
+        .with_context(|| format!("failed to serialize block {}", block.block_height))?;
+    let timestamp = block.epoch_end.timestamp();
+    let height = i64::try_from(block.block_height)
+        .with_context(|| format!("block height {} does not fit BIGINT", block.block_height))?;
+
+    client
+        .execute(
+            "INSERT INTO blocks (hash, previous_hash, height, data, timestamp) VALUES ($1, $2, $3, $4, $5)",
+            &[&block.hash, &block.previous_hash, &height, &data, &timestamp],
+        )
+        .await
+        .with_context(|| format!("failed to store block {}", block.block_height))?;
+
+    client
+        .execute(
+            "INSERT INTO meta (key, value) VALUES ($1, $2) ON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value",
+            &[&LAST_HASH_META_KEY, &block.hash],
+        )
+        .await
+        .context("failed to update LAST_HASH in meta table")?;
+
+    Ok(())
+}
+
+pub async fn ensure_chain_initialized(
+    client: &Client,
+    chain_id: &str,
+    genesis_time: DateTime<Utc>,
+) -> Result<()> {
+    ensure_blockchain_tables(client).await?;
+
+    if let Some(last_hash) = get_last_hash(client).await? {
+        let row = client
+            .query_opt("SELECT height FROM blocks WHERE hash = $1 LIMIT 1", &[&last_hash])
+            .await
+            .context("failed to load latest block metadata")?
+            .ok_or_else(|| anyhow!("meta LAST_HASH points to missing block hash {last_hash}"))?;
+        let height = row.get::<_, i64>(0).max(0) as u64;
+        tracing::info!(height, "Loaded existing chain at height {}", height);
+        return Ok(());
+    }
+
+    let genesis_block = Block::new(
+        0,
+        genesis_time,
+        genesis_time + ChronoDuration::seconds(1),
+        "GENESIS".to_owned(),
+        Vec::new(),
+        0,
+        Vec::new(),
+    )?;
+
+    store_block_and_update_tip(client, &genesis_block).await?;
+
+    client
+        .execute(
+            "INSERT INTO meta (key, value) VALUES ($1, $2) ON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value",
+            &[&"CHAIN_ID", &chain_id],
+        )
+        .await
+        .context("failed to persist CHAIN_ID metadata")?;
+
+    client
+        .execute(
+            "INSERT INTO meta (key, value) VALUES ($1, $2) ON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value",
+            &[&"GENESIS_TIME", &genesis_time.to_rfc3339()],
+        )
+        .await
+        .context("failed to persist GENESIS_TIME metadata")?;
+
+    tracing::info!("Created genesis block");
+    Ok(())
 }

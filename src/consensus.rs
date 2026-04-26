@@ -27,7 +27,7 @@ pub async fn run_consensus(state: SharedState, epoch_seconds: u64) -> Result<()>
         {
             let mut state = state.write().await;
             if state.has_pending_block_work() && !state.has_block_in_epoch(current_epoch_start) {
-                state.create_block(current_epoch_start, current_epoch_end)?;
+                state.create_block(current_epoch_start, current_epoch_end).await?;
             }
         }
 

@@ -67,14 +67,8 @@ async fn main() -> Result<()> {
             None if genesis_path.exists() => activation::load_genesis(&genesis_path)?,
             None => activation::activate_genesis(&genesis_path).await?,
         };
-        let chain_store_path = state::resolve_chain_db_path(&chain_path);
-        let had_existing_chain_store = chain_store_path.exists();
-        state::bootstrap_chain_store(&loaded, &chain_path)?;
-        if had_existing_chain_store {
-            tracing::info!(path = %chain_store_path.display(), "loaded existing chain storage");
-        } else {
-            tracing::info!(path = %chain_store_path.display(), "initialized new chain storage");
-        }
+        state::bootstrap_chain_store(&loaded, &chain_path).await?;
+        tracing::info!("loaded PostgreSQL chain storage");
         genesis = Some(loaded);
     }
 
@@ -92,7 +86,8 @@ async fn main() -> Result<()> {
             genesis_path.clone(),
             chain_path.clone(),
             epoch_seconds,
-        )?;
+        )
+        .await?;
         match load_postgres_sync_data().await {
             Ok((activated_accounts, validators)) => {
                 let sync = node_state.sync_activated_accounts(activated_accounts)?;
@@ -183,15 +178,24 @@ fn resolve_epoch_seconds(epoch_seconds: Option<u64>) -> Result<u64> {
         return validate_epoch_seconds(epoch_seconds);
     }
 
-    let value = std::env::var("ANET_EPOCH_SECONDS")
+    let value = std::env::var("ANET_BLOCK_TIME_SECONDS")
         .ok()
-        .filter(|value| !value.trim().is_empty());
+        .filter(|value| !value.trim().is_empty())
+        .or_else(|| {
+            std::env::var("ANET_EPOCH_SECONDS")
+                .ok()
+                .filter(|value| !value.trim().is_empty())
+        });
 
     match value {
         Some(value) => {
             let parsed = value
                 .parse::<u64>()
-                .with_context(|| format!("failed to parse ANET_EPOCH_SECONDS value {value}"))?;
+                .with_context(|| {
+                    format!(
+                        "failed to parse ANET_BLOCK_TIME_SECONDS or ANET_EPOCH_SECONDS value {value}"
+                    )
+                })?;
             validate_epoch_seconds(parsed)
         }
         None => Ok(consensus::DEFAULT_EPOCH_SECONDS),
