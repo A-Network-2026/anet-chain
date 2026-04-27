@@ -2279,16 +2279,18 @@ async fn explorer_blocks(AxumState(context): AxumState<RpcContext>) -> Html<Stri
             .iter()
             .rev()
             .map(|block| {
-                let block_kind = if block.transactions.is_empty() {
+                let block_kind = if let Some(ref event) = block.block_event {
+                    event.clone()
+                } else if block.transactions.is_empty() {
                     if block.activated_supply_ants > 0 {
-                        "Settlement"
+                        "Settlement".to_string()
                     } else {
-                        "Anchor"
+                        "Anchor".to_string()
                     }
                 } else if block.activated_supply_ants > 0 {
-                    "Transfer + Settlement"
+                    "Transfer + Settlement".to_string()
                 } else {
-                    "Transfer"
+                    "Transfer".to_string()
                 };
                 format!(
                     "<a class=\"list-row\" href=\"/explorer/blocks/{height}\"><span>Block #{height}</span><span>{start}</span><span>{tx_count} tx</span><span>{activated_supply_anet} ANET ({activated_supply} ANTS) activated</span><span>{block_kind}</span></a>",
@@ -2727,16 +2729,18 @@ async fn explorer_block(
 <section class="card section-surface"><div class="section-head"><div><p class="eyebrow">Transfers</p><h2>Worker Transactions</h2></div></div>{transactions}</section>
 "#,
             height = block.block_height,
-            block_kind = if block.transactions.is_empty() {
+            block_kind = if let Some(ref event) = block.block_event {
+                format!("{} Block", event)
+            } else if block.transactions.is_empty() {
                 if block.activated_supply_ants > 0 {
-                    "Settlement Block"
+                    "Settlement Block".to_string()
                 } else {
-                    "Anchor Block"
+                    "Anchor Block".to_string()
                 }
             } else if block.activated_supply_ants > 0 {
-                "Transfer + Settlement Block"
+                "Transfer + Settlement Block".to_string()
             } else {
-                "Transfer Block"
+                "Transfer Block".to_string()
             },
             activated_supply = format_integer(block.activated_supply_ants),
             activated_supply_anet = state::format_anet_fixed(block.activated_supply_ants),

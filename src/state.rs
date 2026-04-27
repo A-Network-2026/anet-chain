@@ -74,6 +74,7 @@ pub struct NodeState {
     pub chain_db: Arc<tokio_postgres::Client>,
     pub pending_activated_supply_ants: u64,
     pub pending_state_commit: bool,
+    pub pending_block_event: Option<String>,
     pub dex_pools: HashMap<String, DexPool>,
     pub genesis_path: PathBuf,
     pub epoch_seconds: u64,
@@ -129,6 +130,7 @@ impl NodeState {
             chain_db,
             pending_activated_supply_ants: 0,
             pending_state_commit: false,
+            pending_block_event: None,
             dex_pools: HashMap::new(),
             genesis_path,
             epoch_seconds,
@@ -461,6 +463,7 @@ impl NodeState {
             .checked_add(amount)
             .ok_or_else(|| anyhow!("asset balance overflowed"))?;
         account.asset_balances.insert(symbol, new_balance);
+        self.pending_block_event = Some("DEX: Mint Test Asset".to_string());
         self.pending_state_commit = true;
         Ok(new_balance)
     }
@@ -485,6 +488,7 @@ impl NodeState {
             .checked_add(amount_ants)
             .ok_or_else(|| anyhow!("ANET balance overflowed"))?;
         account.ants_balance = new_balance;
+        self.pending_block_event = Some("Admin: Credit ANET Test".to_string());
         self.pending_state_commit = true;
         Ok(new_balance)
     }
@@ -531,6 +535,7 @@ impl NodeState {
         };
 
         self.dex_pools.insert(pair_id.clone(), pool);
+        self.pending_block_event = Some("DEX: Create Pool".to_string());
         self.pending_state_commit = true;
 
         Ok(DexLiquidityResult {
@@ -613,6 +618,7 @@ impl NodeState {
             .ok_or_else(|| anyhow!("pool LP overflowed"))?;
         *pool.lp_positions.entry(provider.clone()).or_insert(0) += minted_lp;
         pool.updated_at = Utc::now();
+        self.pending_block_event = Some("DEX: Add Liquidity".to_string());
         self.pending_state_commit = true;
 
         Ok(DexLiquidityResult {
@@ -754,6 +760,7 @@ impl NodeState {
         }
 
         pool.updated_at = Utc::now();
+        self.pending_block_event = Some("DEX: Swap".to_string());
         self.pending_state_commit = true;
 
         Ok(DexSwapResult {
@@ -817,6 +824,7 @@ impl NodeState {
         let miners = self.eligible_miners.clone();
         let transactions = std::mem::take(&mut self.mempool);
         let activated_supply_ants = std::mem::take(&mut self.pending_activated_supply_ants);
+        let block_event = std::mem::take(&mut self.pending_block_event);
 
         let block = Block::new(
             block_height,
@@ -826,6 +834,7 @@ impl NodeState {
             transactions,
             activated_supply_ants,
             miners,
+            block_event,
         )?;
 
         apply_block(&mut self.accounts, &block)?;

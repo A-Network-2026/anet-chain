@@ -1093,6 +1093,7 @@ pub async fn ensure_chain_initialized(
         Vec::new(),
         0,
         Vec::new(),
+        None,
     )?;
 
     store_block_and_update_tip(client, &genesis_block).await?;

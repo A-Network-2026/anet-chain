@@ -17,6 +17,7 @@ pub struct Block {
     pub total_fees_ants: u64,
     pub miners: Vec<String>,
     pub fee_per_miner: u64,
+    pub block_event: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -30,6 +31,7 @@ struct BlockHashPayload<'a> {
     total_fees_ants: u64,
     miners: &'a [String],
     fee_per_miner: u64,
+    block_event: &'a Option<String>,
 }
 
 impl Block {
@@ -41,6 +43,7 @@ impl Block {
         transactions: Vec<Transaction>,
         activated_supply_ants: u64,
         miners: Vec<String>,
+        block_event: Option<String>,
     ) -> Result<Self> {
         if epoch_end <= epoch_start {
             anyhow::bail!("block epoch_end must be greater than epoch_start");
@@ -68,6 +71,7 @@ impl Block {
             total_fees_ants,
             miners,
             fee_per_miner,
+            block_event,
         };
         block.hash = block.compute_hash()?;
         Ok(block)
@@ -84,6 +88,7 @@ impl Block {
             total_fees_ants: self.total_fees_ants,
             miners: &self.miners,
             fee_per_miner: self.fee_per_miner,
+            block_event: &self.block_event,
         };
         let encoded = serde_json::to_vec(&payload)?;
         let mut hasher = Sha256::new();
