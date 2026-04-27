@@ -73,6 +73,7 @@ pub struct NodeState {
     pub blocks: Vec<Block>,
     pub chain_db: Arc<tokio_postgres::Client>,
     pub pending_activated_supply_ants: u64,
+    pub pending_state_commit: bool,
     pub dex_pools: HashMap<String, DexPool>,
     pub genesis_path: PathBuf,
     pub epoch_seconds: u64,
@@ -127,6 +128,7 @@ impl NodeState {
             blocks,
             chain_db,
             pending_activated_supply_ants: 0,
+            pending_state_commit: false,
             dex_pools: HashMap::new(),
             genesis_path,
             epoch_seconds,
@@ -412,7 +414,7 @@ impl NodeState {
     }
 
     pub fn has_pending_block_work(&self) -> bool {
-        !self.mempool.is_empty() || self.pending_activated_supply_ants > 0
+        !self.mempool.is_empty() || self.pending_activated_supply_ants > 0 || self.pending_state_commit
     }
 
     pub fn dex_pool_list(&self) -> Vec<DexPoolView> {
@@ -459,6 +461,7 @@ impl NodeState {
             .checked_add(amount)
             .ok_or_else(|| anyhow!("asset balance overflowed"))?;
         account.asset_balances.insert(symbol, new_balance);
+        self.pending_state_commit = true;
         Ok(new_balance)
     }
 
@@ -482,6 +485,7 @@ impl NodeState {
             .checked_add(amount_ants)
             .ok_or_else(|| anyhow!("ANET balance overflowed"))?;
         account.ants_balance = new_balance;
+        self.pending_state_commit = true;
         Ok(new_balance)
     }
 
@@ -527,6 +531,7 @@ impl NodeState {
         };
 
         self.dex_pools.insert(pair_id.clone(), pool);
+        self.pending_state_commit = true;
 
         Ok(DexLiquidityResult {
             pair_id,
@@ -608,6 +613,7 @@ impl NodeState {
             .ok_or_else(|| anyhow!("pool LP overflowed"))?;
         *pool.lp_positions.entry(provider.clone()).or_insert(0) += minted_lp;
         pool.updated_at = Utc::now();
+        self.pending_state_commit = true;
 
         Ok(DexLiquidityResult {
             pair_id,
@@ -748,6 +754,7 @@ impl NodeState {
         }
 
         pool.updated_at = Utc::now();
+        self.pending_state_commit = true;
 
         Ok(DexSwapResult {
             pair_id,
@@ -829,6 +836,7 @@ impl NodeState {
 
         db::store_block_and_update_tip(self.chain_db.as_ref(), &block).await?;
         self.blocks.push(block.clone());
+        self.pending_state_commit = false;
 
         tracing::info!(
             block_height = block.block_height,
