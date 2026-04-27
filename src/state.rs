@@ -441,10 +441,15 @@ impl NodeState {
         }
 
         let symbol = dex::normalize_token_symbol(token_symbol)?;
-        let account = self
-            .accounts
-            .get_mut(&address.trim().to_uppercase())
-            .ok_or_else(|| anyhow!("account not found"))?;
+        let normalized = address.trim().to_uppercase();
+        let account = self.accounts.entry(normalized.clone()).or_insert_with(|| AccountState {
+            address: normalized,
+            ants_balance: 0,
+            activated_ants: 0,
+            total_activated_ants: 0,
+            sessions: 0,
+            asset_balances: HashMap::new(),
+        });
 
         let new_balance = account
             .asset_balances
@@ -462,10 +467,15 @@ impl NodeState {
             return Err(anyhow!("mint amount must be greater than zero"));
         }
 
-        let account = self
-            .accounts
-            .get_mut(&address.trim().to_uppercase())
-            .ok_or_else(|| anyhow!("account not found"))?;
+        let normalized = address.trim().to_uppercase();
+        let account = self.accounts.entry(normalized.clone()).or_insert_with(|| AccountState {
+            address: normalized,
+            ants_balance: 0,
+            activated_ants: 0,
+            total_activated_ants: 0,
+            sessions: 0,
+            asset_balances: HashMap::new(),
+        });
 
         let new_balance = account
             .ants_balance
