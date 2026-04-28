@@ -236,6 +236,24 @@ struct DexSwapExecuteRequest {
     anet_to_token: bool,
 }
 
+#[derive(Debug, Deserialize)]
+struct PiSettlementRequest {
+    pi_payment_id: String,
+    pi_txid: String,
+    pi_amount: String,
+    from_address: String,
+    to_address: String,
+}
+
+#[derive(Debug, Serialize)]
+struct PiSettlementResponse {
+    ok: bool,
+    pi_payment_id: String,
+    pi_txid: String,
+    transaction_recorded: bool,
+    block_event: String,
+}
+
 pub async fn run_server(state: SharedState, bind_addr: SocketAddr) -> Result<()> {
     let context = RpcContext { state };
     let cors = CorsLayer::new()
@@ -262,6 +280,7 @@ pub async fn run_server(state: SharedState, bind_addr: SocketAddr) -> Result<()>
         .route("/dex/pools/add-liquidity", post(post_dex_add_liquidity))
         .route("/dex/swap/quote", post(post_dex_swap_quote))
         .route("/dex/swap/execute", post(post_dex_swap_execute))
+        .route("/pi/settlement", post(post_pi_settlement))
         .route("/web2/account/:address", get(get_web2_account))
         .route("/account/full/:address", get(get_full_account))
         .route("/stats/investor", get(get_investor_metrics))
@@ -807,6 +826,91 @@ async fn post_dex_swap_execute(
         .map_err(bad_request)?;
 
     Ok((StatusCode::OK, Json(result)).into_response())
+}
+
+async fn post_pi_settlement(
+    headers: HeaderMap,
+    AxumState(context): AxumState<RpcContext>,
+    Json(request): Json<PiSettlementRequest>,
+) -> Result<impl IntoResponse, (StatusCode, Json<ApiError>)> {
+    if request_prefers_html(&headers) {
+        return Err(bad_request(anyhow::anyhow!(
+            "HTML requests are not supported for this endpoint"
+        )));
+    }
+
+    // Validate request fields
+    let pi_payment_id = request.pi_payment_id.trim();
+    let pi_txid = request.pi_txid.trim();
+    let pi_amount = request.pi_amount.trim();
+    let from_address = request.from_address.trim().to_uppercase();
+    let to_address = request.to_address.trim().to_uppercase();
+
+    if pi_payment_id.is_empty() {
+        return Err(bad_request(anyhow::anyhow!("pi_payment_id is required")));
+    }
+    if pi_txid.is_empty() {
+        return Err(bad_request(anyhow::anyhow!("pi_txid is required")));
+    }
+    if pi_amount.is_empty() {
+        return Err(bad_request(anyhow::anyhow!("pi_amount is required")));
+    }
+    if from_address.is_empty() {
+        return Err(bad_request(anyhow::anyhow!("from_address is required")));
+    }
+    if to_address.is_empty() {
+        return Err(bad_request(anyhow::anyhow!("to_address is required")));
+    }
+
+    let mut state = context.state.write().await;
+    state
+        .record_pi_settlement(pi_payment_id, pi_txid, pi_amount, &from_address, &to_address)
+        .map_err(bad_request)?;
+
+    // Get current block height (will increment when block is created)
+    let current_block_height = state.blocks.last().map(|b| b.block_height).unwrap_or(0);
+
+    drop(state); // Release lock before making external call
+
+    // Notify Pi backend asynchronously (fire-and-forget to not block response)
+    let pi_backend_url = std::env::var("PI_BACKEND_URL").unwrap_or_else(|_| {
+        "https://pi-backend-q2ye.onrender.com".to_owned()
+    });
+    let pi_payment_id_clone = pi_payment_id.to_string();
+    let pi_txid_clone = pi_txid.to_string();
+    let pi_amount_clone = pi_amount.to_string();
+    let from_address_clone = from_address.clone();
+    let to_address_clone = to_address.clone();
+
+    tokio::spawn(async move {
+        let settlement_payload = serde_json::json!({
+            "pi_payment_id": pi_payment_id_clone,
+            "pi_txid": pi_txid_clone,
+            "pi_amount": pi_amount_clone,
+            "from_address": from_address_clone,
+            "to_address": to_address_clone,
+            "l1_block_height": current_block_height,
+            "l1_block_event": "Pi: Payment Settlement"
+        });
+
+        let client = reqwest::Client::new();
+        let _ = client
+            .post(format!("{}/api/pi/settlement/record", pi_backend_url))
+            .json(&settlement_payload)
+            .send()
+            .await;
+    });
+
+    Ok((
+        StatusCode::OK,
+        Json(PiSettlementResponse {
+            ok: true,
+            pi_payment_id: pi_payment_id.to_owned(),
+            pi_txid: pi_txid.to_owned(),
+            transaction_recorded: true,
+            block_event: "Pi: Payment Settlement".to_owned(),
+        }),
+    ))
 }
 
 async fn get_web2_account(

@@ -773,6 +773,45 @@ impl NodeState {
         })
     }
 
+    pub fn record_pi_settlement(
+        &mut self,
+        pi_payment_id: &str,
+        pi_txid: &str,
+        pi_amount: &str,
+        from_address: &str,
+        to_address: &str,
+    ) -> Result<()> {
+        // Validate addresses
+        if !crate::transaction::is_valid_anet_wallet(from_address) {
+            return Err(anyhow!("invalid from address for Pi settlement transaction"));
+        }
+        if !crate::transaction::is_valid_anet_wallet(to_address) {
+            return Err(anyhow!("invalid to address for Pi settlement transaction"));
+        }
+
+        // Create a settlement transaction recording Pi payment details
+        let memo = format!(
+            "Pi Payment Settlement: paymentId={}, txid={}, amount={}",
+            pi_payment_id, pi_txid, pi_amount
+        );
+
+        let tx = crate::transaction::Transaction {
+            from: from_address.to_uppercase(),
+            to: to_address.to_uppercase(),
+            amount_ants: 1_000, // Minimum fee for bridge transaction
+            fee_ants: 1_000,    // Minimum fee
+            memo,
+            timestamp: Utc::now(),
+        };
+
+        tx.validate()?;
+        self.mempool.push(tx);
+        self.pending_block_event = Some("Pi: Payment Settlement".to_string());
+        self.pending_state_commit = true;
+
+        Ok(())
+    }
+
     fn ensure_eligible_account_mut(&mut self, address: &str) -> Result<&mut AccountState> {
         let account = self
             .accounts

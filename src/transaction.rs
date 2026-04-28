@@ -145,7 +145,7 @@ fn hash_hex(input: &str) -> String {
     hex::encode(hasher.finalize())
 }
 
-fn is_valid_anet_wallet(address: &str) -> bool {
+pub fn is_valid_anet_wallet(address: &str) -> bool {
     address.len() == 40
         && address.starts_with(ANET_ADDRESS_PREFIX)
         && address[4..].bytes().all(|byte| byte.is_ascii_hexdigit())
