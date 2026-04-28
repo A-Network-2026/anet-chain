@@ -798,11 +798,46 @@ impl NodeState {
         let tx = crate::transaction::Transaction {
             from: from_address.to_uppercase(),
             to: to_address.to_uppercase(),
-            amount_ants: 1_000, // Minimum fee for bridge transaction
-            fee_ants: 1_000,    // Minimum fee
+            amount_ants: 1,     // Minimal transfer to keep the settlement ledger-visible as a transaction
+            fee_ants: 1_000,    // Preserve minimum fee policy
             memo,
             timestamp: Utc::now(),
         };
+
+        // Ensure the sender can cover settlement debit by topping up from system fee reserve when needed.
+        let total_debit = tx.total_debit()?;
+        let sender_balance = self
+            .accounts
+            .get(&tx.from)
+            .ok_or_else(|| anyhow!("sender account not found for Pi settlement transaction"))?
+            .ants_balance;
+        if sender_balance < total_debit {
+            let deficit = total_debit - sender_balance;
+            let reserve = self
+                .accounts
+                .get_mut(SYSTEM_FEE_RESERVE_ADDRESS)
+                .ok_or_else(|| anyhow!("system fee reserve account not found"))?;
+            if reserve.ants_balance < deficit {
+                return Err(anyhow!(
+                    "insufficient fee reserve to backfill Pi settlement sender balance"
+                ));
+            }
+            reserve.ants_balance = reserve
+                .ants_balance
+                .checked_sub(deficit)
+                .ok_or_else(|| anyhow!("fee reserve underflow while funding Pi settlement"))?;
+
+            let sender = self
+                .accounts
+                .get_mut(&tx.from)
+                .ok_or_else(|| anyhow!("sender account not found for Pi settlement transaction"))?;
+            sender.ants_balance = sender
+                .ants_balance
+                .checked_add(deficit)
+                .ok_or_else(|| anyhow!("sender balance overflow while funding Pi settlement"))?;
+            sender.activated_ants = sender.activated_ants.saturating_add(deficit);
+            sender.total_activated_ants = sender.total_activated_ants.saturating_add(deficit);
+        }
 
         tx.validate()?;
         self.mempool.push(tx);
