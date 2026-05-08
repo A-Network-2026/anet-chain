@@ -33,7 +33,7 @@ services:
       - key: ANET_EXPLORER_AUTH_REQUIRED
         value: true
       - key: ANET_ALLOW_INELIGIBLE_WALLET_TEST
-        value: false
+        value: true
       - key: ANET_TEST_FAUCET_ENABLED
         value: false
       - key: ANET_GENESIS_PATH
