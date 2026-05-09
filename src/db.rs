@@ -403,14 +403,22 @@ pub async fn load_dashboard_metrics(client: &Client) -> Result<DashboardMetrics>
         .map(|row| row.get::<_, bool>(2))
         .unwrap_or(false);
 
+    let total_real_miners = real_miners.get::<_, i64>(0).max(0) as u64;
+    let active_miners_strict = user_stats.get::<_, i64>(2).max(0) as u64;
+    let total_active_miners = if active_miners_strict == 0 && total_real_miners > 0 {
+        total_real_miners
+    } else {
+        active_miners_strict
+    };
+
     Ok(DashboardMetrics {
         total_accumulated_ants,
         total_anet_claimed_ants,
         total_registered_accounts: registered.get::<_, i64>(0).max(0) as u64,
-        total_real_miners: real_miners.get::<_, i64>(0).max(0) as u64,
+        total_real_miners,
         total_workers: user_stats.get::<_, i64>(0).max(0) as u64,
         users_online: user_stats.get::<_, i64>(1).max(0) as u64,
-        total_active_miners: user_stats.get::<_, i64>(2).max(0) as u64,
+        total_active_miners,
         total_eligible_users: user_stats.get::<_, i64>(3).max(0) as u64,
         total_converted_users: user_stats.get::<_, i64>(4).max(0) as u64,
         total_sessions,
