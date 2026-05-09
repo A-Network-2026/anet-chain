@@ -723,12 +723,14 @@ async fn post_dex_create_pool(
     Json(request): Json<DexCreatePoolRequest>,
 ) -> Result<impl IntoResponse, (StatusCode, Json<ApiError>)> {
     if explorer_auth_required() {
-        let wallet = authenticated_wallet_from_headers(&headers)
-            .ok_or_else(|| unauthorized("wallet login is required".to_owned()))?;
-        if request.provider.trim().to_uppercase() != wallet {
-            return Err(unauthorized(
-                "provider wallet must match authenticated wallet session".to_owned(),
-            ));
+        if let Some(wallet) = authenticated_wallet_from_headers(&headers) {
+            if request.provider.trim().to_uppercase() != wallet {
+                return Err(unauthorized(
+                    "provider wallet must match authenticated wallet session".to_owned(),
+                ));
+            }
+        } else if !trusted_dex_backend_from_headers(&headers) {
+            return Err(unauthorized("wallet login is required".to_owned()));
         }
     }
 
@@ -758,12 +760,14 @@ async fn post_dex_add_liquidity(
     Json(request): Json<DexAddLiquidityRequest>,
 ) -> Result<impl IntoResponse, (StatusCode, Json<ApiError>)> {
     if explorer_auth_required() {
-        let wallet = authenticated_wallet_from_headers(&headers)
-            .ok_or_else(|| unauthorized("wallet login is required".to_owned()))?;
-        if request.provider.trim().to_uppercase() != wallet {
-            return Err(unauthorized(
-                "provider wallet must match authenticated wallet session".to_owned(),
-            ));
+        if let Some(wallet) = authenticated_wallet_from_headers(&headers) {
+            if request.provider.trim().to_uppercase() != wallet {
+                return Err(unauthorized(
+                    "provider wallet must match authenticated wallet session".to_owned(),
+                ));
+            }
+        } else if !trusted_dex_backend_from_headers(&headers) {
+            return Err(unauthorized("wallet login is required".to_owned()));
         }
     }
 
@@ -808,12 +812,14 @@ async fn post_dex_swap_execute(
     Json(request): Json<DexSwapExecuteRequest>,
 ) -> Result<impl IntoResponse, (StatusCode, Json<ApiError>)> {
     if explorer_auth_required() {
-        let wallet = authenticated_wallet_from_headers(&headers)
-            .ok_or_else(|| unauthorized("wallet login is required".to_owned()))?;
-        if request.trader.trim().to_uppercase() != wallet {
-            return Err(unauthorized(
-                "trader wallet must match authenticated wallet session".to_owned(),
-            ));
+        if let Some(wallet) = authenticated_wallet_from_headers(&headers) {
+            if request.trader.trim().to_uppercase() != wallet {
+                return Err(unauthorized(
+                    "trader wallet must match authenticated wallet session".to_owned(),
+                ));
+            }
+        } else if !trusted_dex_backend_from_headers(&headers) {
+            return Err(unauthorized("wallet login is required".to_owned()));
         }
     }
 
@@ -4041,6 +4047,20 @@ fn authenticated_wallet_from_headers(headers: &HeaderMap) -> Option<String> {
     }
 
     Some(wallet)
+}
+
+fn trusted_dex_backend_from_headers(headers: &HeaderMap) -> bool {
+    let expected_key = std::env::var("ANET_DEX_ADMIN_KEY").unwrap_or_default();
+    if expected_key.is_empty() {
+        return false;
+    }
+
+    headers
+        .get("x-anet-admin-key")
+        .and_then(|value| value.to_str().ok())
+        .map(str::trim)
+        .map(|provided| provided == expected_key)
+        .unwrap_or(false)
 }
 
 fn sanitize_explorer_next_path(next: Option<&str>) -> String {
