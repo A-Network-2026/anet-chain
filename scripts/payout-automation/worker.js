@@ -1,59 +1,223 @@
-const fs = require('fs');
-const path = require('path');
-const { execSync } = require('child_process');
+const fs = require("fs");
 
-const CONFIG_PATH = process.env.CONFIG_PATH || './config.json';
-const QUEUE_PATH = process.env.QUEUE_PATH || './queue.json';
-const STATE_PATH = process.env.STATE_PATH || './state.json';
-const BASE_URL = process.env.BASE_URL || 'https://anet-private-mainnet.onrender.com';
-const PAYOUT_EXECUTOR_URL = process.env.PAYOUT_EXECUTOR_URL || 'https://anet-payout-executor.onrender.com/execute';
-const PAYOUT_EXECUTOR_API_KEY = process.env.PAYOUT_EXECUTOR_API_KEY || '';
+const CONFIG_PATH = process.env.CONFIG_PATH || "./config.json";
+const QUEUE_PATH = process.env.QUEUE_PATH || "./queue.json";
+const STATE_PATH = process.env.STATE_PATH || "./state.json";
+const BASE_URL = process.env.BASE_URL || "https://anet-private-mainnet.onrender.com";
+const PAYOUT_EXECUTOR_URL =
+  process.env.PAYOUT_EXECUTOR_URL || "https://anet-payout-executor.onrender.com/execute";
+const PAYOUT_EXECUTOR_API_KEY = process.env.PAYOUT_EXECUTOR_API_KEY || "";
+
+function loadJson(filePath) {
+  return JSON.parse(fs.readFileSync(filePath, "utf8"));
+}
+
+function saveJson(filePath, obj) {
+  fs.writeFileSync(filePath, JSON.stringify(obj, null, 2), "utf8");
+}
 
 function ensureConfigExists() {
-  if (!fs.existsSync(CONFIG_PATH)) {
-    const defaultConfig = {
-      base_url: BASE_URL,
-      payout_executor_url: PAYOUT_EXECUTOR_URL,
-      payout_executor_api_key: PAYOUT_EXECUTOR_API_KEY,
-      dry_run: false,
-      min_sessions: 1000,
-      max_payout_usdc_per_user_per_day: 5,
-      max_total_payout_usdc_per_hour: 25,
-      reserve_ratio_min: 1.2,
-      current_reserve_usdc: 100,
-      current_pending_liabilities_usdc: 0,
-      max_retries: 3,
-      chain_activity_enabled: true,
-      chain_activity_source: 'inapp'
-    };
-    fs.writeFileSync(CONFIG_PATH, JSON.stringify(defaultConfig, null, 2));
-    console.log(`Created default config at ${CONFIG_PATH}`);
+  if (fs.existsSync(CONFIG_PATH)) {
+    return;
   }
+
+  const defaultConfig = {
+    base_url: BASE_URL,
+    payout_executor_url: PAYOUT_EXECUTOR_URL,
+    payout_executor_api_key: PAYOUT_EXECUTOR_API_KEY,
+    dry_run: false,
+    min_sessions: 1000,
+    max_payout_usdc_per_user_per_day: 5,
+    max_total_payout_usdc_per_hour: 25,
+    reserve_ratio_min: 1.2,
+    current_reserve_usdc: 100,
+    current_pending_liabilities_usdc: 0,
+    max_retries: 3,
+    chain_activity_enabled: true,
+    chain_activity_source: "inapp",
+  };
+
+  saveJson(CONFIG_PATH, defaultConfig);
+  console.log(`Created default config at ${CONFIG_PATH}`);
 }
 
 function ensureQueueExists() {
   if (!fs.existsSync(QUEUE_PATH)) {
-    const defaultQueue = { items: [] };
-    fs.writeFileSync(QUEUE_PATH, JSON.stringify(defaultQueue, null, 2));
+    saveJson(QUEUE_PATH, { items: [] });
     console.log(`Created default queue at ${QUEUE_PATH}`);
   }
 }
 
 function ensureStateExists() {
-  if (!fs.existsSync(STATE_PATH)) {
-    const defaultState = {
-      processed_request_ids: [],
-      processed_swap_references: [],
-      hourly_window_start: new Date().toISOString(),
-      hourly_paid_total_usdc: 0,
-      user_daily_paid_usdc: {}
-    };
-    fs.writeFileSync(STATE_PATH, JSON.stringify(defaultState, null, 2));
-    console.log(`Created default state at ${STATE_PATH}`);
+  if (fs.existsSync(STATE_PATH)) {
+    return;
+  }
+
+  const defaultState = {
+    processed_request_ids: [],
+    processed_swap_references: [],
+    hourly_window_start: new Date().toISOString(),
+    hourly_paid_total_usdc: 0,
+    user_daily_paid_usdc: {},
+  };
+  saveJson(STATE_PATH, defaultState);
+  console.log(`Created default state at ${STATE_PATH}`);
+}
+
+function ensureStateShape(state) {
+  state.processed_request_ids = Array.isArray(state.processed_request_ids)
+    ? state.processed_request_ids
+    : [];
+  state.processed_swap_references = Array.isArray(state.processed_swap_references)
+    ? state.processed_swap_references
+    : [];
+  state.user_daily_paid_usdc = state.user_daily_paid_usdc && typeof state.user_daily_paid_usdc === "object"
+    ? state.user_daily_paid_usdc
+    : {};
+  state.hourly_paid_total_usdc = Number(state.hourly_paid_total_usdc || 0);
+  state.hourly_window_start = state.hourly_window_start || new Date().toISOString();
+}
+
+function getReserveRatio(config) {
+  const liabilities = Number(config.current_pending_liabilities_usdc || 0);
+  const reserve = Number(config.current_reserve_usdc || 0);
+  if (liabilities <= 0) {
+    return 999999.0;
+  }
+  return reserve / liabilities;
+}
+
+function ensureHourlyWindow(state) {
+  const now = new Date();
+  const start = new Date(state.hourly_window_start);
+  if (Number.isNaN(start.getTime()) || (now.getTime() - start.getTime()) / 3600000 >= 1) {
+    state.hourly_window_start = now.toISOString();
+    state.hourly_paid_total_usdc = 0;
   }
 }
 
-function runWorker() {
+function getUserDayKey(wallet) {
+  const today = new Date().toISOString().slice(0, 10);
+  return `${today}|${String(wallet || "").toUpperCase()}`;
+}
+
+async function fetchJson(url, options = {}) {
+  const response = await fetch(url, options);
+  const text = await response.text();
+  let data = {};
+  if (text) {
+    try {
+      data = JSON.parse(text);
+    } catch {
+      data = { raw: text };
+    }
+  }
+  if (!response.ok) {
+    const message = typeof data.error === "string" ? data.error : `${response.status} ${response.statusText}`;
+    throw new Error(message);
+  }
+  return data;
+}
+
+async function getWeb2Eligibility(baseUrl, wallet) {
+  try {
+    const normalizedBase = String(baseUrl || "").replace(/\/+$/, "");
+    const response = await fetchJson(`${normalizedBase}/web2/account/${wallet}`);
+    return {
+      found: true,
+      sessions: Number(response.sessions || 0),
+      is_eligible: Boolean(response.is_eligible),
+    };
+  } catch {
+    return {
+      found: false,
+      sessions: 0,
+      is_eligible: false,
+    };
+  }
+}
+
+async function invokePayoutExecutor(config, item) {
+  if (!config.payout_executor_url) {
+    return { ok: false, error: "payout_executor_url is not configured", tx_hash: "" };
+  }
+
+  const headers = { "Content-Type": "application/json" };
+  if (config.payout_executor_api_key) {
+    headers["X-Api-Key"] = config.payout_executor_api_key;
+  }
+
+  const payload = {
+    request_id: item.request_id,
+    user_wallet: item.user_wallet,
+    destination_bsc_address: item.destination_bsc_address,
+    usdc_amount: Number(item.usdc_amount),
+    asset: "USDC",
+    network: "BSC",
+    swap_reference: item.swap_reference,
+  };
+
+  try {
+    const response = await fetchJson(config.payout_executor_url, {
+      method: "POST",
+      headers,
+      body: JSON.stringify(payload),
+    });
+
+    const ok = response.status === "ok" || response.status === "sent" || response.ok === true;
+    return {
+      ok,
+      error: ok ? "" : "executor returned non-ok response",
+      tx_hash: String(response.tx_hash || ""),
+    };
+  } catch (error) {
+    return {
+      ok: false,
+      error: error.message,
+      tx_hash: "",
+    };
+  }
+}
+
+async function invokeOnchainPayoutActivity(config, item, txHash) {
+  const enabled = config.chain_activity_enabled !== undefined ? Boolean(config.chain_activity_enabled) : true;
+  if (!enabled) {
+    return { ok: true, error: "" };
+  }
+
+  let activityUrl = String(config.chain_activity_url || "").trim();
+  if (!activityUrl) {
+    const baseUrl = String(config.base_url || "").replace(/\/+$/, "");
+    if (!baseUrl) {
+      return { ok: false, error: "base_url is empty for chain activity" };
+    }
+    activityUrl = `${baseUrl}/app/activity`;
+  }
+
+  const source = config.chain_activity_source === "web" ? "web" : "inapp";
+  const payload = {
+    source,
+    action: "payout_sent",
+    status: "success",
+    detail: `request_id=${item.request_id};wallet=${item.user_wallet};destination=${item.destination_bsc_address};usdc=${item.usdc_amount};tx_hash=${txHash}`,
+  };
+
+  try {
+    const response = await fetchJson(activityUrl, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(payload),
+    });
+    if (response.status === "accepted") {
+      return { ok: true, error: "" };
+    }
+    return { ok: false, error: "chain activity returned non-accepted response" };
+  } catch (error) {
+    return { ok: false, error: error.message };
+  }
+}
+
+async function runWorker() {
   console.log(`[${new Date().toISOString()}] Starting payout worker cycle...`);
 
   try {
@@ -61,38 +225,149 @@ function runWorker() {
     ensureQueueExists();
     ensureStateExists();
 
-    const workerScript = path.join(__dirname, 'auto_payout_worker.ps1');
-    if (!fs.existsSync(workerScript)) {
-      console.error(`Worker script not found: ${workerScript}`);
-      process.exit(1);
+    const config = loadJson(CONFIG_PATH);
+    const queue = loadJson(QUEUE_PATH);
+    const state = loadJson(STATE_PATH);
+
+    if (!Array.isArray(queue.items)) {
+      throw new Error("Queue file must contain items array");
     }
 
-    // Run PowerShell worker
-    const cmd = `powershell.exe -NoProfile -ExecutionPolicy Bypass -File "${workerScript}" -ConfigPath "${CONFIG_PATH}" -QueuePath "${QUEUE_PATH}" -StatePath "${STATE_PATH}"`;
-    
-    try {
-      const output = execSync(cmd, { encoding: 'utf8' });
-      console.log(output);
-      console.log(`[${new Date().toISOString()}] Payout worker cycle completed successfully`);
-    } catch (err) {
-      console.error(`[${new Date().toISOString()}] Worker execution error:`);
-      console.error(err.message);
-      if (err.stdout) console.log('STDOUT:', err.stdout);
-      if (err.stderr) console.log('STDERR:', err.stderr);
-      process.exit(1);
+    ensureStateShape(state);
+    ensureHourlyWindow(state);
+
+    const maxRetries = Number(config.max_retries || 3);
+    const hourlyMax = Number(config.max_total_payout_usdc_per_hour || 0);
+    const perUserDailyMax = Number(config.max_payout_usdc_per_user_per_day || 0);
+    const minSessions = Number(config.min_sessions || 0);
+    const reserveRatioMin = Number(config.reserve_ratio_min || 0);
+    const reserveRatio = getReserveRatio(config);
+    const nowIso = new Date().toISOString();
+    let processedCount = 0;
+
+    for (const item of queue.items) {
+      if (item.status !== "pending") {
+        continue;
+      }
+
+      const requestId = String(item.request_id || "");
+      const swapRef = String(item.swap_reference || "");
+      const wallet = String(item.user_wallet || "").toUpperCase();
+      const amount = Number(item.usdc_amount || 0);
+
+      if (!requestId || !wallet || amount <= 0) {
+        item.status = "rejected";
+        item.last_error = "invalid payout request fields";
+        item.updated_at = nowIso;
+        continue;
+      }
+
+      if (state.processed_request_ids.includes(requestId)) {
+        item.status = "duplicate";
+        item.last_error = "request_id already processed";
+        item.updated_at = nowIso;
+        continue;
+      }
+
+      if (swapRef && state.processed_swap_references.includes(swapRef)) {
+        item.status = "duplicate";
+        item.last_error = "swap_reference already processed";
+        item.updated_at = nowIso;
+        continue;
+      }
+
+      const testMode = Boolean(config.test_mode_skip_web2_eligibility);
+      if (!testMode) {
+        const eligibility = await getWeb2Eligibility(config.base_url, wallet);
+        if (!eligibility.found) {
+          item.last_error = "wallet not found in web2 ledger";
+          item.updated_at = nowIso;
+          continue;
+        }
+        if (eligibility.sessions < minSessions || !eligibility.is_eligible) {
+          item.last_error = "wallet not eligible yet";
+          item.updated_at = nowIso;
+          continue;
+        }
+      }
+
+      if (reserveRatio < reserveRatioMin) {
+        item.last_error = "reserve ratio below minimum threshold";
+        item.updated_at = nowIso;
+        continue;
+      }
+
+      const userDayKey = getUserDayKey(wallet);
+      const userPaidToday = Number(state.user_daily_paid_usdc[userDayKey] || 0);
+
+      if (userPaidToday + amount > perUserDailyMax) {
+        item.last_error = "daily per-user payout cap exceeded";
+        item.updated_at = nowIso;
+        continue;
+      }
+
+      if (Number(state.hourly_paid_total_usdc || 0) + amount > hourlyMax) {
+        item.last_error = "hourly total payout cap exceeded";
+        item.updated_at = nowIso;
+        continue;
+      }
+
+      if (Boolean(config.dry_run)) {
+        item.status = "simulated_paid";
+        item.payout_tx_hash = `dryrun-${requestId}`;
+        item.paid_at = nowIso;
+        item.updated_at = nowIso;
+      } else {
+        const result = await invokePayoutExecutor(config, item);
+        if (!result.ok) {
+          const nextRetries = Number(item.retries || 0) + 1;
+          item.retries = nextRetries;
+          item.last_error = result.error;
+          item.updated_at = nowIso;
+          if (nextRetries >= maxRetries) {
+            item.status = "failed";
+          }
+          continue;
+        }
+
+        item.status = "paid";
+        item.payout_tx_hash = result.tx_hash;
+        item.paid_at = nowIso;
+        item.updated_at = nowIso;
+
+        const chainActivity = await invokeOnchainPayoutActivity(config, item, result.tx_hash);
+        item.chain_activity_error = chainActivity.ok ? "" : chainActivity.error;
+      }
+
+      state.processed_request_ids.push(requestId);
+      if (swapRef) {
+        state.processed_swap_references.push(swapRef);
+      }
+
+      state.hourly_paid_total_usdc = Number(state.hourly_paid_total_usdc || 0) + amount;
+      state.user_daily_paid_usdc[userDayKey] = userPaidToday + amount;
+      processedCount += 1;
     }
-  } catch (err) {
-    console.error(`[${new Date().toISOString()}] Unexpected error:`, err.message);
-    process.exit(1);
+
+    saveJson(QUEUE_PATH, queue);
+    saveJson(STATE_PATH, state);
+
+    console.log(`Processed payout items: ${processedCount}`);
+    console.log(`Hourly total paid (USDC): ${state.hourly_paid_total_usdc}`);
+    console.log(`Reserve ratio: ${reserveRatio}`);
+    console.log(`[${new Date().toISOString()}] Payout worker cycle completed successfully`);
+  } catch (error) {
+    console.error(`[${new Date().toISOString()}] Worker execution error:`);
+    console.error(error.stack || error.message);
   }
 }
 
-// Run immediately on start
 runWorker();
 
-// Schedule recurring runs (optional, for local testing)
 if (process.env.SCHEDULE_INTERVAL_MINUTES) {
-  const interval = parseInt(process.env.SCHEDULE_INTERVAL_MINUTES, 10) * 60 * 1000;
-  console.log(`Scheduling worker to run every ${interval / 1000 / 60} minutes`);
-  setInterval(runWorker, interval);
+  const interval = Number(process.env.SCHEDULE_INTERVAL_MINUTES) * 60 * 1000;
+  if (Number.isFinite(interval) && interval > 0) {
+    console.log(`Scheduling worker to run every ${interval / 1000 / 60} minutes`);
+    setInterval(runWorker, interval);
+  }
 }
