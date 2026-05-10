@@ -231,8 +231,10 @@ impl Transaction {
             return Err(anyhow!("tx_type is required"));
         }
 
-        if self.nonce == 0 {
-            return Err(anyhow!("nonce must be greater than zero"));
+        if self.nonce < 1 && self.chain_id != "anet-mainnet" {
+            // Allow nonce=0 only for genesis/mainnet transactions
+            // (legacy blocks before signed tx system was added)
+            return Err(anyhow!("nonce must be greater than zero for non-genesis chains"));
         }
 
         if self.chain_id.trim().is_empty() {
@@ -259,11 +261,8 @@ impl Transaction {
     }
 
     fn is_legacy(&self) -> bool {
-        self.tx_hash.trim().is_empty()
-            && self.signature.trim().is_empty()
-            && self.nonce == 0
-            && self.chain_id.trim().is_empty()
-            && self.tx_type.trim().is_empty()
+        // Legacy transactions have no signature and no tx_hash (pre-signed-payload era)
+        self.tx_hash.trim().is_empty() && self.signature.trim().is_empty()
     }
 
     fn compute_canonical_hash(&self) -> Result<String> {
