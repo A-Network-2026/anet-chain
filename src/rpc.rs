@@ -9,7 +9,9 @@ use anyhow::Result;
 use axum::{
     extract::{Form, Path, Query, State as AxumState},
     http::{
-        header::{ACCEPT, CACHE_CONTROL, CONTENT_TYPE, COOKIE, SET_COOKIE, USER_AGENT},
+        header::{
+            HeaderName, ACCEPT, CACHE_CONTROL, CONTENT_TYPE, COOKIE, SET_COOKIE, USER_AGENT,
+        },
         HeaderMap, HeaderValue, Method, StatusCode,
     },
     response::{Html, IntoResponse, Redirect},
@@ -22,7 +24,7 @@ use tokio::sync::RwLock;
 use tokio::time::timeout;
 use tower_http::{
     compression::CompressionLayer,
-    cors::{Any, CorsLayer},
+    cors::CorsLayer,
 };
 
 use crate::{
@@ -341,7 +343,15 @@ pub async fn run_server(state: SharedState, bind_addr: SocketAddr) -> Result<()>
         .allow_origin(allowed_origins)
         .allow_credentials(true)
         .allow_methods([Method::GET, Method::POST, Method::OPTIONS])
-        .allow_headers(Any);
+        .allow_headers([
+            ACCEPT,
+            CONTENT_TYPE,
+            COOKIE,
+            SET_COOKIE,
+            USER_AGENT,
+            HeaderName::from_static("authorization"),
+            HeaderName::from_static("x-requested-with"),
+        ]);
 
     let router = Router::new()
         .route("/", get(root))
