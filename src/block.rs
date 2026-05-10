@@ -56,6 +56,30 @@ struct BlockHashPayloadLegacy<'a> {
     fee_per_miner: u64,
 }
 
+#[derive(Debug, Clone, Serialize)]
+struct LegacyTransactionHashPayload {
+    from: String,
+    to: String,
+    amount_ants: u64,
+    fee_ants: u64,
+    #[serde(skip_serializing_if = "String::is_empty")]
+    memo: String,
+    timestamp: DateTime<Utc>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+struct BlockHashPayloadLegacyTx {
+    block_height: u64,
+    epoch_start: DateTime<Utc>,
+    epoch_end: DateTime<Utc>,
+    previous_hash: String,
+    transactions: Vec<LegacyTransactionHashPayload>,
+    activated_supply_ants: u64,
+    total_fees_ants: u64,
+    miners: Vec<String>,
+    fee_per_miner: u64,
+}
+
 impl Block {
     pub fn new(
         block_height: u64,
@@ -144,6 +168,38 @@ impl Block {
         Ok(hex::encode(hasher.finalize()))
     }
 
+    fn compute_hash_legacy_tx_shape(&self) -> Result<String> {
+        let legacy_transactions = self
+            .transactions
+            .iter()
+            .map(|tx| LegacyTransactionHashPayload {
+                from: tx.from.clone(),
+                to: tx.to.clone(),
+                amount_ants: tx.amount_ants,
+                fee_ants: tx.fee_ants,
+                memo: tx.memo.clone(),
+                timestamp: tx.timestamp,
+            })
+            .collect::<Vec<_>>();
+
+        let payload = BlockHashPayloadLegacyTx {
+            block_height: self.block_height,
+            epoch_start: self.epoch_start,
+            epoch_end: self.epoch_end,
+            previous_hash: self.previous_hash.clone(),
+            transactions: legacy_transactions,
+            activated_supply_ants: self.activated_supply_ants,
+            total_fees_ants: self.total_fees_ants,
+            miners: self.miners.clone(),
+            fee_per_miner: self.fee_per_miner,
+        };
+
+        let encoded = serde_json::to_vec(&payload)?;
+        let mut hasher = Sha256::new();
+        hasher.update(encoded);
+        Ok(hex::encode(hasher.finalize()))
+    }
+
     pub fn validate_hash(&self) -> Result<bool> {
         let new_hash = self.compute_hash()?;
         if self.hash == new_hash {
@@ -155,6 +211,16 @@ impl Block {
         if self.hash == legacy_hash {
             tracing::warn!(
                 "block {} validated using legacy hash format (pre-events); new deployments will use v2 format",
+                self.block_height
+            );
+            return Ok(true);
+        }
+
+        // Oldest chains hashed transactions before signed fields existed on Transaction.
+        let legacy_tx_shape_hash = self.compute_hash_legacy_tx_shape()?;
+        if self.hash == legacy_tx_shape_hash {
+            tracing::warn!(
+                "block {} validated using legacy transaction hash shape; new deployments will use v2 format",
                 self.block_height
             );
             return Ok(true);
