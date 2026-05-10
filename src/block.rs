@@ -43,6 +43,19 @@ struct BlockHashPayload<'a> {
     token_registry: &'a HashMap<String, Anrc20Token>,
 }
 
+#[derive(Debug, Clone, Serialize)]
+struct BlockHashPayloadLegacy<'a> {
+    block_height: u64,
+    epoch_start: DateTime<Utc>,
+    epoch_end: DateTime<Utc>,
+    previous_hash: &'a str,
+    transactions: &'a [Transaction],
+    activated_supply_ants: u64,
+    total_fees_ants: u64,
+    miners: &'a [String],
+    fee_per_miner: u64,
+}
+
 impl Block {
     pub fn new(
         block_height: u64,
@@ -113,8 +126,41 @@ impl Block {
         Ok(hex::encode(hasher.finalize()))
     }
 
+    fn compute_hash_legacy(&self) -> Result<String> {
+        let payload = BlockHashPayloadLegacy {
+            block_height: self.block_height,
+            epoch_start: self.epoch_start,
+            epoch_end: self.epoch_end,
+            previous_hash: &self.previous_hash,
+            transactions: &self.transactions,
+            activated_supply_ants: self.activated_supply_ants,
+            total_fees_ants: self.total_fees_ants,
+            miners: &self.miners,
+            fee_per_miner: self.fee_per_miner,
+        };
+        let encoded = serde_json::to_vec(&payload)?;
+        let mut hasher = Sha256::new();
+        hasher.update(encoded);
+        Ok(hex::encode(hasher.finalize()))
+    }
+
     pub fn validate_hash(&self) -> Result<bool> {
-        Ok(self.hash == self.compute_hash()?)
+        let new_hash = self.compute_hash()?;
+        if self.hash == new_hash {
+            return Ok(true);
+        }
+
+        // Try legacy hash computation for backward compatibility with pre-events blocks
+        let legacy_hash = self.compute_hash_legacy()?;
+        if self.hash == legacy_hash {
+            tracing::warn!(
+                "block {} validated using legacy hash format (pre-events); new deployments will use v2 format",
+                self.block_height
+            );
+            return Ok(true);
+        }
+
+        Ok(false)
     }
 
     pub fn validate_structure(&self) -> Result<()> {
