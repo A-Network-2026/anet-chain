@@ -2,8 +2,9 @@ use anyhow::Result;
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
+use std::collections::HashMap;
 
-use crate::transaction::Transaction;
+use crate::{dex::DexPool, events::ChainEvent, token::Anrc20Token, transaction::Transaction};
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Block {
@@ -18,6 +19,12 @@ pub struct Block {
     pub miners: Vec<String>,
     pub fee_per_miner: u64,
     pub block_event: Option<String>,
+    #[serde(default)]
+    pub events: Vec<ChainEvent>,
+    #[serde(default)]
+    pub dex_pools: HashMap<String, DexPool>,
+    #[serde(default)]
+    pub token_registry: HashMap<String, Anrc20Token>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -31,6 +38,9 @@ struct BlockHashPayload<'a> {
     total_fees_ants: u64,
     miners: &'a [String],
     fee_per_miner: u64,
+    events: &'a [ChainEvent],
+    dex_pools: &'a HashMap<String, DexPool>,
+    token_registry: &'a HashMap<String, Anrc20Token>,
 }
 
 impl Block {
@@ -43,6 +53,9 @@ impl Block {
         activated_supply_ants: u64,
         miners: Vec<String>,
         block_event: Option<String>,
+        events: Vec<ChainEvent>,
+        dex_pools: HashMap<String, DexPool>,
+        token_registry: HashMap<String, Anrc20Token>,
     ) -> Result<Self> {
         if epoch_end <= epoch_start {
             anyhow::bail!("block epoch_end must be greater than epoch_start");
@@ -71,6 +84,9 @@ impl Block {
             miners,
             fee_per_miner,
             block_event,
+            events,
+            dex_pools,
+            token_registry,
         };
         block.hash = block.compute_hash()?;
         Ok(block)
@@ -87,6 +103,9 @@ impl Block {
             total_fees_ants: self.total_fees_ants,
             miners: &self.miners,
             fee_per_miner: self.fee_per_miner,
+            events: &self.events,
+            dex_pools: &self.dex_pools,
+            token_registry: &self.token_registry,
         };
         let encoded = serde_json::to_vec(&payload)?;
         let mut hasher = Sha256::new();

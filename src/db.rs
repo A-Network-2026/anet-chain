@@ -1102,6 +1102,9 @@ pub async fn ensure_chain_initialized(
         0,
         Vec::new(),
         None,
+        Vec::new(),
+        std::collections::HashMap::new(),
+        std::collections::HashMap::new(),
     )?;
 
     store_block_and_update_tip(client, &genesis_block).await?;

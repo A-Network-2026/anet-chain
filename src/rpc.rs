@@ -31,7 +31,11 @@ use crate::{
     db,
     dex::DexLiquidityResult,
     state::{self, AccountView, SharedState},
-    transaction::{derive_address_from_seed, wallet_seed_matches, TransactionRequest},
+    token::Anrc20TokenView,
+    transaction::{
+        derive_address_from_seed, verify_signed_action_authorization, wallet_seed_matches,
+        SignedActionAuthorization, SignedTransactionRequest,
+    },
 };
 
 const EXPLORER_CSS: &str = include_str!("explorer_assets/explorer.css");
@@ -245,10 +249,12 @@ struct AdminDexAddLiquidityRequest {
 struct AdminDexSwapExecuteRequest {
     admin_key: String,
     trader: String,
-    sender_seed: String,
+    auth: SignedActionAuthorization,
     token_symbol: String,
     amount_in: u64,
     anet_to_token: bool,
+    min_amount_out: Option<u64>,
+    deadline_block: Option<u64>,
 }
 
 #[derive(Debug, Serialize)]
@@ -268,7 +274,7 @@ struct AdminMintAnetResponse {
 #[derive(Debug, Deserialize)]
 struct DexCreatePoolRequest {
     provider: String,
-    sender_seed: String,
+    auth: SignedActionAuthorization,
     token_symbol: String,
     anet_amount_ants: u64,
     token_amount_units: u64,
@@ -278,7 +284,7 @@ struct DexCreatePoolRequest {
 #[derive(Debug, Deserialize)]
 struct DexAddLiquidityRequest {
     provider: String,
-    sender_seed: String,
+    auth: SignedActionAuthorization,
     token_symbol: String,
     anet_amount_ants: u64,
     token_amount_units: u64,
@@ -294,23 +300,25 @@ struct DexSwapQuoteRequest {
 #[derive(Debug, Deserialize)]
 struct DexSwapExecuteRequest {
     trader: String,
-    sender_seed: String,
+    auth: SignedActionAuthorization,
     token_symbol: String,
     amount_in: u64,
     anet_to_token: bool,
+    min_amount_out: Option<u64>,
+    deadline_block: Option<u64>,
 }
 
 #[derive(Debug, Deserialize)]
 struct DexWrapRequest {
     wallet: String,
-    sender_seed: String,
+    auth: SignedActionAuthorization,
     amount_ants: u64,
 }
 
 #[derive(Debug, Deserialize)]
 struct DexUnwrapRequest {
     wallet: String,
-    sender_seed: String,
+    auth: SignedActionAuthorization,
     amount_units: u64,
 }
 
@@ -348,6 +356,66 @@ struct PiSettlementResponse {
     pi_txid: String,
     transaction_recorded: bool,
     block_event: String,
+}
+
+#[derive(Debug, Deserialize)]
+struct Anrc20CreateRequest {
+    auth: SignedActionAuthorization,
+    symbol: String,
+    name: String,
+    decimals: u8,
+    initial_supply: Option<u64>,
+    mintable: Option<bool>,
+}
+
+#[derive(Debug, Deserialize)]
+struct Anrc20MintRequest {
+    auth: SignedActionAuthorization,
+    to: String,
+    symbol: String,
+    amount: u64,
+}
+
+#[derive(Debug, Deserialize)]
+struct Anrc20TransferRequest {
+    auth: SignedActionAuthorization,
+    to: String,
+    symbol: String,
+    amount: u64,
+}
+
+#[derive(Debug, Serialize)]
+struct Anrc20TransferResponse {
+    status: &'static str,
+    symbol: String,
+    from: String,
+    to: String,
+    amount: u64,
+}
+
+#[derive(Debug, Deserialize)]
+struct AppActivityRequest {
+    source: String,
+    action: String,
+    #[serde(default)]
+    wallet: Option<String>,
+    #[serde(default)]
+    screen: Option<String>,
+    #[serde(default)]
+    status: Option<String>,
+    #[serde(default)]
+    client_version: Option<String>,
+    #[serde(default)]
+    detail: Option<String>,
+    #[serde(default)]
+    auth: Option<SignedActionAuthorization>,
+}
+
+#[derive(Debug, Serialize)]
+struct AppActivityResponse {
+    status: &'static str,
+    source: String,
+    action: String,
 }
 
 pub async fn run_server(state: SharedState, bind_addr: SocketAddr) -> Result<()> {
@@ -398,6 +466,13 @@ pub async fn run_server(state: SharedState, bind_addr: SocketAddr) -> Result<()>
         .route("/dex/pools/add-liquidity", post(post_dex_add_liquidity))
         .route("/dex/swap/quote", post(post_dex_swap_quote))
         .route("/dex/swap/execute", post(post_dex_swap_execute))
+        .route("/tokens/anrc20", get(get_anrc20_tokens))
+        .route("/tokens/anrc20/:symbol", get(get_anrc20_token))
+        .route("/tokens/anrc20/create", post(post_anrc20_create))
+        .route("/tokens/anrc20/mint", post(post_anrc20_mint))
+        .route("/tokens/anrc20/transfer", post(post_anrc20_transfer))
+        .route("/app/activity", post(post_app_activity))
+        .route("/ui/activity", post(post_app_activity))
         .route("/pi/settlement", post(post_pi_settlement))
         .route("/web2/account/:address", get(get_web2_account))
         .route("/account/full/:address", get(get_full_account))
@@ -464,7 +539,10 @@ async fn explorer_login_page(
     Html(render_explorer_login_page(None, &next)).into_response()
 }
 
-async fn explorer_login_submit(Form(form): Form<ExplorerLoginForm>) -> impl IntoResponse {
+async fn explorer_login_submit(
+    AxumState(context): AxumState<RpcContext>,
+    Form(form): Form<ExplorerLoginForm>,
+) -> impl IntoResponse {
     let next = sanitize_explorer_next_path(form.next.as_deref());
 
     if !explorer_auth_required() {
@@ -472,6 +550,13 @@ async fn explorer_login_submit(Form(form): Form<ExplorerLoginForm>) -> impl Into
     }
 
     if explorer_auth_secret().is_none() {
+        record_app_activity(
+            &context,
+            "explorer_login_rejected_missing_secret",
+            None,
+            Some("ANET_EXPLORER_AUTH_SECRET_unset"),
+        )
+        .await;
         let body = render_explorer_login_page(
             Some("Explorer auth is enabled but ANET_EXPLORER_AUTH_SECRET is not configured."),
             &next,
@@ -481,11 +566,25 @@ async fn explorer_login_submit(Form(form): Form<ExplorerLoginForm>) -> impl Into
 
     let wallet = form.wallet.trim().to_uppercase();
     if wallet.is_empty() || form.seed_phrase.trim().is_empty() {
+        record_app_activity(
+            &context,
+            "explorer_login_rejected_missing_credentials",
+            None,
+            Some("wallet_or_seed_missing"),
+        )
+        .await;
         let body = render_explorer_login_page(Some("Wallet and seed phrase are required."), &next);
         return (StatusCode::BAD_REQUEST, Html(body)).into_response();
     }
 
     if !wallet_seed_matches(&wallet, &form.seed_phrase) {
+        record_app_activity(
+            &context,
+            "explorer_login_rejected_seed_mismatch",
+            Some(&wallet),
+            None,
+        )
+        .await;
         let body = render_explorer_login_page(
             Some("Seed phrase does not match the provided ANET wallet."),
             &next,
@@ -500,6 +599,13 @@ async fn explorer_login_submit(Form(form): Form<ExplorerLoginForm>) -> impl Into
             Ok(Some(account)) => account.is_eligible,
             Ok(None) => false,
             Err(_) => {
+                record_app_activity(
+                    &context,
+                    "explorer_login_rejected_eligibility_lookup_error",
+                    Some(&wallet),
+                    None,
+                )
+                .await;
                 let body = render_explorer_login_page(
                     Some("Unable to verify wallet eligibility right now. Please retry."),
                     &next,
@@ -510,6 +616,13 @@ async fn explorer_login_submit(Form(form): Form<ExplorerLoginForm>) -> impl Into
     };
 
     if !eligible {
+        record_app_activity(
+            &context,
+            "explorer_login_rejected_ineligible_wallet",
+            Some(&wallet),
+            None,
+        )
+        .await;
         let body = render_explorer_login_page(
             Some("This wallet is not eligible yet. Complete at least 1,000 sessions in-app."),
             &next,
@@ -523,18 +636,38 @@ async fn explorer_login_submit(Form(form): Form<ExplorerLoginForm>) -> impl Into
         headers.insert(SET_COOKIE, value);
     }
 
+    record_app_activity(
+        &context,
+        "explorer_login_success",
+        Some(&wallet),
+        Some("session_cookie_issued"),
+    )
+    .await;
+
     (headers, Redirect::to(&next)).into_response()
 }
 
-async fn explorer_logout() -> impl IntoResponse {
-    let mut headers = HeaderMap::new();
-    headers.insert(
+async fn explorer_logout(
+    headers: HeaderMap,
+    AxumState(context): AxumState<RpcContext>,
+) -> impl IntoResponse {
+    let wallet = authenticated_wallet_from_headers(&headers);
+    if let Some(wallet) = wallet.as_deref() {
+        record_app_activity(&context, "explorer_logout", Some(wallet), None).await;
+    }
+
+    let mut response_headers = HeaderMap::new();
+    response_headers.insert(
         SET_COOKIE,
         HeaderValue::from_static(
             "anet_explorer_wallet=; Path=/; Max-Age=0; HttpOnly; Secure; SameSite=Lax",
         ),
     );
-    (headers, Redirect::to("/explorer/login?next=%2Fexplorer")).into_response()
+    (
+        response_headers,
+        Redirect::to("/explorer/login?next=%2Fexplorer"),
+    )
+        .into_response()
 }
 
 async fn robots_txt() -> impl IntoResponse {
@@ -679,7 +812,7 @@ async fn get_account(
 async fn post_transaction(
     headers: HeaderMap,
     AxumState(context): AxumState<RpcContext>,
-    Json(request): Json<TransactionRequest>,
+    Json(request): Json<SignedTransactionRequest>,
 ) -> Result<(StatusCode, Json<TransactionAccepted>), (StatusCode, Json<ApiError>)> {
     if explorer_auth_required() {
         let wallet = authenticated_wallet_from_headers(&headers)
@@ -700,6 +833,95 @@ async fn post_transaction(
         Json(TransactionAccepted {
             transaction_id,
             status: "queued",
+        }),
+    ))
+}
+
+async fn post_app_activity(
+    headers: HeaderMap,
+    AxumState(context): AxumState<RpcContext>,
+    Json(request): Json<AppActivityRequest>,
+) -> Result<(StatusCode, Json<AppActivityResponse>), (StatusCode, Json<ApiError>)> {
+    let source = normalize_app_activity_source(&request.source).ok_or_else(|| {
+        bad_request(anyhow::anyhow!(
+            "invalid source: expected one of [web, inapp]"
+        ))
+    })?;
+    let action = normalize_app_activity_action(&request.action)?;
+
+    let wallet = request
+        .wallet
+        .as_deref()
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .map(|value| value.to_uppercase());
+
+    if let Some(wallet) = wallet.as_deref() {
+        if let Some(auth) = request.auth.as_ref() {
+            let chain_id = {
+                let state = context.state.read().await;
+                state.chain_id.clone()
+            };
+            let auth_wallet = verify_signed_action_authorization("app_activity", auth, &chain_id)
+                .map_err(|error| unauthorized(error.to_string()))?;
+            if auth_wallet != wallet {
+                return Err(unauthorized(
+                    "action wallet must match app activity wallet".to_owned(),
+                ));
+            }
+        } else {
+            let session_wallet = authenticated_wallet_from_headers(&headers);
+            if session_wallet.as_deref() != Some(wallet) {
+                return Err(unauthorized(
+                    "wallet-scoped app activity requires signed auth or matching explorer session"
+                        .to_owned(),
+                ));
+            }
+        }
+    }
+
+    let mut detail_parts = Vec::new();
+    if let Some(screen) = request.screen.as_deref().map(str::trim).filter(|value| !value.is_empty())
+    {
+        detail_parts.push(format!("screen={screen}"));
+    }
+    if let Some(status) = request.status.as_deref().map(str::trim).filter(|value| !value.is_empty())
+    {
+        detail_parts.push(format!("status={status}"));
+    }
+    if let Some(version) = request
+        .client_version
+        .as_deref()
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+    {
+        detail_parts.push(format!("client_version={version}"));
+    }
+    if let Some(detail) = request.detail.as_deref().map(str::trim).filter(|value| !value.is_empty()) {
+        detail_parts.push(format!("detail={detail}"));
+    }
+
+    let detail_string = if detail_parts.is_empty() {
+        format!("source={source}")
+    } else {
+        format!("source={source};{}", detail_parts.join(";"))
+    };
+    let onchain_action = format!("ui_{action}");
+
+    record_app_activity(
+        &context,
+        &onchain_action,
+        wallet.as_deref(),
+        Some(&detail_string),
+    )
+    .await;
+
+    Ok((
+        StatusCode::ACCEPTED,
+        Json(AppActivityResponse {
+            status: "accepted",
+            source: source.to_owned(),
+            action,
         }),
     ))
 }
@@ -738,16 +960,31 @@ async fn get_dex_pool(
 /// Derive and return the ANET wallet address for a given seed phrase.
 /// No state is modified; safe to call repeatedly.
 async fn post_genesis_derive_wallet(
+    AxumState(context): AxumState<RpcContext>,
     Json(request): Json<GenesisDerivWalletRequest>,
 ) -> Result<Json<GenesisDerivWalletResponse>, (StatusCode, Json<ApiError>)> {
     let expected_key = dex_admin_key_required()?;
     if request.admin_key.trim() != expected_key {
+        record_app_activity(
+            &context,
+            "admin_genesis_derive_wallet_rejected_invalid_admin_key",
+            None,
+            Some("/admin/genesis/derive-wallet"),
+        )
+        .await;
         return Err(unauthorized("invalid admin key".to_owned()));
     }
     if request.seed_phrase.trim().is_empty() {
         return Err(bad_request(anyhow::anyhow!("seed_phrase is required")));
     }
     let wallet_address = derive_address_from_seed(request.seed_phrase.trim());
+    record_app_activity(
+        &context,
+        "admin_genesis_derive_wallet_success",
+        Some(&wallet_address),
+        Some("/admin/genesis/derive-wallet"),
+    )
+    .await;
     Ok(Json(GenesisDerivWalletResponse {
         seed_phrase: request.seed_phrase.trim().to_owned(),
         wallet_address,
@@ -762,9 +999,17 @@ async fn post_genesis_bootstrap(
     Json(request): Json<GenesisBootstrapRequest>,
 ) -> Result<(StatusCode, Json<GenesisBootstrapResponse>), (StatusCode, Json<ApiError>)> {
     admin_endpoints_enabled()?;
+    ensure_admin_native_mint_allowed()?;
     
     let expected_key = dex_admin_key_required()?;
     if request.admin_key.trim() != expected_key {
+        record_app_activity(
+            &context,
+            "admin_genesis_bootstrap_rejected_invalid_admin_key",
+            None,
+            Some("/admin/genesis/bootstrap"),
+        )
+        .await;
         return Err(unauthorized("invalid admin key".to_owned()));
     }
     if request.seed_phrase.trim().is_empty() {
@@ -788,6 +1033,11 @@ async fn post_genesis_bootstrap(
             request.fee_bps,
         )
         .map_err(bad_request)?;
+    state.record_app_activity_event(
+        "admin_genesis_bootstrap_success",
+        Some(&wallet_address),
+        Some("/admin/genesis/bootstrap"),
+    );
 
     // Compute implied price: token_units / anet_units (both with their natural decimals)
     // For USDC (6 dec) / ANTS (8 dec): price per ANET =
@@ -830,6 +1080,13 @@ async fn post_dex_mint_asset(
         ));
     }
     if request.admin_key.trim() != expected_key {
+        record_app_activity(
+            &context,
+            "admin_dex_mint_asset_rejected_invalid_admin_key",
+            Some(&request.address),
+            Some("/dex/assets/mint"),
+        )
+        .await;
         return Err(unauthorized("invalid admin key".to_owned()));
     }
 
@@ -838,6 +1095,11 @@ async fn post_dex_mint_asset(
     let balance = state
         .dex_mint_test_asset(&normalized_address, &request.token_symbol, request.amount)
         .map_err(bad_request)?;
+    state.record_app_activity_event(
+        "admin_dex_mint_asset_success",
+        Some(&normalized_address),
+        Some("/dex/assets/mint"),
+    );
 
     Ok((
         StatusCode::OK,
@@ -865,9 +1127,17 @@ async fn post_admin_mint_anet(
             "ANET_TEST_FAUCET_ENABLED is not enabled".to_owned(),
         ));
     }
+    ensure_admin_native_mint_allowed()?;
 
     let expected_key = dex_admin_key_required()?;
     if request.admin_key.trim() != expected_key {
+        record_app_activity(
+            &context,
+            "admin_native_mint_rejected_invalid_admin_key",
+            Some(&request.address),
+            Some("/admin/anet/mint"),
+        )
+        .await;
         return Err(unauthorized("invalid admin key".to_owned()));
     }
 
@@ -876,6 +1146,11 @@ async fn post_admin_mint_anet(
     let ants_balance = state
         .admin_credit_anet_test(&normalized_address, request.amount_ants)
         .map_err(bad_request)?;
+    state.record_app_activity_event(
+        "admin_native_mint_success",
+        Some(&normalized_address),
+        Some("/admin/anet/mint"),
+    );
 
     Ok((
         StatusCode::OK,
@@ -893,6 +1168,7 @@ async fn post_admin_dex_add_liquidity(
     Json(request): Json<AdminDexAddLiquidityRequest>,
 ) -> Result<(StatusCode, Json<DexLiquidityResult>), (StatusCode, Json<ApiError>)> {
     admin_endpoints_enabled()?;
+    ensure_admin_native_mint_allowed()?;
     
     if request_prefers_html(&headers) {
         return Err(bad_request(anyhow::anyhow!(
@@ -902,6 +1178,13 @@ async fn post_admin_dex_add_liquidity(
 
     let expected_key = dex_admin_key_required()?;
     if request.admin_key.trim() != expected_key {
+        record_app_activity(
+            &context,
+            "admin_dex_add_liquidity_rejected_invalid_admin_key",
+            Some(&request.provider),
+            Some("/admin/dex/pools/add-liquidity"),
+        )
+        .await;
         return Err(unauthorized("invalid admin key".to_owned()));
     }
 
@@ -914,6 +1197,11 @@ async fn post_admin_dex_add_liquidity(
             request.token_amount_units,
         )
         .map_err(bad_request)?;
+    state.record_app_activity_event(
+        "admin_dex_add_liquidity_success",
+        Some(&request.provider),
+        Some("/admin/dex/pools/add-liquidity"),
+    );
 
     Ok((StatusCode::OK, Json(result)))
 }
@@ -933,12 +1221,29 @@ async fn post_admin_dex_swap_execute(
 
     let expected_key = dex_admin_key_required()?;
     if request.admin_key.trim() != expected_key {
+        record_app_activity(
+            &context,
+            "admin_dex_swap_execute_rejected_invalid_admin_key",
+            Some(&request.trader),
+            Some("/admin/dex/swap/execute"),
+        )
+        .await;
         return Err(unauthorized("invalid admin key".to_owned()));
     }
 
-    if !wallet_seed_matches(&request.trader, &request.sender_seed) {
+    let chain_id = {
+        let state = context.state.read().await;
+        state.chain_id.clone()
+    };
+    let auth_wallet = verify_signed_action_authorization(
+        "dex_swap_admin",
+        &request.auth,
+        &chain_id,
+    )
+    .map_err(|error| unauthorized(error.to_string()))?;
+    if request.trader.trim().to_uppercase() != auth_wallet {
         return Err(unauthorized(
-            "sender seed does not match trader wallet".to_owned(),
+            "action wallet must match trader".to_owned(),
         ));
     }
 
@@ -949,8 +1254,15 @@ async fn post_admin_dex_swap_execute(
             &request.token_symbol,
             request.amount_in,
             request.anet_to_token,
+            request.min_amount_out,
+            request.deadline_block,
         )
         .map_err(bad_request)?;
+    state.record_app_activity_event(
+        "admin_dex_swap_execute_success",
+        Some(&request.trader),
+        Some("/admin/dex/swap/execute"),
+    );
 
     Ok((StatusCode::OK, Json(result)).into_response())
 }
@@ -990,6 +1302,30 @@ fn admin_endpoints_enabled() -> Result<(), (StatusCode, Json<ApiError>)> {
     Ok(())
 }
 
+fn ensure_admin_native_mint_allowed() -> Result<(), (StatusCode, Json<ApiError>)> {
+    let enabled = std::env::var("ANET_ALLOW_ADMIN_NATIVE_MINT")
+        .map(|value| {
+            let normalized = value.trim().to_ascii_lowercase();
+            normalized == "1"
+                || normalized == "true"
+                || normalized == "yes"
+                || normalized == "on"
+        })
+        .unwrap_or(false);
+
+    if !enabled {
+        return Err((
+            StatusCode::FORBIDDEN,
+            Json(ApiError {
+                error: "native ANET admin minting is disabled; keep ANET issuance mining-only"
+                    .to_owned(),
+            }),
+        ));
+    }
+
+    Ok(())
+}
+
 async fn post_dex_create_pool(
     headers: HeaderMap,
     AxumState(context): AxumState<RpcContext>,
@@ -1005,9 +1341,19 @@ async fn post_dex_create_pool(
         }
     }
 
-    if !wallet_seed_matches(&request.provider, &request.sender_seed) {
+    let chain_id = {
+        let state = context.state.read().await;
+        state.chain_id.clone()
+    };
+    let auth_wallet = verify_signed_action_authorization(
+        "dex_create_pool",
+        &request.auth,
+        &chain_id,
+    )
+    .map_err(|error| unauthorized(error.to_string()))?;
+    if request.provider.trim().to_uppercase() != auth_wallet {
         return Err(unauthorized(
-            "sender seed does not match provider wallet".to_owned(),
+            "action wallet must match provider wallet".to_owned(),
         ));
     }
 
@@ -1040,9 +1386,19 @@ async fn post_dex_wrap(
         }
     }
 
-    if !wallet_seed_matches(&request.wallet, &request.sender_seed) {
+    let chain_id = {
+        let state = context.state.read().await;
+        state.chain_id.clone()
+    };
+    let auth_wallet = verify_signed_action_authorization(
+        "dex_wrap",
+        &request.auth,
+        &chain_id,
+    )
+    .map_err(|error| unauthorized(error.to_string()))?;
+    if request.wallet.trim().to_uppercase() != auth_wallet {
         return Err(unauthorized(
-            "sender seed does not match wallet".to_owned(),
+            "action wallet must match request wallet".to_owned(),
         ));
     }
 
@@ -1084,9 +1440,19 @@ async fn post_dex_unwrap(
         }
     }
 
-    if !wallet_seed_matches(&request.wallet, &request.sender_seed) {
+    let chain_id = {
+        let state = context.state.read().await;
+        state.chain_id.clone()
+    };
+    let auth_wallet = verify_signed_action_authorization(
+        "dex_unwrap",
+        &request.auth,
+        &chain_id,
+    )
+    .map_err(|error| unauthorized(error.to_string()))?;
+    if request.wallet.trim().to_uppercase() != auth_wallet {
         return Err(unauthorized(
-            "sender seed does not match wallet".to_owned(),
+            "action wallet must match request wallet".to_owned(),
         ));
     }
 
@@ -1129,9 +1495,19 @@ async fn post_dex_add_liquidity(
         }
     }
 
-    if !wallet_seed_matches(&request.provider, &request.sender_seed) {
+    let chain_id = {
+        let state = context.state.read().await;
+        state.chain_id.clone()
+    };
+    let auth_wallet = verify_signed_action_authorization(
+        "dex_add_liquidity",
+        &request.auth,
+        &chain_id,
+    )
+    .map_err(|error| unauthorized(error.to_string()))?;
+    if request.provider.trim().to_uppercase() != auth_wallet {
         return Err(unauthorized(
-            "sender seed does not match provider wallet".to_owned(),
+            "action wallet must match provider wallet".to_owned(),
         ));
     }
 
@@ -1179,9 +1555,19 @@ async fn post_dex_swap_execute(
         }
     }
 
-    if !wallet_seed_matches(&request.trader, &request.sender_seed) {
+    let chain_id = {
+        let state = context.state.read().await;
+        state.chain_id.clone()
+    };
+    let auth_wallet = verify_signed_action_authorization(
+        "dex_swap",
+        &request.auth,
+        &chain_id,
+    )
+    .map_err(|error| unauthorized(error.to_string()))?;
+    if request.trader.trim().to_uppercase() != auth_wallet {
         return Err(unauthorized(
-            "sender seed does not match trader wallet".to_owned(),
+            "action wallet must match trader wallet".to_owned(),
         ));
     }
 
@@ -1192,10 +1578,114 @@ async fn post_dex_swap_execute(
             &request.token_symbol,
             request.amount_in,
             request.anet_to_token,
+            request.min_amount_out,
+            request.deadline_block,
         )
         .map_err(bad_request)?;
 
     Ok((StatusCode::OK, Json(result)).into_response())
+}
+
+async fn get_anrc20_tokens(
+    headers: HeaderMap,
+    AxumState(context): AxumState<RpcContext>,
+) -> impl IntoResponse {
+    if request_prefers_html(&headers) {
+        return Redirect::to("/explorer/api").into_response();
+    }
+
+    let state = context.state.read().await;
+    Json(state.anrc20_list_tokens()).into_response()
+}
+
+async fn get_anrc20_token(
+    headers: HeaderMap,
+    Path(symbol): Path<String>,
+    AxumState(context): AxumState<RpcContext>,
+) -> Result<impl IntoResponse, (StatusCode, Json<ApiError>)> {
+    if request_prefers_html(&headers) {
+        return Ok(Redirect::to("/explorer/api").into_response());
+    }
+
+    let state = context.state.read().await;
+    state
+        .anrc20_token_view(&symbol)
+        .map(Json)
+        .map(IntoResponse::into_response)
+        .ok_or_else(|| not_found(format!("ANRC-20 token {symbol} not found")))
+}
+
+async fn post_anrc20_create(
+    AxumState(context): AxumState<RpcContext>,
+    Json(request): Json<Anrc20CreateRequest>,
+) -> Result<(StatusCode, Json<Anrc20TokenView>), (StatusCode, Json<ApiError>)> {
+    let chain_id = {
+        let state = context.state.read().await;
+        state.chain_id.clone()
+    };
+    let owner = verify_signed_action_authorization("anrc20_create", &request.auth, &chain_id)
+        .map_err(|error| unauthorized(error.to_string()))?;
+
+    let mut state = context.state.write().await;
+    let token = state
+        .anrc20_create_token(
+            &owner,
+            &request.symbol,
+            &request.name,
+            request.decimals,
+            request.initial_supply.unwrap_or(0),
+            request.mintable.unwrap_or(false),
+        )
+        .map_err(bad_request)?;
+
+    Ok((StatusCode::CREATED, Json(token)))
+}
+
+async fn post_anrc20_mint(
+    AxumState(context): AxumState<RpcContext>,
+    Json(request): Json<Anrc20MintRequest>,
+) -> Result<(StatusCode, Json<Anrc20TokenView>), (StatusCode, Json<ApiError>)> {
+    let chain_id = {
+        let state = context.state.read().await;
+        state.chain_id.clone()
+    };
+    let caller = verify_signed_action_authorization("anrc20_mint", &request.auth, &chain_id)
+        .map_err(|error| unauthorized(error.to_string()))?;
+
+    let mut state = context.state.write().await;
+    let token = state
+        .anrc20_mint(&caller, &request.to, &request.symbol, request.amount)
+        .map_err(bad_request)?;
+
+    Ok((StatusCode::OK, Json(token)))
+}
+
+async fn post_anrc20_transfer(
+    AxumState(context): AxumState<RpcContext>,
+    Json(request): Json<Anrc20TransferRequest>,
+) -> Result<(StatusCode, Json<Anrc20TransferResponse>), (StatusCode, Json<ApiError>)> {
+    let chain_id = {
+        let state = context.state.read().await;
+        state.chain_id.clone()
+    };
+    let from = verify_signed_action_authorization("anrc20_transfer", &request.auth, &chain_id)
+        .map_err(|error| unauthorized(error.to_string()))?;
+
+    let mut state = context.state.write().await;
+    state
+        .anrc20_transfer(&from, &request.to, &request.symbol, request.amount)
+        .map_err(bad_request)?;
+
+    Ok((
+        StatusCode::OK,
+        Json(Anrc20TransferResponse {
+            status: "ok",
+            symbol: request.symbol.trim().to_ascii_uppercase(),
+            from,
+            to: request.to.trim().to_uppercase(),
+            amount: request.amount,
+        }),
+    ))
 }
 
 async fn post_pi_settlement(
@@ -3456,6 +3946,45 @@ fn bad_request(error: impl ToString) -> (StatusCode, Json<ApiError>) {
             error: error.to_string(),
         }),
     )
+}
+
+fn normalize_app_activity_source(source: &str) -> Option<&'static str> {
+    match source.trim().to_ascii_lowercase().as_str() {
+        "web" => Some("web"),
+        "inapp" => Some("inapp"),
+        _ => None,
+    }
+}
+
+fn normalize_app_activity_action(
+    action: &str,
+) -> Result<String, (StatusCode, Json<ApiError>)> {
+    let normalized = action.trim().to_ascii_lowercase();
+    if normalized.is_empty() || normalized.len() > 64 {
+        return Err(bad_request(anyhow::anyhow!(
+            "action must be between 1 and 64 characters"
+        )));
+    }
+    if !normalized
+        .chars()
+        .all(|ch| ch.is_ascii_lowercase() || ch.is_ascii_digit() || ch == '_')
+    {
+        return Err(bad_request(anyhow::anyhow!(
+            "action must contain only [a-z0-9_]"
+        )));
+    }
+
+    Ok(normalized)
+}
+
+async fn record_app_activity(
+    context: &RpcContext,
+    action: &str,
+    wallet: Option<&str>,
+    detail: Option<&str>,
+) {
+    let mut state = context.state.write().await;
+    state.record_app_activity_event(action, wallet, detail);
 }
 
 fn unauthorized(message: String) -> (StatusCode, Json<ApiError>) {

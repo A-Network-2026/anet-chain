@@ -3,8 +3,10 @@ mod block;
 mod consensus;
 mod db;
 mod dex;
+mod events;
 mod rpc;
 mod state;
+mod token;
 mod transaction;
 
 use std::{net::SocketAddr, path::Path, path::PathBuf, sync::Arc};
@@ -47,6 +49,7 @@ struct Cli {
 async fn main() -> Result<()> {
     dotenvy::dotenv().ok();
     init_tracing();
+    validate_production_safety_flags()?;
 
     let cli = Cli::parse();
     if !cli.init_genesis && !cli.start_node && !cli.bootstrap {
@@ -296,4 +299,40 @@ fn resolve_path(path: Option<PathBuf>, env_key: &str, default: &str) -> PathBuf 
             .map(PathBuf::from)
     })
     .unwrap_or_else(|| PathBuf::from(default))
+}
+
+fn validate_production_safety_flags() -> Result<()> {
+    let environment = std::env::var("ANET_ENV")
+        .ok()
+        .or_else(|| std::env::var("APP_ENV").ok())
+        .or_else(|| std::env::var("ENVIRONMENT").ok())
+        .unwrap_or_else(|| "development".to_owned());
+
+    if environment.trim().eq_ignore_ascii_case("production") {
+        if is_truthy_env("ANET_ALLOW_ADMIN_NATIVE_MINT") {
+            anyhow::bail!(
+                "unsafe production config: ANET_ALLOW_ADMIN_NATIVE_MINT must be false in production"
+            );
+        }
+
+        if is_truthy_env("ADMIN_ENDPOINTS_ENABLED") {
+            tracing::warn!(
+                "ADMIN_ENDPOINTS_ENABLED is true in production; disable it unless temporarily required"
+            );
+        }
+    }
+
+    Ok(())
+}
+
+fn is_truthy_env(key: &str) -> bool {
+    std::env::var(key)
+        .map(|value| {
+            let normalized = value.trim().to_ascii_lowercase();
+            normalized == "1"
+                || normalized == "true"
+                || normalized == "yes"
+                || normalized == "on"
+        })
+        .unwrap_or(false)
 }

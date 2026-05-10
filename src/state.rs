@@ -10,6 +10,8 @@ use crate::{
     block::Block,
     db,
     dex::{self, DexLiquidityResult, DexPool, DexPoolView, DexQuoteView, DexSwapResult},
+    events::ChainEvent,
+    token::{Anrc20Token, Anrc20TokenView},
     transaction::Transaction,
 };
 
@@ -71,12 +73,15 @@ pub struct NodeState {
     pub accounts: HashMap<String, AccountState>,
     pub eligible_miners: Vec<String>,
     pub mempool: Vec<Transaction>,
+    pub account_nonces: HashMap<String, u64>,
     pub blocks: Vec<Block>,
     pub chain_db: Arc<tokio_postgres::Client>,
     pub pending_activated_supply_ants: u64,
     pub pending_state_commit: bool,
     pub pending_block_event: Option<String>,
+    pub pending_events: Vec<ChainEvent>,
     pub dex_pools: HashMap<String, DexPool>,
+    pub token_registry: HashMap<String, Anrc20Token>,
     pub genesis_path: PathBuf,
     pub epoch_seconds: u64,
     pub last_web2_sync_at: Option<DateTime<Utc>>,
@@ -120,6 +125,9 @@ impl NodeState {
         eligible_miners.dedup();
 
         replay_blocks(&mut accounts, &blocks)?;
+        let account_nonces = rebuild_account_nonces(&blocks)?;
+        let dex_pools = rebuild_dex_pools_from_blocks(&blocks);
+        let token_registry = rebuild_token_registry_from_blocks(&blocks);
 
         Ok(Self {
             chain_id: genesis.chain_id,
@@ -127,12 +135,15 @@ impl NodeState {
             accounts,
             eligible_miners,
             mempool: Vec::new(),
+            account_nonces,
             blocks,
             chain_db,
             pending_activated_supply_ants: 0,
             pending_state_commit: false,
             pending_block_event: None,
-            dex_pools: HashMap::new(),
+            pending_events: Vec::new(),
+            dex_pools,
+            token_registry,
             genesis_path,
             epoch_seconds,
             last_web2_sync_at: None,
@@ -351,7 +362,7 @@ impl NodeState {
     }
 
     pub fn queue_transaction(&mut self, transaction: Transaction) -> Result<String> {
-        transaction.validate()?;
+        transaction.validate_signed_for_chain(&self.chain_id)?;
 
         if self.mempool.len() >= MAX_MEMPOOL_TRANSACTIONS {
             return Err(anyhow!("mempool is full"));
@@ -381,6 +392,47 @@ impl NodeState {
             return Err(anyhow!(
                 "recipient must complete at least {} Web2 sessions before participating in P2P ANET transfers",
                 crate::activation::MIN_SESSIONS_FOR_ANET
+            ));
+        }
+
+        let committed_nonce = self.account_nonces.get(&transaction.from).copied().unwrap_or(0);
+        if transaction.nonce <= committed_nonce {
+            return Err(anyhow!(
+                "stale nonce: expected nonce greater than {}",
+                committed_nonce
+            ));
+        }
+
+        let mut pending_nonces = self
+            .mempool
+            .iter()
+            .filter(|tx| tx.from == transaction.from)
+            .map(|tx| tx.nonce)
+            .collect::<Vec<_>>();
+        pending_nonces.sort_unstable();
+
+        if pending_nonces.iter().any(|nonce| *nonce == transaction.nonce) {
+            return Err(anyhow!("duplicate nonce already queued for sender"));
+        }
+
+        let mut expected_nonce = committed_nonce
+            .checked_add(1)
+            .ok_or_else(|| anyhow!("nonce overflowed"))?;
+        for pending in pending_nonces {
+            if pending == expected_nonce {
+                expected_nonce = expected_nonce
+                    .checked_add(1)
+                    .ok_or_else(|| anyhow!("nonce overflowed"))?;
+            } else if pending > expected_nonce {
+                break;
+            }
+        }
+
+        if transaction.nonce != expected_nonce {
+            return Err(anyhow!(
+                "invalid nonce: expected {}, got {}",
+                expected_nonce,
+                transaction.nonce
             ));
         }
 
@@ -554,7 +606,7 @@ impl NodeState {
 
         let pool = DexPool {
             pair_id: pair_id.clone(),
-            token_symbol: symbol,
+            token_symbol: symbol.clone(),
             anet_reserve_ants: u128::from(anet_amount_ants),
             token_reserve_units: u128::from(token_amount_units),
             total_lp_units,
@@ -606,7 +658,7 @@ impl NodeState {
 
         let pool = DexPool {
             pair_id: pair_id.clone(),
-            token_symbol: symbol,
+            token_symbol: symbol.clone(),
             anet_reserve_ants: u128::from(anet_amount_ants),
             token_reserve_units: u128::from(token_amount_units),
             total_lp_units,
@@ -617,6 +669,12 @@ impl NodeState {
 
         self.dex_pools.insert(pair_id.clone(), pool);
         self.pending_block_event = Some("DEX: Create Pool".to_string());
+        self.emit_event(
+            ChainEvent::new("PoolCreated")
+                .attr("pair_id", &pair_id)
+                .attr("provider", &provider)
+                .attr("token_symbol", &symbol),
+        );
         self.pending_state_commit = true;
 
         Ok(DexLiquidityResult {
@@ -718,33 +776,43 @@ impl NodeState {
             debit_asset(account, &pool_token_symbol, token_amount_units)?;
         }
 
-        let pool = self
-            .dex_pools
-            .get_mut(&pair_id)
-            .ok_or_else(|| anyhow!("pool not found"))?;
+        let total_lp_units = {
+            let pool = self
+                .dex_pools
+                .get_mut(&pair_id)
+                .ok_or_else(|| anyhow!("pool not found"))?;
 
-        pool.anet_reserve_ants = pool
-            .anet_reserve_ants
-            .checked_add(u128::from(anet_amount_ants))
-            .ok_or_else(|| anyhow!("pool ANET reserve overflowed"))?;
-        pool.token_reserve_units = pool
-            .token_reserve_units
-            .checked_add(u128::from(token_amount_units))
-            .ok_or_else(|| anyhow!("pool token reserve overflowed"))?;
-        pool.total_lp_units = pool
-            .total_lp_units
-            .checked_add(minted_lp)
-            .ok_or_else(|| anyhow!("pool LP overflowed"))?;
-        *pool.lp_positions.entry(provider.clone()).or_insert(0) += minted_lp;
-        pool.updated_at = Utc::now();
+            pool.anet_reserve_ants = pool
+                .anet_reserve_ants
+                .checked_add(u128::from(anet_amount_ants))
+                .ok_or_else(|| anyhow!("pool ANET reserve overflowed"))?;
+            pool.token_reserve_units = pool
+                .token_reserve_units
+                .checked_add(u128::from(token_amount_units))
+                .ok_or_else(|| anyhow!("pool token reserve overflowed"))?;
+            pool.total_lp_units = pool
+                .total_lp_units
+                .checked_add(minted_lp)
+                .ok_or_else(|| anyhow!("pool LP overflowed"))?;
+            *pool.lp_positions.entry(provider.clone()).or_insert(0) += minted_lp;
+            pool.updated_at = Utc::now();
+            pool.total_lp_units.to_string()
+        };
+
         self.pending_block_event = Some("DEX: Add Liquidity".to_string());
+        self.emit_event(
+            ChainEvent::new("LiquidityAdded")
+                .attr("pair_id", &pair_id)
+                .attr("provider", &provider)
+                .attr("lp_minted", minted_lp.to_string()),
+        );
         self.pending_state_commit = true;
 
         Ok(DexLiquidityResult {
             pair_id,
             provider,
             lp_minted: minted_lp.to_string(),
-            total_lp_units: pool.total_lp_units.to_string(),
+            total_lp_units,
         })
     }
 
@@ -850,7 +918,20 @@ impl NodeState {
         token_symbol: &str,
         amount_in: u64,
         anet_to_token: bool,
+        min_amount_out: Option<u64>,
+        deadline_block: Option<u64>,
     ) -> Result<DexSwapResult> {
+        let current_height = self.blocks.last().map(|block| block.block_height).unwrap_or(0);
+        if let Some(deadline_block) = deadline_block {
+            if current_height > deadline_block {
+                return Err(anyhow!(
+                    "swap deadline expired: current block {} exceeds deadline {}",
+                    current_height,
+                    deadline_block
+                ));
+            }
+        }
+
         let trader = trader.trim().to_uppercase();
         let pair_id = dex::pool_key(token_symbol)?;
         if amount_in == 0 {
@@ -910,6 +991,20 @@ impl NodeState {
             .get_mut(&pair_id)
             .ok_or_else(|| anyhow!("pool not found"))?;
 
+        let min_expected = u128::from(min_amount_out.unwrap_or(0));
+        if amount_out < min_expected {
+            return Err(anyhow!(
+                "slippage exceeded: amount_out {} is below min_amount_out {}",
+                amount_out,
+                min_expected
+            ));
+        }
+
+        let k_before = pool
+            .anet_reserve_ants
+            .checked_mul(pool.token_reserve_units)
+            .ok_or_else(|| anyhow!("pool invariant overflowed before swap"))?;
+
         if anet_to_token {
             pool.anet_reserve_ants = pool
                 .anet_reserve_ants
@@ -930,8 +1025,26 @@ impl NodeState {
                 .ok_or_else(|| anyhow!("pool ANET reserve underflowed"))?;
         }
 
+        let k_after = pool
+            .anet_reserve_ants
+            .checked_mul(pool.token_reserve_units)
+            .ok_or_else(|| anyhow!("pool invariant overflowed after swap"))?;
+        if k_after < k_before {
+            return Err(anyhow!(
+                "pool invariant violation detected after swap execution"
+            ));
+        }
+
         pool.updated_at = Utc::now();
         self.pending_block_event = Some("DEX: Swap".to_string());
+        self.emit_event(
+            ChainEvent::new("SwapExecuted")
+                .attr("pair_id", &pair_id)
+                .attr("trader", &trader)
+                .attr("direction", &direction)
+                .attr("amount_in", amount_in)
+                .attr("amount_out", amount_out),
+        );
         self.pending_state_commit = true;
 
         Ok(DexSwapResult {
@@ -967,12 +1080,18 @@ impl NodeState {
         );
 
         let tx = crate::transaction::Transaction {
+            tx_type: String::new(),
             from: from_address.to_uppercase(),
             to: to_address.to_uppercase(),
             amount_ants: 1,     // Minimal transfer to keep the settlement ledger-visible as a transaction
             fee_ants: 1_000,    // Preserve minimum fee policy
+            nonce: 0,
             memo,
             timestamp: Utc::now(),
+            chain_id: String::new(),
+            payload: serde_json::Value::Object(serde_json::Map::new()),
+            signature: String::new(),
+            tx_hash: String::new(),
         };
 
         // Ensure the sender can cover settlement debit by topping up from system fee reserve when needed.
@@ -1018,6 +1137,215 @@ impl NodeState {
         Ok(())
     }
 
+    pub fn anrc20_list_tokens(&self) -> Vec<Anrc20TokenView> {
+        let mut tokens = self
+            .token_registry
+            .values()
+            .map(Anrc20Token::view)
+            .collect::<Vec<_>>();
+        tokens.sort_by(|left, right| left.symbol.cmp(&right.symbol));
+        tokens
+    }
+
+    pub fn anrc20_token_view(&self, symbol: &str) -> Option<Anrc20TokenView> {
+        let key = dex::normalize_token_symbol(symbol).ok()?;
+        self.token_registry.get(&key).map(Anrc20Token::view)
+    }
+
+    pub fn anrc20_create_token(
+        &mut self,
+        owner: &str,
+        symbol: &str,
+        name: &str,
+        decimals: u8,
+        initial_supply: u64,
+        mintable: bool,
+    ) -> Result<Anrc20TokenView> {
+        let symbol = dex::normalize_token_symbol(symbol)?;
+        if self.token_registry.contains_key(&symbol) {
+            return Err(anyhow!("token already exists"));
+        }
+        if name.trim().is_empty() || name.chars().count() > 64 {
+            return Err(anyhow!("token name must be between 1 and 64 characters"));
+        }
+        if decimals > 18 {
+            return Err(anyhow!("token decimals must be <= 18"));
+        }
+
+        let owner = owner.trim().to_uppercase();
+        let owner_account = self.accounts.entry(owner.clone()).or_insert_with(|| AccountState {
+            address: owner.clone(),
+            ants_balance: 0,
+            activated_ants: 0,
+            total_activated_ants: 0,
+            sessions: 0,
+            asset_balances: HashMap::new(),
+        });
+
+        if initial_supply > 0 {
+            credit_asset(owner_account, &symbol, initial_supply)?;
+        }
+
+        let mut balances = HashMap::new();
+        if initial_supply > 0 {
+            balances.insert(owner.clone(), initial_supply);
+        }
+
+        let token = Anrc20Token {
+            symbol: symbol.clone(),
+            name: name.trim().to_owned(),
+            decimals,
+            total_supply: initial_supply,
+            owner: owner.clone(),
+            mintable,
+            balances,
+        };
+        self.token_registry.insert(symbol.clone(), token);
+
+        self.pending_block_event = Some("ANRC20: Create Token".to_string());
+        self.emit_event(
+            ChainEvent::new("TokenTransferred")
+                .attr("symbol", &symbol)
+                .attr("from", "MINT")
+                .attr("to", &owner)
+                .attr("amount", initial_supply),
+        );
+        self.pending_state_commit = true;
+
+        self.token_registry
+            .get(&symbol)
+            .map(Anrc20Token::view)
+            .ok_or_else(|| anyhow!("token creation failed"))
+    }
+
+    pub fn anrc20_mint(
+        &mut self,
+        caller: &str,
+        to: &str,
+        symbol: &str,
+        amount: u64,
+    ) -> Result<Anrc20TokenView> {
+        if amount == 0 {
+            return Err(anyhow!("mint amount must be greater than zero"));
+        }
+        let symbol = dex::normalize_token_symbol(symbol)?;
+        let caller = caller.trim().to_uppercase();
+        let to = to.trim().to_uppercase();
+
+        {
+            let token = self
+                .token_registry
+                .get_mut(&symbol)
+                .ok_or_else(|| anyhow!("token not found"))?;
+            if !token.mintable {
+                return Err(anyhow!("token is not mintable"));
+            }
+            if token.owner != caller {
+                return Err(anyhow!("only token owner can mint"));
+            }
+            token.total_supply = token
+                .total_supply
+                .checked_add(amount)
+                .ok_or_else(|| anyhow!("token total supply overflowed"))?;
+            let balance = token.balances.get(&to).copied().unwrap_or(0);
+            token.balances.insert(
+                to.clone(),
+                balance
+                    .checked_add(amount)
+                    .ok_or_else(|| anyhow!("token balance overflowed"))?,
+            );
+        }
+
+        let to_account = self.accounts.entry(to.clone()).or_insert_with(|| AccountState {
+            address: to.clone(),
+            ants_balance: 0,
+            activated_ants: 0,
+            total_activated_ants: 0,
+            sessions: 0,
+            asset_balances: HashMap::new(),
+        });
+        credit_asset(to_account, &symbol, amount)?;
+
+        self.pending_block_event = Some("ANRC20: Mint".to_string());
+        self.emit_event(
+            ChainEvent::new("TokenTransferred")
+                .attr("symbol", &symbol)
+                .attr("from", "MINT")
+                .attr("to", &to)
+                .attr("amount", amount),
+        );
+        self.pending_state_commit = true;
+
+        self.token_registry
+            .get(&symbol)
+            .map(Anrc20Token::view)
+            .ok_or_else(|| anyhow!("token mint failed"))
+    }
+
+    pub fn anrc20_transfer(
+        &mut self,
+        from: &str,
+        to: &str,
+        symbol: &str,
+        amount: u64,
+    ) -> Result<()> {
+        if amount == 0 {
+            return Err(anyhow!("transfer amount must be greater than zero"));
+        }
+
+        let symbol = dex::normalize_token_symbol(symbol)?;
+        let from = from.trim().to_uppercase();
+        let to = to.trim().to_uppercase();
+        if from == to {
+            return Err(anyhow!("token sender and recipient must differ"));
+        }
+
+        let from_account = self
+            .accounts
+            .get_mut(&from)
+            .ok_or_else(|| anyhow!("sender account not found"))?;
+        debit_asset(from_account, &symbol, amount)?;
+
+        let to_account = self.accounts.entry(to.clone()).or_insert_with(|| AccountState {
+            address: to.clone(),
+            ants_balance: 0,
+            activated_ants: 0,
+            total_activated_ants: 0,
+            sessions: 0,
+            asset_balances: HashMap::new(),
+        });
+        credit_asset(to_account, &symbol, amount)?;
+
+        let token = self
+            .token_registry
+            .get_mut(&symbol)
+            .ok_or_else(|| anyhow!("token not found"))?;
+        let from_balance = token.balances.get(&from).copied().unwrap_or(0);
+        if from_balance < amount {
+            return Err(anyhow!("insufficient token balance"));
+        }
+        token.balances.insert(from.clone(), from_balance - amount);
+        let to_balance = token.balances.get(&to).copied().unwrap_or(0);
+        token.balances.insert(
+            to.clone(),
+            to_balance
+                .checked_add(amount)
+                .ok_or_else(|| anyhow!("token balance overflowed"))?,
+        );
+
+        self.pending_block_event = Some("ANRC20: Transfer".to_string());
+        self.emit_event(
+            ChainEvent::new("TokenTransferred")
+                .attr("symbol", &symbol)
+                .attr("from", &from)
+                .attr("to", &to)
+                .attr("amount", amount),
+        );
+        self.pending_state_commit = true;
+
+        Ok(())
+    }
+
     fn ensure_eligible_account_mut(&mut self, address: &str) -> Result<&mut AccountState> {
         let account = self
             .accounts
@@ -1032,6 +1360,42 @@ impl NodeState {
             ));
         }
         Ok(account)
+    }
+
+    fn emit_event(&mut self, event: ChainEvent) {
+        self.pending_events.push(event);
+    }
+
+    pub fn record_app_activity_event(
+        &mut self,
+        action: &str,
+        wallet: Option<&str>,
+        detail: Option<&str>,
+    ) {
+        let action = action.trim();
+        if action.is_empty() {
+            return;
+        }
+
+        let mut event = ChainEvent::new("AppActivity").attr("action", action);
+        if let Some(wallet) = wallet {
+            let wallet = wallet.trim().to_uppercase();
+            if !wallet.is_empty() {
+                event = event.attr("wallet", wallet);
+            }
+        }
+        if let Some(detail) = detail {
+            let detail = detail.trim();
+            if !detail.is_empty() {
+                event = event.attr("detail", detail);
+            }
+        }
+
+        self.emit_event(event);
+        if self.pending_block_event.is_none() {
+            self.pending_block_event = Some("App: Activity Audit".to_owned());
+        }
+        self.pending_state_commit = true;
     }
 
     fn allow_ineligible_wallet_test_mode() -> bool {
@@ -1067,9 +1431,25 @@ impl NodeState {
             .await?
             .unwrap_or_else(|| "GENESIS".to_owned());
         let miners = self.eligible_miners.clone();
-        let transactions = std::mem::take(&mut self.mempool);
+        let mut transactions = std::mem::take(&mut self.mempool);
+        sort_transactions_for_block(&mut transactions);
         let activated_supply_ants = std::mem::take(&mut self.pending_activated_supply_ants);
         let block_event = std::mem::take(&mut self.pending_block_event);
+        let mut events = std::mem::take(&mut self.pending_events);
+
+        for transaction in &transactions {
+            events.push(
+                ChainEvent::new("TokenTransferred")
+                    .with_tx_hash(transaction.id()?)
+                    .attr("symbol", "ANET")
+                    .attr("from", &transaction.from)
+                    .attr("to", &transaction.to)
+                    .attr("amount", transaction.amount_ants),
+            );
+        }
+
+        let dex_snapshot = self.dex_pools.clone();
+        let token_snapshot = self.token_registry.clone();
 
         let block = Block::new(
             block_height,
@@ -1080,12 +1460,20 @@ impl NodeState {
             activated_supply_ants,
             miners,
             block_event,
+            events,
+            dex_snapshot,
+            token_snapshot,
         )?;
 
         apply_block(&mut self.accounts, &block)?;
 
         if !block.validate_hash()? {
             return Err(anyhow!("generated block hash failed validation"));
+        }
+
+        for transaction in &block.transactions {
+            self.account_nonces
+                .insert(transaction.from.clone(), transaction.nonce);
         }
 
         db::store_block_and_update_tip(self.chain_db.as_ref(), &block).await?;
@@ -1146,6 +1534,59 @@ fn replay_blocks(accounts: &mut HashMap<String, AccountState>, blocks: &[Block])
     }
 
     Ok(())
+}
+
+fn rebuild_account_nonces(blocks: &[Block]) -> Result<HashMap<String, u64>> {
+    let mut nonces = HashMap::new();
+    for block in blocks {
+        for transaction in &block.transactions {
+            if transaction.nonce == 0 {
+                continue;
+            }
+
+            let expected = nonces
+                .get(&transaction.from)
+                .copied()
+                .unwrap_or(0_u64)
+                .checked_add(1)
+                .ok_or_else(|| anyhow!("nonce overflow while rebuilding history"))?;
+            if transaction.nonce != expected {
+                return Err(anyhow!(
+                    "invalid nonce sequence for {} in stored block {}: expected {}, found {}",
+                    transaction.from,
+                    block.block_height,
+                    expected,
+                    transaction.nonce
+                ));
+            }
+            nonces.insert(transaction.from.clone(), transaction.nonce);
+        }
+    }
+    Ok(nonces)
+}
+
+fn rebuild_dex_pools_from_blocks(blocks: &[Block]) -> HashMap<String, DexPool> {
+    blocks
+        .last()
+        .map(|block| block.dex_pools.clone())
+        .unwrap_or_default()
+}
+
+fn rebuild_token_registry_from_blocks(blocks: &[Block]) -> HashMap<String, Anrc20Token> {
+    blocks
+        .last()
+        .map(|block| block.token_registry.clone())
+        .unwrap_or_default()
+}
+
+fn sort_transactions_for_block(transactions: &mut [Transaction]) {
+    transactions.sort_by(|left, right| {
+        left.timestamp
+            .cmp(&right.timestamp)
+            .then_with(|| left.from.cmp(&right.from))
+            .then_with(|| left.nonce.cmp(&right.nonce))
+            .then_with(|| left.tx_hash.cmp(&right.tx_hash))
+    });
 }
 
 fn reconcile_replay_sender_balances(
@@ -1399,4 +1840,148 @@ fn credit_asset(account: &mut AccountState, symbol: &str, amount: u64) -> Result
         .ok_or_else(|| anyhow!("asset balance overflowed"))?;
     account.asset_balances.insert(symbol.to_owned(), next);
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::HashMap;
+
+    use chrono::{TimeZone, Utc};
+    use serde_json::Value;
+
+    use super::{rebuild_account_nonces, sort_transactions_for_block};
+    use crate::block::Block;
+    use crate::transaction::Transaction;
+
+    fn tx(from: &str, nonce: u64, ts_seconds: i64, tx_hash: &str) -> Transaction {
+        Transaction {
+            tx_type: "transfer".to_owned(),
+            from: from.to_owned(),
+            to: "ANETFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFF".to_owned(),
+            amount_ants: 1,
+            fee_ants: 1_000,
+            nonce,
+            memo: String::new(),
+            timestamp: Utc.timestamp_opt(ts_seconds, 0).single().expect("valid timestamp"),
+            chain_id: "anet-mainnet".to_owned(),
+            payload: Value::Object(serde_json::Map::new()),
+            signature: "sig".to_owned(),
+            tx_hash: tx_hash.to_owned(),
+        }
+    }
+
+    fn historical_block(
+        block_height: u64,
+        previous_hash: &str,
+        transactions: Vec<Transaction>,
+    ) -> Block {
+        Block {
+            block_height,
+            epoch_start: Utc
+                .timestamp_opt(block_height as i64 * 60, 0)
+                .single()
+                .expect("valid timestamp"),
+            epoch_end: Utc
+                .timestamp_opt(block_height as i64 * 60 + 30, 0)
+                .single()
+                .expect("valid timestamp"),
+            previous_hash: previous_hash.to_owned(),
+            hash: format!("block-hash-{block_height}"),
+            transactions,
+            activated_supply_ants: 0,
+            total_fees_ants: 0,
+            miners: Vec::new(),
+            fee_per_miner: 0,
+            block_event: None,
+            events: Vec::new(),
+            dex_pools: HashMap::new(),
+            token_registry: HashMap::new(),
+        }
+    }
+
+    #[test]
+    fn deterministic_ordering_uses_timestamp_sender_nonce_hash() {
+        let mut transactions = vec![
+            tx("ANETBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBB", 2, 10, "bb"),
+            tx("ANETAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA", 2, 10, "cc"),
+            tx("ANETAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA", 1, 10, "dd"),
+            tx("ANETAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA", 1, 9, "ee"),
+            tx("ANETAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA", 2, 10, "aa"),
+        ];
+
+        sort_transactions_for_block(&mut transactions);
+
+        let ordered = transactions
+            .iter()
+            .map(|item| format!("{}:{}:{}:{}", item.timestamp.timestamp(), item.from, item.nonce, item.tx_hash))
+            .collect::<Vec<_>>();
+
+        assert_eq!(
+            ordered,
+            vec![
+                "9:ANETAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA:1:ee",
+                "10:ANETAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA:1:dd",
+                "10:ANETAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA:2:aa",
+                "10:ANETAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA:2:cc",
+                "10:ANETBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBB:2:bb",
+            ]
+        );
+    }
+
+    #[test]
+    fn rebuild_account_nonces_from_history_tracks_latest_nonce_per_sender() {
+        let blocks = vec![
+            historical_block(
+                0,
+                "GENESIS",
+                vec![
+                    tx("ANETAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA", 1, 1, "h1"),
+                    tx("ANETBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBB", 1, 1, "h2"),
+                ],
+            ),
+            historical_block(
+                1,
+                "block-hash-0",
+                vec![
+                    tx("ANETAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA", 2, 2, "h3"),
+                    tx("ANETBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBB", 2, 2, "h4"),
+                    tx("ANETAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA", 3, 2, "h5"),
+                ],
+            ),
+        ];
+
+        let nonces = rebuild_account_nonces(&blocks).expect("nonce rebuild succeeds");
+
+        assert_eq!(
+            nonces
+                .get("ANETAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA")
+                .copied(),
+            Some(3)
+        );
+        assert_eq!(
+            nonces
+                .get("ANETBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBB")
+                .copied(),
+            Some(2)
+        );
+    }
+
+    #[test]
+    fn rebuild_account_nonces_rejects_out_of_sequence_history() {
+        let blocks = vec![historical_block(
+            0,
+            "GENESIS",
+            vec![
+                tx("ANETAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA", 1, 1, "h1"),
+                tx("ANETAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA", 3, 1, "h2"),
+            ],
+        )];
+
+        let error = rebuild_account_nonces(&blocks).expect_err("nonce gap must fail");
+        assert!(
+            error
+                .to_string()
+                .contains("invalid nonce sequence for ANETAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA")
+        );
+    }
 }
