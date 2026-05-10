@@ -243,17 +243,25 @@ foreach ($item in $queue.items) {
         continue
     }
 
-    $eligibility = Get-Web2Eligibility -BaseUrl $config.base_url -Wallet $wallet
-    if (-not $eligibility.found) {
-        Set-ObjectField -Object $item -Name "last_error" -Value "wallet not found in web2 ledger"
-        Set-ObjectField -Object $item -Name "updated_at" -Value $nowIso
-        continue
+    # Skip Web2 eligibility check in test mode
+    $testMode = $false
+    if ($config.PSObject.Properties.Name -contains "test_mode_skip_web2_eligibility") {
+        $testMode = [bool]$config.test_mode_skip_web2_eligibility
     }
 
-    if (($eligibility.sessions -lt $minSessions) -or (-not $eligibility.is_eligible)) {
-        Set-ObjectField -Object $item -Name "last_error" -Value "wallet not eligible yet"
-        Set-ObjectField -Object $item -Name "updated_at" -Value $nowIso
-        continue
+    if (-not $testMode) {
+        $eligibility = Get-Web2Eligibility -BaseUrl $config.base_url -Wallet $wallet
+        if (-not $eligibility.found) {
+            Set-ObjectField -Object $item -Name "last_error" -Value "wallet not found in web2 ledger"
+            Set-ObjectField -Object $item -Name "updated_at" -Value $nowIso
+            continue
+        }
+
+        if (($eligibility.sessions -lt $minSessions) -or (-not $eligibility.is_eligible)) {
+            Set-ObjectField -Object $item -Name "last_error" -Value "wallet not eligible yet"
+            Set-ObjectField -Object $item -Name "updated_at" -Value $nowIso
+            continue
+        }
     }
 
     if ($reserveRatio -lt $reserveRatioMin) {
