@@ -761,6 +761,8 @@ async fn post_genesis_bootstrap(
     AxumState(context): AxumState<RpcContext>,
     Json(request): Json<GenesisBootstrapRequest>,
 ) -> Result<(StatusCode, Json<GenesisBootstrapResponse>), (StatusCode, Json<ApiError>)> {
+    admin_endpoints_enabled()?;
+    
     let expected_key = dex_admin_key_required()?;
     if request.admin_key.trim() != expected_key {
         return Err(unauthorized("invalid admin key".to_owned()));
@@ -890,6 +892,8 @@ async fn post_admin_dex_add_liquidity(
     AxumState(context): AxumState<RpcContext>,
     Json(request): Json<AdminDexAddLiquidityRequest>,
 ) -> Result<(StatusCode, Json<DexLiquidityResult>), (StatusCode, Json<ApiError>)> {
+    admin_endpoints_enabled()?;
+    
     if request_prefers_html(&headers) {
         return Err(bad_request(anyhow::anyhow!(
             "HTML requests are not supported for this endpoint"
@@ -919,6 +923,8 @@ async fn post_admin_dex_swap_execute(
     AxumState(context): AxumState<RpcContext>,
     Json(request): Json<AdminDexSwapExecuteRequest>,
 ) -> Result<impl IntoResponse, (StatusCode, Json<ApiError>)> {
+    admin_endpoints_enabled()?;
+    
     if request_prefers_html(&headers) {
         return Err(bad_request(anyhow::anyhow!(
             "HTML requests are not supported for this endpoint"
@@ -966,6 +972,22 @@ fn anet_test_faucet_enabled() -> bool {
             normalized == "1" || normalized == "true" || normalized == "yes" || normalized == "on"
         })
         .unwrap_or(false)
+}
+
+fn admin_endpoints_enabled() -> Result<(), (StatusCode, Json<ApiError>)> {
+    let enabled = std::env::var("ADMIN_ENDPOINTS_ENABLED")
+        .map(|value| {
+            let normalized = value.trim().to_ascii_lowercase();
+            normalized == "1" || normalized == "true" || normalized == "yes" || normalized == "on"
+        })
+        .unwrap_or(false);
+    
+    if !enabled {
+        return Err((StatusCode::FORBIDDEN, Json(ApiError {
+            error: "Admin endpoints are disabled in production".to_owned(),
+        })));
+    }
+    Ok(())
 }
 
 async fn post_dex_create_pool(
