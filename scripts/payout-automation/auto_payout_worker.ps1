@@ -136,6 +136,56 @@ function Invoke-PayoutExecutor {
     }
 }
 
+function Invoke-OnchainPayoutActivity {
+    param($Config, $Item, [string]$TxHash)
+
+    $enabled = $true
+    if ($Config.PSObject.Properties.Name -contains "chain_activity_enabled") {
+        $enabled = [bool]$Config.chain_activity_enabled
+    }
+
+    if (-not $enabled) {
+        return [pscustomobject]@{ ok = $true; error = "" }
+    }
+
+    $activityUrl = ""
+    if ($Config.PSObject.Properties.Name -contains "chain_activity_url") {
+        $activityUrl = [string]$Config.chain_activity_url
+    }
+    if ([string]::IsNullOrWhiteSpace($activityUrl)) {
+        $baseUrl = ([string]$Config.base_url).TrimEnd('/')
+        if ([string]::IsNullOrWhiteSpace($baseUrl)) {
+            return [pscustomobject]@{ ok = $false; error = "base_url is empty for chain activity" }
+        }
+        $activityUrl = "$baseUrl/app/activity"
+    }
+
+    $source = "inapp"
+    if ($Config.PSObject.Properties.Name -contains "chain_activity_source") {
+        $candidate = [string]$Config.chain_activity_source
+        if ($candidate -eq "web" -or $candidate -eq "inapp") {
+            $source = $candidate
+        }
+    }
+
+    $payload = [ordered]@{
+        source = $source
+        action = "payout_sent"
+        status = "success"
+        detail = "request_id=$($Item.request_id);wallet=$($Item.user_wallet);destination=$($Item.destination_bsc_address);usdc=$($Item.usdc_amount);tx_hash=$TxHash"
+    }
+
+    try {
+        $response = Invoke-RestMethod -Method Post -Uri $activityUrl -ContentType "application/json" -Body ($payload | ConvertTo-Json -Depth 10 -Compress)
+        if ($null -ne $response -and $response.status -eq "accepted") {
+            return [pscustomobject]@{ ok = $true; error = "" }
+        }
+        return [pscustomobject]@{ ok = $false; error = "chain activity returned non-accepted response" }
+    } catch {
+        return [pscustomobject]@{ ok = $false; error = $_.Exception.Message }
+    }
+}
+
 $config = Load-JsonFile -Path $ConfigPath
 $queue = Load-JsonFile -Path $QueuePath
 $state = Load-JsonFile -Path $StatePath
@@ -252,6 +302,14 @@ foreach ($item in $queue.items) {
         Set-ObjectField -Object $item -Name "payout_tx_hash" -Value $result.tx_hash
         Set-ObjectField -Object $item -Name "paid_at" -Value $nowIso
         Set-ObjectField -Object $item -Name "updated_at" -Value $nowIso
+
+        # Emit ANET on-chain audit event for successful live payouts without blocking settlement.
+        $chainActivity = Invoke-OnchainPayoutActivity -Config $config -Item $item -TxHash $result.tx_hash
+        if (-not $chainActivity.ok) {
+            Set-ObjectField -Object $item -Name "chain_activity_error" -Value $chainActivity.error
+        } else {
+            Set-ObjectField -Object $item -Name "chain_activity_error" -Value ""
+        }
     }
 
     $state.processed_request_ids += $requestId

@@ -9,5 +9,8 @@
   "reserve_ratio_min": 1.2,
   "current_reserve_usdc": 100,
   "current_pending_liabilities_usdc": 0,
-  "max_retries": 3
+  "max_retries": 3,
+  "chain_activity_enabled": true,
+  "chain_activity_url": "",
+  "chain_activity_source": "inapp"
 }
