@@ -29,6 +29,7 @@ use tower_http::{
 
 use crate::{
     db,
+    dex::DexLiquidityResult,
     state::{self, AccountView, SharedState},
     transaction::{derive_address_from_seed, wallet_seed_matches, TransactionRequest},
 };
@@ -231,6 +232,15 @@ struct AdminMintAnetRequest {
     admin_key: String,
 }
 
+#[derive(Debug, Deserialize)]
+struct AdminDexAddLiquidityRequest {
+    admin_key: String,
+    provider: String,
+    token_symbol: String,
+    anet_amount_ants: u64,
+    token_amount_units: u64,
+}
+
 #[derive(Debug, Serialize)]
 struct DexMintAssetResponse {
     address: String,
@@ -368,6 +378,7 @@ pub async fn run_server(state: SharedState, bind_addr: SocketAddr) -> Result<()>
         .route("/dex/pools/:symbol", get(get_dex_pool))
         .route("/dex/assets/mint", post(post_dex_mint_asset))
         .route("/admin/anet/mint", post(post_admin_mint_anet))
+        .route("/admin/dex/pools/add-liquidity", post(post_admin_dex_add_liquidity))
         .route("/admin/genesis/derive-wallet", post(post_genesis_derive_wallet))
         .route("/admin/genesis/bootstrap", post(post_genesis_bootstrap))
         .route("/dex/wrap", post(post_dex_wrap))
@@ -861,6 +872,35 @@ async fn post_admin_mint_anet(
             anet_balance: state::format_anet_fixed(ants_balance),
         }),
     ))
+}
+
+async fn post_admin_dex_add_liquidity(
+    headers: HeaderMap,
+    AxumState(context): AxumState<RpcContext>,
+    Json(request): Json<AdminDexAddLiquidityRequest>,
+) -> Result<(StatusCode, Json<DexLiquidityResult>), (StatusCode, Json<ApiError>)> {
+    if request_prefers_html(&headers) {
+        return Err(bad_request(anyhow::anyhow!(
+            "HTML requests are not supported for this endpoint"
+        )));
+    }
+
+    let expected_key = dex_admin_key_required()?;
+    if request.admin_key.trim() != expected_key {
+        return Err(unauthorized("invalid admin key".to_owned()));
+    }
+
+    let mut state = context.state.write().await;
+    let result = state
+        .admin_top_up_liquidity(
+            &request.provider,
+            &request.token_symbol,
+            request.anet_amount_ants,
+            request.token_amount_units,
+        )
+        .map_err(bad_request)?;
+
+    Ok((StatusCode::OK, Json(result)))
 }
 
 fn dex_admin_key_required() -> Result<String, (StatusCode, Json<ApiError>)> {

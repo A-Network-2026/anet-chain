@@ -748,6 +748,58 @@ impl NodeState {
         })
     }
 
+    /// Admin-only helper used for private-mainnet bootstrap and emergency top-ups.
+    /// It credits ANET + token to the provider wallet then adds liquidity using
+    /// normal AMM ratio checks.
+    pub fn admin_top_up_liquidity(
+        &mut self,
+        provider: &str,
+        token_symbol: &str,
+        anet_amount_ants: u64,
+        token_amount_units: u64,
+    ) -> Result<DexLiquidityResult> {
+        if anet_amount_ants == 0 || token_amount_units == 0 {
+            return Err(anyhow!("liquidity amounts must be greater than zero"));
+        }
+
+        let provider = provider.trim().to_uppercase();
+        let symbol = dex::normalize_token_symbol(token_symbol)?;
+
+        {
+            let account = self.accounts.entry(provider.clone()).or_insert_with(|| AccountState {
+                address: provider.clone(),
+                ants_balance: 0,
+                activated_ants: 0,
+                total_activated_ants: 0,
+                sessions: crate::activation::MIN_SESSIONS_FOR_ANET,
+                asset_balances: HashMap::new(),
+            });
+
+            if account.sessions < crate::activation::MIN_SESSIONS_FOR_ANET {
+                account.sessions = crate::activation::MIN_SESSIONS_FOR_ANET;
+            }
+
+            account.ants_balance = account
+                .ants_balance
+                .checked_add(anet_amount_ants)
+                .ok_or_else(|| anyhow!("ANET balance overflowed"))?;
+
+            let current_token = account.asset_balances.get(&symbol).copied().unwrap_or(0);
+            account.asset_balances.insert(
+                symbol.clone(),
+                current_token
+                    .checked_add(token_amount_units)
+                    .ok_or_else(|| anyhow!("{} balance overflowed", symbol))?,
+            );
+        }
+
+        let result =
+            self.dex_add_liquidity(&provider, &symbol, anet_amount_ants, token_amount_units)?;
+        self.pending_block_event = Some("Admin: Top Up Liquidity".to_string());
+        self.pending_state_commit = true;
+        Ok(result)
+    }
+
     pub fn dex_quote(
         &self,
         token_symbol: &str,
