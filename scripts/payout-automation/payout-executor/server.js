@@ -12,6 +12,8 @@ const EXECUTOR_API_KEY = process.env.EXECUTOR_API_KEY || "";
 const BSC_RPC_URL = process.env.BSC_RPC_URL || "";
 const USDC_TOKEN_ADDRESS = process.env.USDC_TOKEN_ADDRESS || "";
 const TREASURY_PRIVATE_KEY = process.env.TREASURY_PRIVATE_KEY || "";
+const TREASURY_MNEMONIC = process.env.TREASURY_MNEMONIC || "";
+const TREASURY_DERIVATION_PATH = process.env.TREASURY_DERIVATION_PATH || "m/44'/60'/0'/0/0";
 const USDC_DECIMALS = Number(process.env.USDC_DECIMALS || 6);
 const ALLOW_DRY_RUN = String(process.env.ALLOW_DRY_RUN || "true").toLowerCase() === "true";
 
@@ -20,8 +22,10 @@ if (!EXECUTOR_API_KEY) {
 }
 
 if (!ALLOW_DRY_RUN) {
-  if (!BSC_RPC_URL || !USDC_TOKEN_ADDRESS || !TREASURY_PRIVATE_KEY) {
-    throw new Error("Missing BSC executor env values. Set BSC_RPC_URL, USDC_TOKEN_ADDRESS, TREASURY_PRIVATE_KEY");
+  if (!BSC_RPC_URL || !USDC_TOKEN_ADDRESS || (!TREASURY_PRIVATE_KEY && !TREASURY_MNEMONIC)) {
+    throw new Error(
+      "Missing BSC executor env values. Set BSC_RPC_URL, USDC_TOKEN_ADDRESS, and either TREASURY_PRIVATE_KEY or TREASURY_MNEMONIC"
+    );
   }
 }
 
@@ -55,6 +59,19 @@ function validateAddress(addr) {
   } catch {
     return false;
   }
+}
+
+function getTreasuryWallet(provider) {
+  if (TREASURY_PRIVATE_KEY) {
+    return new ethers.Wallet(TREASURY_PRIVATE_KEY, provider);
+  }
+
+  // Fallback path for wallet setups where private-key export is unavailable.
+  return ethers.HDNodeWallet.fromPhrase(
+    TREASURY_MNEMONIC,
+    undefined,
+    TREASURY_DERIVATION_PATH
+  ).connect(provider);
 }
 
 function summarizeState(state) {
@@ -146,6 +163,7 @@ app.get("/status", (_req, res) => {
   res.json({
     status: "ok",
     dry_run: ALLOW_DRY_RUN,
+    signer_source: TREASURY_PRIVATE_KEY ? "private_key" : (TREASURY_MNEMONIC ? "mnemonic" : "none"),
     ...summary,
   });
 });
@@ -221,7 +239,7 @@ app.post("/execute", ensureAuth, async (req, res) => {
 
   try {
     const provider = new ethers.JsonRpcProvider(BSC_RPC_URL);
-    const wallet = new ethers.Wallet(TREASURY_PRIVATE_KEY, provider);
+    const wallet = getTreasuryWallet(provider);
 
     const usdcAbi = [
       "function transfer(address to, uint256 value) external returns (bool)",
