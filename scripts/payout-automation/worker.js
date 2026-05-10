@@ -9,7 +9,9 @@ const PAYOUT_EXECUTOR_URL =
 const PAYOUT_EXECUTOR_API_KEY = process.env.PAYOUT_EXECUTOR_API_KEY || "";
 
 function loadJson(filePath) {
-  return JSON.parse(fs.readFileSync(filePath, "utf8"));
+  const raw = fs.readFileSync(filePath, "utf8");
+  const normalized = raw.replace(/^\uFEFF/, "").trim();
+  return JSON.parse(normalized);
 }
 
 function saveJson(filePath, obj) {
