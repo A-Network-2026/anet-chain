@@ -4,6 +4,15 @@ Date: 2026-05-11
 Owner: A Network Core Team  
 Mode: Reliability and trust-minimization sprint (no net-new product features)
 
+## Sprint Activation
+
+- Status: Active
+- Activated on: 2026-05-11
+- Current phase: Day 1
+- Execution baseline:
+  - SATOSHI_SPRINT_DAY1_KICKOFF_2026-05-11.md
+  - PI_RELEASE_EVIDENCE_TEMPLATE.md
+
 ## Mission
 
 Lock protocol behavior into enforceable operations, remove single-operator risk, publish verifiable evidence, and prove failure handling before scaling.
@@ -34,6 +43,16 @@ Lock protocol behavior into enforceable operations, remove single-operator risk,
 - Payout Ops Owner: owns worker config, queue health, reserve/cap checks.
 - Signer Custodian: owns signer controls and rotation process.
 - Auditor: independently verifies payout evidence and publishes daily report.
+
+### Initial Role Assignment Sheet
+
+| Role | Primary | Backup | Status |
+|---|---|---|---|
+| Incident Commander (IC) | UNASSIGNED | UNASSIGNED | ACTION REQUIRED |
+| Protocol Owner | UNASSIGNED | UNASSIGNED | ACTION REQUIRED |
+| Payout Ops Owner | UNASSIGNED | UNASSIGNED | ACTION REQUIRED |
+| Signer Custodian | UNASSIGNED | UNASSIGNED | ACTION REQUIRED |
+| Auditor | UNASSIGNED | UNASSIGNED | ACTION REQUIRED |
 
 ## 14-Day Plan
 
