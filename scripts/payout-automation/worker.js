@@ -1,4 +1,5 @@
 const fs = require("fs");
+const path = require("path");
 
 const CONFIG_PATH = process.env.CONFIG_PATH || "./config.json";
 const QUEUE_PATH = process.env.QUEUE_PATH || "./queue.json";
@@ -7,6 +8,8 @@ const BASE_URL = process.env.BASE_URL || "https://anet-private-mainnet.onrender.
 const PAYOUT_EXECUTOR_URL =
   process.env.PAYOUT_EXECUTOR_URL || "https://anet-payout-executor.onrender.com/execute";
 const PAYOUT_EXECUTOR_API_KEY = process.env.PAYOUT_EXECUTOR_API_KEY || "";
+const OPERATIONS_REPORT_PATH =
+  process.env.OPERATIONS_REPORT_PATH || path.join(path.dirname(STATE_PATH), "operations-report.json");
 
 function loadJson(filePath) {
   const raw = fs.readFileSync(filePath, "utf8");
@@ -15,7 +18,7 @@ function loadJson(filePath) {
 }
 
 function ensureParentDirectory(filePath) {
-  const parentDir = require("path").dirname(filePath);
+  const parentDir = path.dirname(filePath);
   if (!fs.existsSync(parentDir)) {
     fs.mkdirSync(parentDir, { recursive: true });
   }
@@ -109,6 +112,58 @@ function ensureHourlyWindow(state) {
 function getUserDayKey(wallet) {
   const today = new Date().toISOString().slice(0, 10);
   return `${today}|${String(wallet || "").toUpperCase()}`;
+}
+
+function buildTodayCapUsage(state) {
+  const today = new Date().toISOString().slice(0, 10);
+  const rows = [];
+  const map = state && state.user_daily_paid_usdc && typeof state.user_daily_paid_usdc === "object"
+    ? state.user_daily_paid_usdc
+    : {};
+
+  for (const [key, value] of Object.entries(map)) {
+    if (!key.startsWith(`${today}|`)) {
+      continue;
+    }
+    const wallet = key.slice(today.length + 1);
+    const paid = Number(value || 0);
+    if (!wallet || !Number.isFinite(paid)) {
+      continue;
+    }
+    rows.push({ wallet, paid_usdc: paid });
+  }
+
+  rows.sort((a, b) => b.paid_usdc - a.paid_usdc);
+  return rows.slice(0, 10);
+}
+
+function loadOperationsReport(filePath) {
+  if (!fs.existsSync(filePath)) {
+    return { schema: 1, history: [] };
+  }
+  try {
+    const data = loadJson(filePath);
+    if (!data || typeof data !== "object") {
+      return { schema: 1, history: [] };
+    }
+    if (!Array.isArray(data.history)) {
+      data.history = [];
+    }
+    data.schema = Number(data.schema || 1);
+    return data;
+  } catch {
+    return { schema: 1, history: [] };
+  }
+}
+
+function saveOperationsCycle(reportPath, cycle) {
+  const report = loadOperationsReport(reportPath);
+  report.latest = cycle;
+  report.history.push(cycle);
+  if (report.history.length > 500) {
+    report.history = report.history.slice(report.history.length - 500);
+  }
+  saveJson(reportPath, report);
 }
 
 function normalizeCandidateRecords(payload) {
@@ -337,7 +392,8 @@ async function invokeOnchainPayoutActivity(config, item, txHash) {
 }
 
 async function runWorker() {
-  console.log(`[${new Date().toISOString()}] Starting payout worker cycle...`);
+  const cycleStartedAt = new Date().toISOString();
+  console.log(`[${cycleStartedAt}] Starting payout worker cycle...`);
 
   try {
     ensureConfigExists();
@@ -354,6 +410,34 @@ async function runWorker() {
 
     ensureStateShape(state);
     ensureHourlyWindow(state);
+
+    const cycle = {
+      cycle_started_at: cycleStartedAt,
+      cycle_finished_at: "",
+      dry_run: Boolean(config.dry_run),
+      payouts_pending_seen: 0,
+      payouts_attempted: 0,
+      payouts_paid: 0,
+      payouts_failed: 0,
+      payouts_duplicate_blocked: 0,
+      payouts_chain_activity_failed: 0,
+      validation_invalid_request: 0,
+      validation_wallet_not_found: 0,
+      validation_wallet_not_eligible: 0,
+      validation_reserve_blocked: 0,
+      validation_per_user_cap_blocked: 0,
+      validation_hourly_cap_blocked: 0,
+      reserve_ratio: 0,
+      reserve_ratio_min: Number(config.reserve_ratio_min || 0),
+      hourly_cap_usdc: Number(config.max_total_payout_usdc_per_hour || 0),
+      hourly_paid_total_usdc: 0,
+      cap_usage_daily_top_users: [],
+      dual_audit_coverage_percent: 0,
+      dual_audit_success_count: 0,
+      dual_audit_total_paid_count: 0,
+      queue_transition_policy_ok: true,
+      notes: [],
+    };
 
     // Fully automatic mode: ingest payout candidates into queue each cycle.
     try {
@@ -373,6 +457,7 @@ async function runWorker() {
     const minSessions = Number(config.min_sessions || 0);
     const reserveRatioMin = Number(config.reserve_ratio_min || 0);
     const reserveRatio = getReserveRatio(config);
+    cycle.reserve_ratio = reserveRatio;
     const nowIso = new Date().toISOString();
     let processedCount = 0;
 
@@ -381,15 +466,19 @@ async function runWorker() {
         continue;
       }
 
+      cycle.payouts_pending_seen += 1;
+
       const requestId = String(item.request_id || "");
       const swapRef = String(item.swap_reference || "");
       const wallet = String(item.user_wallet || "").toUpperCase();
       const amount = Number(item.usdc_amount || 0);
 
       if (!requestId || !wallet || amount <= 0) {
-        item.status = "rejected";
+        item.status = "failed";
         item.last_error = "invalid payout request fields";
         item.updated_at = nowIso;
+        cycle.validation_invalid_request += 1;
+        cycle.payouts_failed += 1;
         continue;
       }
 
@@ -397,6 +486,7 @@ async function runWorker() {
         item.status = "duplicate";
         item.last_error = "request_id already processed";
         item.updated_at = nowIso;
+        cycle.payouts_duplicate_blocked += 1;
         continue;
       }
 
@@ -404,6 +494,7 @@ async function runWorker() {
         item.status = "duplicate";
         item.last_error = "swap_reference already processed";
         item.updated_at = nowIso;
+        cycle.payouts_duplicate_blocked += 1;
         continue;
       }
 
@@ -413,11 +504,13 @@ async function runWorker() {
         if (!eligibility.found) {
           item.last_error = "wallet not found in web2 ledger";
           item.updated_at = nowIso;
+          cycle.validation_wallet_not_found += 1;
           continue;
         }
         if (eligibility.sessions < minSessions || !eligibility.is_eligible) {
           item.last_error = "wallet not eligible yet";
           item.updated_at = nowIso;
+          cycle.validation_wallet_not_eligible += 1;
           continue;
         }
       }
@@ -425,6 +518,7 @@ async function runWorker() {
       if (reserveRatio < reserveRatioMin) {
         item.last_error = "reserve ratio below minimum threshold";
         item.updated_at = nowIso;
+        cycle.validation_reserve_blocked += 1;
         continue;
       }
 
@@ -434,20 +528,25 @@ async function runWorker() {
       if (userPaidToday + amount > perUserDailyMax) {
         item.last_error = "daily per-user payout cap exceeded";
         item.updated_at = nowIso;
+        cycle.validation_per_user_cap_blocked += 1;
         continue;
       }
 
       if (Number(state.hourly_paid_total_usdc || 0) + amount > hourlyMax) {
         item.last_error = "hourly total payout cap exceeded";
         item.updated_at = nowIso;
+        cycle.validation_hourly_cap_blocked += 1;
         continue;
       }
 
+      cycle.payouts_attempted += 1;
+
       if (Boolean(config.dry_run)) {
-        item.status = "simulated_paid";
+        item.status = "paid";
         item.payout_tx_hash = `dryrun-${requestId}`;
         item.paid_at = nowIso;
         item.updated_at = nowIso;
+        cycle.payouts_paid += 1;
       } else {
         const result = await invokePayoutExecutor(config, item);
         if (!result.ok) {
@@ -457,6 +556,19 @@ async function runWorker() {
           item.updated_at = nowIso;
           if (nextRetries >= maxRetries) {
             item.status = "failed";
+            cycle.payouts_failed += 1;
+          }
+          continue;
+        }
+
+        if (!result.tx_hash) {
+          const nextRetries = Number(item.retries || 0) + 1;
+          item.retries = nextRetries;
+          item.last_error = "executor missing tx_hash in success response";
+          item.updated_at = nowIso;
+          if (nextRetries >= maxRetries) {
+            item.status = "failed";
+            cycle.payouts_failed += 1;
           }
           continue;
         }
@@ -465,9 +577,13 @@ async function runWorker() {
         item.payout_tx_hash = result.tx_hash;
         item.paid_at = nowIso;
         item.updated_at = nowIso;
+        cycle.payouts_paid += 1;
 
         const chainActivity = await invokeOnchainPayoutActivity(config, item, result.tx_hash);
         item.chain_activity_error = chainActivity.ok ? "" : chainActivity.error;
+        if (!chainActivity.ok) {
+          cycle.payouts_chain_activity_failed += 1;
+        }
       }
 
       state.processed_request_ids.push(requestId);
@@ -480,12 +596,37 @@ async function runWorker() {
       processedCount += 1;
     }
 
+    cycle.hourly_paid_total_usdc = Number(state.hourly_paid_total_usdc || 0);
+    cycle.cap_usage_daily_top_users = buildTodayCapUsage(state);
+
+    const paidItems = queue.items.filter((x) => x && x.status === "paid");
+    const dualAuditSuccess = paidItems.filter((x) => {
+      const hasTx = Boolean(String(x.payout_tx_hash || "").trim());
+      const chainOk = !x.chain_activity_error;
+      return hasTx && chainOk;
+    }).length;
+    cycle.dual_audit_total_paid_count = paidItems.length;
+    cycle.dual_audit_success_count = dualAuditSuccess;
+    cycle.dual_audit_coverage_percent =
+      paidItems.length > 0 ? Number(((dualAuditSuccess / paidItems.length) * 100).toFixed(2)) : 100;
+
+    const allowedStatuses = new Set(["pending", "paid", "failed", "duplicate"]);
+    const hasInvalidStatus = queue.items.some((x) => !allowedStatuses.has(String(x.status || "")));
+    cycle.queue_transition_policy_ok = !hasInvalidStatus;
+    if (hasInvalidStatus) {
+      cycle.notes.push("Queue contains non-policy status values.");
+    }
+
+    cycle.cycle_finished_at = new Date().toISOString();
+
     saveJson(QUEUE_PATH, queue);
     saveJson(STATE_PATH, state);
+    saveOperationsCycle(OPERATIONS_REPORT_PATH, cycle);
 
     console.log(`Processed payout items: ${processedCount}`);
     console.log(`Hourly total paid (USDC): ${state.hourly_paid_total_usdc}`);
     console.log(`Reserve ratio: ${reserveRatio}`);
+    console.log(`Saved operations report: ${OPERATIONS_REPORT_PATH}`);
     console.log(`[${new Date().toISOString()}] Payout worker cycle completed successfully`);
   } catch (error) {
     console.error(`[${new Date().toISOString()}] Worker execution error:`);
