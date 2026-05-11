@@ -14,7 +14,15 @@ function loadJson(filePath) {
   return JSON.parse(normalized);
 }
 
+function ensureParentDirectory(filePath) {
+  const parentDir = require("path").dirname(filePath);
+  if (!fs.existsSync(parentDir)) {
+    fs.mkdirSync(parentDir, { recursive: true });
+  }
+}
+
 function saveJson(filePath, obj) {
+  ensureParentDirectory(filePath);
   fs.writeFileSync(filePath, JSON.stringify(obj, null, 2), "utf8");
 }
 
@@ -360,6 +368,9 @@ async function runWorker() {
     console.log(`[${new Date().toISOString()}] Payout worker cycle completed successfully`);
   } catch (error) {
     console.error(`[${new Date().toISOString()}] Worker execution error:`);
+    if (String(error.message || "").includes("ENOENT") && String(error.message || "").includes("/var/data")) {
+      console.error("Persistent disk path is not available. Verify Render Disk is attached and mounted at /var/data.");
+    }
     console.error(error.stack || error.message);
   }
 }
