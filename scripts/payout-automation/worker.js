@@ -111,6 +111,115 @@ function getUserDayKey(wallet) {
   return `${today}|${String(wallet || "").toUpperCase()}`;
 }
 
+function normalizeCandidateRecords(payload) {
+  if (Array.isArray(payload)) {
+    return payload;
+  }
+  if (!payload || typeof payload !== "object") {
+    return [];
+  }
+  if (Array.isArray(payload.items)) {
+    return payload.items;
+  }
+  if (Array.isArray(payload.candidates)) {
+    return payload.candidates;
+  }
+  if (Array.isArray(payload.users)) {
+    return payload.users;
+  }
+  return [];
+}
+
+function buildExistingRequestIds(queue, state) {
+  const ids = new Set(Array.isArray(state.processed_request_ids) ? state.processed_request_ids : []);
+  for (const item of Array.isArray(queue.items) ? queue.items : []) {
+    if (item && item.request_id) {
+      ids.add(String(item.request_id));
+    }
+  }
+  return ids;
+}
+
+function buildExistingSwapRefs(queue, state) {
+  const refs = new Set(Array.isArray(state.processed_swap_references) ? state.processed_swap_references : []);
+  for (const item of Array.isArray(queue.items) ? queue.items : []) {
+    if (item && item.swap_reference) {
+      refs.add(String(item.swap_reference));
+    }
+  }
+  return refs;
+}
+
+function isLikelyEvmAddress(value) {
+  return typeof value === "string" && /^0x[a-fA-F0-9]{40}$/.test(value);
+}
+
+async function autoIngestQueue(config, queue, state) {
+  const enabled = config.auto_ingest_enabled !== undefined ? Boolean(config.auto_ingest_enabled) : false;
+  if (!enabled) {
+    return { added: 0, skipped: 0, reason: "disabled" };
+  }
+
+  const sourceUrl = String(config.auto_ingest_url || "").trim();
+  if (!sourceUrl) {
+    return { added: 0, skipped: 0, reason: "missing auto_ingest_url" };
+  }
+
+  const maxItems = Number(config.auto_ingest_limit || 50);
+  const defaultAmount = Number(config.auto_ingest_default_usdc_amount || 1);
+  const nowIso = new Date().toISOString();
+  const existingRequestIds = buildExistingRequestIds(queue, state);
+  const existingSwapRefs = buildExistingSwapRefs(queue, state);
+  let added = 0;
+  let skipped = 0;
+
+  const headers = {};
+  if (config.auto_ingest_api_key) {
+    headers["X-Api-Key"] = String(config.auto_ingest_api_key);
+  }
+
+  const payload = await fetchJson(sourceUrl, { method: "GET", headers });
+  const records = normalizeCandidateRecords(payload).slice(0, Math.max(0, maxItems));
+
+  for (const raw of records) {
+    const userWallet = String(raw.user_wallet || raw.wallet || "").trim().toUpperCase();
+    const destination = String(raw.destination_bsc_address || raw.destination || "").trim();
+    const amount = Number(raw.usdc_amount ?? defaultAmount);
+
+    if (!userWallet || !destination || !Number.isFinite(amount) || amount <= 0 || !isLikelyEvmAddress(destination)) {
+      skipped += 1;
+      continue;
+    }
+
+    const requestId = String(raw.request_id || `auto_${userWallet}_${destination.toLowerCase()}_${nowIso}`);
+    const swapRef = String(raw.swap_reference || `auto_swap_${userWallet}_${destination.toLowerCase()}`);
+
+    if (existingRequestIds.has(requestId) || existingSwapRefs.has(swapRef)) {
+      skipped += 1;
+      continue;
+    }
+
+    queue.items.push({
+      request_id: requestId,
+      user_wallet: userWallet,
+      destination_bsc_address: destination,
+      usdc_amount: amount,
+      swap_reference: swapRef,
+      status: "pending",
+      retries: 0,
+      created_at: nowIso,
+      last_error: "",
+      updated_at: nowIso,
+    });
+
+    existingRequestIds.add(requestId);
+    existingSwapRefs.add(swapRef);
+    added += 1;
+  }
+
+  return { added, skipped, reason: "ok" };
+}
+
 async function fetchJson(url, options = {}) {
   const response = await fetch(url, options);
   const text = await response.text();
@@ -245,6 +354,18 @@ async function runWorker() {
 
     ensureStateShape(state);
     ensureHourlyWindow(state);
+
+    // Fully automatic mode: ingest payout candidates into queue each cycle.
+    try {
+      const ingest = await autoIngestQueue(config, queue, state);
+      if (ingest.reason === "ok") {
+        console.log(`Auto-ingest: added ${ingest.added}, skipped ${ingest.skipped}`);
+      } else if (ingest.reason !== "disabled") {
+        console.log(`Auto-ingest skipped: ${ingest.reason}`);
+      }
+    } catch (ingestError) {
+      console.error(`Auto-ingest error: ${ingestError.message}`);
+    }
 
     const maxRetries = Number(config.max_retries || 3);
     const hourlyMax = Number(config.max_total_payout_usdc_per_hour || 0);

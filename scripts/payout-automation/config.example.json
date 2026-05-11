@@ -12,5 +12,10 @@
   "max_retries": 3,
   "chain_activity_enabled": true,
   "chain_activity_url": "",
-  "chain_activity_source": "inapp"
+  "chain_activity_source": "inapp",
+  "auto_ingest_enabled": false,
+  "auto_ingest_url": "",
+  "auto_ingest_api_key": "",
+  "auto_ingest_limit": 50,
+  "auto_ingest_default_usdc_amount": 1
 }
