@@ -119,11 +119,19 @@ Pass criteria:
 Go:
 - All sections above pass
 
+Protocol invariants pass:
+- PI-1: Eligibility/policy gates enforced at execution time
+- PI-4: No duplicate settlement for same request_id
+- PI-5: Settlement evidence includes BSC tx hash and ANET activity event
+- PI-6: Queue transitions are deterministic (`pending -> paid/failed/duplicate`)
+- PI-8: Risk controls (caps/reserve/retries) remain active in live mode
+
 No-Go:
 - Startup guard fails in production
 - /health or /ready fails
 - Signed-route rejection behavior is incorrect
 - Repeated runtime errors/panics in logs
+- Any PI invariant breach (PI-1..PI-8)
 
 ## Rollback trigger
 
@@ -132,3 +140,4 @@ Rollback immediately if any of the following occur in first 15 minutes:
 - Health/readiness unstable
 - Signature or nonce protections behave unexpectedly
 - Blocks endpoint or explorer health returns persistent 5xx
+- Duplicate payout execution, missing dual audit evidence, or bypassed risk controls

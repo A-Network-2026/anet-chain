@@ -10,6 +10,19 @@ This provides:
 - ✅ Centralized logs
 - ✅ Scheduled runs via cron (every 5 minutes)
 
+## Protocol Invariants v1 (Operator Contract)
+
+The worker must remain compliant with these production invariants at all times:
+
+- **PI-1 (Policy Gate):** No swap/transfer/cashout settlement executes unless eligibility checks pass at execution time.
+- **PI-2 (Single Activation Trigger):** First-time NFT profile activation occurs only after at least one successful authenticated settlement event.
+- **PI-3 (Execution Separation):** Public web interfaces expose market data and quotes; execute paths remain wallet-gated.
+- **PI-4 (Idempotent Settlement):** Duplicate payout execution for the same request identifier is forbidden across retries/restarts.
+- **PI-5 (Dual Audit Evidence):** Successful payout must emit both settlement-chain evidence (BSC tx hash) and ANET `payout_sent` activity.
+- **PI-6 (Deterministic Queue State):** Records transition only through `pending -> paid/failed/duplicate` and stay replay-safe after crashes.
+- **PI-7 (Key Isolation):** Seed/private key material is never transported in public API payloads.
+- **PI-8 (Risk Envelope):** Hourly caps, per-user daily limits, reserve ratio checks, and retry limits are mandatory.
+
 ## Prerequisites
 
 1. Render account with access to your existing services
@@ -36,13 +49,16 @@ This provides:
 
 3. **Set Environment Variables**:
    ```
-   CONFIG_PATH=./config.json
-   QUEUE_PATH=./queue.json
-   STATE_PATH=./state.json
+   CONFIG_PATH=/var/data/config.json
+   QUEUE_PATH=/var/data/queue.json
+   STATE_PATH=/var/data/state.json
    BASE_URL=https://anet-private-mainnet.onrender.com
    PAYOUT_EXECUTOR_URL=https://anet-payout-executor.onrender.com/execute
    PAYOUT_EXECUTOR_API_KEY=<your-secret-key>
    SCHEDULE_INTERVAL_MINUTES=5
+   AUTO_INGEST_ENABLED=true
+   AUTO_INGEST_URL=<your-authorized-backend-feed>
+   AUTO_INGEST_API_KEY=<optional-feed-key>
    ```
 
 4. **Deploy** and watch logs for first run
@@ -55,7 +71,7 @@ This provides:
 
 3. Deploy
 
-## Shared Storage (Important)
+## Shared Storage (Required for Production)
 
 The worker reads/writes:
 - `config.json` (configuration)
@@ -64,10 +80,10 @@ The worker reads/writes:
 
 For these to persist across worker restarts, you have two options:
 
-### Option 1: Use Render Persistent Disk (Recommended for Production)
+### Option 1: Use Render Persistent Disk (Required for Production)
 - In Render dashboard, add a Persistent Disk to the worker
 - Mount path: `/var/data`
-- Set file paths to `/var/data/config.json`, etc.
+- Set file paths to `/var/data/config.json`, `/var/data/queue.json`, `/var/data/state.json`
 
 ### Option 2: Use Remote State (Advanced)
 - Store config/queue/state in a database or remote S3
@@ -78,6 +94,12 @@ For these to persist across worker restarts, you have two options:
 1. **Logs**: Check Render dashboard "Logs" tab for worker output
 2. **Status**: `GET https://anet-payout-executor.onrender.com/status` shows payout counts
 3. **Failures**: Render sends alerts if worker crashes
+
+4. **Invariant checks**:
+   - Ensure no duplicate payout for same `request_id` in logs and status history (PI-4)
+   - Ensure successful payout shows BSC tx hash and ANET `payout_sent` event (PI-5)
+   - Ensure queue transitions only to valid states (`pending -> paid/failed/duplicate`) (PI-6)
+   - Ensure reserve/cap checks are not bypassed in live mode (PI-8)
 
 ## Disabling Local Machine Task
 
@@ -91,10 +113,12 @@ Unregister-ScheduledTask -TaskName ANET_AutoPayoutWorker -Confirm:$false
 ## Testing Before Production
 
 1. Deploy worker with `PAYOUT_EXECUTOR_API_KEY` set
-2. Add a test payout to queue.json
-3. Wait 5 minutes or manually trigger worker
-4. Check executor /status for payout count increase
-5. Verify logs show successful run
+2. Confirm persistent disk is mounted at `/var/data`
+3. Confirm `AUTO_INGEST_ENABLED=true` and feed returns valid candidates
+4. Wait one cycle (5 minutes) or trigger a manual run
+5. Check executor `/status` for payout count increase
+6. Verify logs show idempotency checks and valid queue state transitions
+7. Verify BSC tx hash and ANET `payout_sent` activity event are both present
 
 ## Rollback
 
@@ -103,6 +127,8 @@ If issues arise:
 2. Pause the Render worker (don't delete)
 3. Investigate logs
 4. Re-enable when fixed
+
+If any Protocol Invariant (PI-1..PI-8) is violated, classify as **No-Go**, pause worker execution, and restore last known safe config/state from persistent storage snapshot before resuming.
 
 ## Cost Impact
 
