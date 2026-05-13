@@ -25,6 +25,14 @@ pub struct Block {
     pub dex_pools: HashMap<String, DexPool>,
     #[serde(default)]
     pub token_registry: HashMap<String, Anrc20Token>,
+    #[serde(default)]
+    pub tpow_proofs: Vec<serde_json::Value>,
+    #[serde(default)]
+    pub validator_votes: Vec<serde_json::Value>,
+    #[serde(default)]
+    pub state_root: String,
+    #[serde(default)]
+    pub proof_root: String,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -93,6 +101,10 @@ impl Block {
         events: Vec<ChainEvent>,
         dex_pools: HashMap<String, DexPool>,
         token_registry: HashMap<String, Anrc20Token>,
+        tpow_proofs: Vec<serde_json::Value>,
+        validator_votes: Vec<serde_json::Value>,
+        state_root: String,
+        proof_root: String,
     ) -> Result<Self> {
         if epoch_end <= epoch_start {
             anyhow::bail!("block epoch_end must be greater than epoch_start");
@@ -124,6 +136,10 @@ impl Block {
             events,
             dex_pools,
             token_registry,
+            tpow_proofs,
+            validator_votes,
+            state_root,
+            proof_root,
         };
         block.hash = block.compute_hash()?;
         Ok(block)

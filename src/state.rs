@@ -1463,6 +1463,10 @@ impl NodeState {
             events,
             dex_snapshot,
             token_snapshot,
+            Vec::new(),
+            Vec::new(),
+            String::new(),
+            String::new(),
         )?;
 
         apply_block(&mut self.accounts, &block)?;
