@@ -556,6 +556,42 @@ fn parse_csv_env_list(key: &str) -> Vec<String> {
         .collect()
 }
 
+fn resolved_validator_allowlist() -> Option<Vec<String>> {
+    let mut wallets = parse_csv_env_list("ANET_VALIDATOR_ALLOWLIST")
+        .into_iter()
+        .map(|wallet| wallet.trim().to_uppercase())
+        .filter(|wallet| !wallet.is_empty())
+        .collect::<Vec<_>>();
+
+    wallets.sort();
+    wallets.dedup();
+
+    if wallets.is_empty() {
+        None
+    } else {
+        Some(wallets)
+    }
+}
+
+fn is_public_rpc_endpoint(endpoint: &str) -> bool {
+    let endpoint = endpoint.trim();
+    if endpoint.is_empty() {
+        return false;
+    }
+
+    let lowercase = endpoint.to_ascii_lowercase();
+
+    if lowercase.starts_with("https://0.0.0.0") || lowercase.starts_with("https://[::]") {
+        return false;
+    }
+
+    if lowercase.starts_with("http://localhost") || lowercase.starts_with("http://127.0.0.1") {
+        return true;
+    }
+
+    lowercase.starts_with("https://")
+}
+
 fn default_seed_nodes() -> Vec<String> {
     vec!["https://node1.a-network.net".to_owned()]
 }
@@ -574,15 +610,17 @@ fn resolved_seed_nodes() -> Vec<String> {
     seeds
 }
 
-fn resolved_public_rpc_endpoints(bind_addr: SocketAddr) -> Vec<String> {
-    let mut endpoints = parse_csv_env_list("ANET_PUBLIC_RPC_ENDPOINTS");
-    if endpoints.is_empty() {
-        endpoints = default_public_rpc_endpoints();
-    }
+fn resolved_public_rpc_endpoints() -> Vec<String> {
+    let mut endpoints = parse_csv_env_list("ANET_PUBLIC_RPC_ENDPOINTS")
+        .into_iter()
+        .filter(|endpoint| is_public_rpc_endpoint(endpoint))
+        .collect::<Vec<_>>();
 
-    let local_endpoint = format!("http://{}", bind_addr);
-    if !endpoints.contains(&local_endpoint) {
-        endpoints.push(local_endpoint);
+    if endpoints.is_empty() {
+        endpoints = default_public_rpc_endpoints()
+            .into_iter()
+            .filter(|endpoint| is_public_rpc_endpoint(endpoint))
+            .collect::<Vec<_>>();
     }
 
     endpoints.sort();
@@ -602,30 +640,20 @@ async fn get_public_rpc_endpoints(
     AxumState(context): AxumState<RpcContext>,
 ) -> impl IntoResponse {
     let chain_id = context.state.read().await.chain_id.clone();
-    let bind_addr = std::env::var("PORT")
-        .ok()
-        .and_then(|port| port.parse::<u16>().ok())
-        .map(|port| SocketAddr::from(([0, 0, 0, 0], port)))
-        .unwrap_or_else(|| SocketAddr::from(([0, 0, 0, 0], 8080)));
 
     Json(PublicRpcEndpointsResponse {
         chain_id,
-        endpoints: resolved_public_rpc_endpoints(bind_addr),
+        endpoints: resolved_public_rpc_endpoints(),
     })
 }
 
 async fn get_network_discovery(AxumState(context): AxumState<RpcContext>) -> impl IntoResponse {
     let state = context.state.read().await;
-    let bind_addr = std::env::var("PORT")
-        .ok()
-        .and_then(|port| port.parse::<u16>().ok())
-        .map(|port| SocketAddr::from(([0, 0, 0, 0], port)))
-        .unwrap_or_else(|| SocketAddr::from(([0, 0, 0, 0], 8080)));
 
     Json(NetworkDiscoveryResponse {
         chain_id: state.chain_id.clone(),
         seed_nodes: resolved_seed_nodes(),
-        public_rpc_endpoints: resolved_public_rpc_endpoints(bind_addr),
+        public_rpc_endpoints: resolved_public_rpc_endpoints(),
         eligible_validators: state.eligible_miners.clone(),
         active_validator_heartbeats: state.validator_heartbeat_views(120),
     })
@@ -642,7 +670,11 @@ async fn post_validator_heartbeat(
     AxumState(context): AxumState<RpcContext>,
     Json(request): Json<ValidatorHeartbeatRequest>,
 ) -> impl IntoResponse {
-    let chain_id = context.state.read().await.chain_id.clone();
+    let (chain_id, chain_db) = {
+        let state = context.state.read().await;
+        (state.chain_id.clone(), state.chain_db.clone())
+    };
+
     let auth_wallet = match verify_signed_action_authorization(
         "validator_heartbeat",
         &request.auth,
@@ -665,6 +697,49 @@ async fn post_validator_heartbeat(
             StatusCode::UNAUTHORIZED,
             Json(ApiError {
                 error: "wallet does not match signed authorization".to_owned(),
+            }),
+        )
+            .into_response();
+    }
+
+    if let Some(allowlist) = resolved_validator_allowlist() {
+        if !allowlist.iter().any(|wallet| wallet == &auth_wallet) {
+            return (
+                StatusCode::FORBIDDEN,
+                Json(ApiError {
+                    error: "validator wallet is not in ANET_VALIDATOR_ALLOWLIST".to_owned(),
+                }),
+            )
+                .into_response();
+        }
+    }
+
+    let replay_recorded = match db::record_validator_heartbeat_nonce(
+        chain_db.as_ref(),
+        &chain_id,
+        &auth_wallet,
+        request.auth.nonce,
+    )
+    .await
+    {
+        Ok(recorded) => recorded,
+        Err(error) => {
+            tracing::warn!(?error, wallet = %auth_wallet, "failed to store validator heartbeat nonce");
+            return (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(ApiError {
+                    error: "failed to persist validator heartbeat authorization".to_owned(),
+                }),
+            )
+                .into_response();
+        }
+    };
+
+    if !replay_recorded {
+        return (
+            StatusCode::CONFLICT,
+            Json(ApiError {
+                error: "replayed or stale validator heartbeat nonce".to_owned(),
             }),
         )
             .into_response();
@@ -852,6 +927,7 @@ async fn explorer_logout(
     )
         .into_response()
 }
+
 
 async fn robots_txt() -> impl IntoResponse {
     (

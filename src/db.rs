@@ -984,12 +984,46 @@ pub async fn ensure_blockchain_tables(client: &Client) -> Result<()> {
                 key TEXT PRIMARY KEY,
                 value TEXT
             );
+
+            CREATE TABLE IF NOT EXISTS validator_heartbeat_nonces (
+                chain_id TEXT NOT NULL,
+                wallet TEXT NOT NULL,
+                last_nonce BIGINT NOT NULL,
+                updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+                PRIMARY KEY (chain_id, wallet)
+            );
             "#,
         )
         .await
         .context("failed to ensure blockchain tables")?;
 
     Ok(())
+}
+
+pub async fn record_validator_heartbeat_nonce(
+    client: &Client,
+    chain_id: &str,
+    wallet: &str,
+    nonce: u64,
+) -> Result<bool> {
+    let nonce_i64 = i64::try_from(nonce).context("heartbeat nonce exceeds BIGINT range")?;
+    let rows_affected = client
+        .execute(
+            r#"
+            INSERT INTO validator_heartbeat_nonces (chain_id, wallet, last_nonce, updated_at)
+            VALUES ($1, $2, $3, NOW())
+            ON CONFLICT (chain_id, wallet) DO UPDATE
+            SET
+                last_nonce = EXCLUDED.last_nonce,
+                updated_at = NOW()
+            WHERE validator_heartbeat_nonces.last_nonce < EXCLUDED.last_nonce
+            "#,
+            &[&chain_id, &wallet, &nonce_i64],
+        )
+        .await
+        .context("failed to persist validator heartbeat nonce")?;
+
+    Ok(rows_affected > 0)
 }
 
 pub async fn get_last_hash(client: &Client) -> Result<Option<String>> {
