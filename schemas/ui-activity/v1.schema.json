@@ -50,7 +50,8 @@
           "maxLength": 512
         },
         {
-          "type": "object"
+          "type": "object",
+          "additionalProperties": true
         }
       ]
     },
