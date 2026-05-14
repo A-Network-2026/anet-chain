@@ -90,6 +90,25 @@
           "minLength": 1
         }
       }
+    },
+    "SignedActionAuthorization": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "payload",
+        "signature"
+      ],
+      "properties": {
+        "payload": {
+          "type": "string",
+          "minLength": 1
+        },
+        "signature": {
+          "type": "string",
+          "minLength": 1,
+          "pattern": "^0x[0-9a-fA-F]+$"
+        }
+      }
     }
   },
   "allOf": [
