@@ -50,7 +50,7 @@ jobs:
           for file in test-fixtures/ui-activity/invalid/*.json; do
             if [ -f "$file" ]; then
               echo "  Validating rejection: $file"
-              if ajv validate -s schemas/ui-activity/v1.schema.json -d "$file" 2>&1 | grep -q "error"; then
+              if ! ajv validate -s schemas/ui-activity/v1.schema.json -d "$file" 2>/dev/null; then
                 echo "    ✓ Correctly rejected"
               else
                 echo "    ✗ ERROR: Invalid fixture was not rejected: $file"
