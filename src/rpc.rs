@@ -33,8 +33,8 @@ use crate::{
     state::{self, AccountView, SharedState},
     token::Anrc20TokenView,
     transaction::{
-        derive_address_from_seed, verify_signed_action_authorization, wallet_seed_matches,
-        SignedActionAuthorization, SignedTransactionRequest,
+        derive_address_from_seed, verify_signed_action_authorization, verify_tpow_proof_submission,
+        wallet_seed_matches, SignedActionAuthorization, SignedTransactionRequest, TPoWProofSubmission,
     },
 };
 
@@ -456,6 +456,14 @@ struct ValidatorHeartbeatResponse {
     active_validator_heartbeats: usize,
 }
 
+#[derive(Debug, Serialize)]
+struct MiningProofResponse {
+    status: &'static str,
+    miner: String,
+    proof_hash: String,
+    difficulty: u32,
+}
+
 pub async fn run_server(state: SharedState, bind_addr: SocketAddr) -> Result<()> {
     let context = RpcContext { state };
     let allowed_origins = [
@@ -520,6 +528,7 @@ pub async fn run_server(state: SharedState, bind_addr: SocketAddr) -> Result<()>
         .route("/network/discovery", get(get_network_discovery))
         .route("/validators/heartbeats", get(get_validator_heartbeats))
         .route("/validators/heartbeat", post(post_validator_heartbeat))
+        .route("/mining/submit-proof", post(post_mining_proof))
         .route(
             "/explorer/login",
             get(explorer_login_page).post(explorer_login_submit),
@@ -758,6 +767,41 @@ async fn post_validator_heartbeat(
         status: "ok",
         wallet: auth_wallet,
         active_validator_heartbeats: active,
+    })
+    .into_response()
+}
+
+async fn post_mining_proof(
+    AxumState(context): AxumState<RpcContext>,
+    Json(proof): Json<TPoWProofSubmission>,
+) -> impl IntoResponse {
+    let chain_id = context.state.read().await.chain_id.clone();
+
+    let miner_wallet = match verify_tpow_proof_submission(&proof, &chain_id) {
+        Ok(wallet) => wallet,
+        Err(error) => {
+            return (
+                StatusCode::BAD_REQUEST,
+                Json(ApiError {
+                    error: error.to_string(),
+                }),
+            )
+                .into_response();
+        }
+    };
+
+    let mut state = context.state.write().await;
+    state.record_mining_proof(
+        miner_wallet.clone(),
+        proof.proof_hash.clone(),
+        proof.difficulty,
+    );
+
+    Json(MiningProofResponse {
+        status: "ok",
+        miner: miner_wallet,
+        proof_hash: proof.proof_hash,
+        difficulty: proof.difficulty,
     })
     .into_response()
 }

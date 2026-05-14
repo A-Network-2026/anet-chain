@@ -82,6 +82,14 @@ pub struct ValidatorHeartbeatState {
     pub last_seen_at: DateTime<Utc>,
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct PendingMiningProof {
+    pub miner: String,
+    pub proof_hash: String,
+    pub difficulty: u32,
+    pub submitted_at: DateTime<Utc>,
+}
+
 #[derive(Debug)]
 pub struct NodeState {
     pub chain_id: String,
@@ -103,6 +111,7 @@ pub struct NodeState {
     pub last_web2_sync_at: Option<DateTime<Utc>>,
     pub last_web2_sync_error: Option<String>,
     pub validator_heartbeats: HashMap<String, ValidatorHeartbeatState>,
+    pub pending_mining_proofs: Vec<PendingMiningProof>,
 }
 
 impl NodeState {
@@ -166,6 +175,7 @@ impl NodeState {
             last_web2_sync_at: None,
             last_web2_sync_error: None,
             validator_heartbeats: HashMap::new(),
+            pending_mining_proofs: Vec::new(),
         })
     }
 
@@ -239,6 +249,48 @@ impl NodeState {
 
         entries.sort_by(|left, right| right.last_seen_at.cmp(&left.last_seen_at));
         entries
+    }
+
+    pub fn record_mining_proof(
+        &mut self,
+        miner: String,
+        proof_hash: String,
+        difficulty: u32,
+    ) {
+        let normalized_miner = miner.trim().to_uppercase();
+        if normalized_miner.is_empty() {
+            return;
+        }
+
+        self.pending_mining_proofs.push(PendingMiningProof {
+            miner: normalized_miner,
+            proof_hash: proof_hash.trim().to_ascii_lowercase(),
+            difficulty,
+            submitted_at: Utc::now(),
+        });
+    }
+
+    pub fn pending_proofs_for_block(&mut self, max_age_seconds: i64) -> Vec<serde_json::Value> {
+        let cutoff = Utc::now() - chrono::Duration::seconds(max_age_seconds.max(60));
+        let mut proofs = Vec::new();
+
+        let remaining: Vec<_> = self
+            .pending_mining_proofs
+            .drain(..)
+            .filter(|proof| proof.submitted_at >= cutoff)
+            .collect();
+
+        for proof in remaining.iter() {
+            proofs.push(serde_json::json!({
+                "miner": proof.miner,
+                "proof_hash": proof.proof_hash,
+                "difficulty": proof.difficulty,
+                "submitted_at": proof.submitted_at.to_rfc3339(),
+            }));
+        }
+
+        self.pending_mining_proofs = remaining;
+        proofs
     }
 
     pub fn sync_activated_accounts(
@@ -1512,6 +1564,7 @@ impl NodeState {
 
         let dex_snapshot = self.dex_pools.clone();
         let token_snapshot = self.token_registry.clone();
+        let tpow_proofs = self.pending_proofs_for_block(300);
 
         let block = Block::new(
             block_height,
@@ -1525,7 +1578,7 @@ impl NodeState {
             events,
             dex_snapshot,
             token_snapshot,
-            Vec::new(),
+            tpow_proofs,
             Vec::new(),
             String::new(),
             String::new(),

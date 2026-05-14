@@ -70,6 +70,17 @@ pub struct SignedActionAuthorization {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct TPoWProofSubmission {
+    pub miner: String,
+    pub nonce: u64,
+    pub timestamp: DateTime<Utc>,
+    pub chain_id: String,
+    pub proof_hash: String,
+    pub difficulty: u32,
+    pub signature: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct TransactionRequest {
     pub from: String,
     pub to: String,
@@ -362,6 +373,75 @@ fn canonical_action_signing_bytes(
         payload_canonical
     );
     Ok(preimage.into_bytes())
+}
+
+fn canonical_proof_bytes(
+    miner: &str,
+    nonce: u64,
+    timestamp: DateTime<Utc>,
+    chain_id: &str,
+    proof_hash: &str,
+    difficulty: u32,
+) -> Result<Vec<u8>> {
+    let preimage = format!(
+        "proof-v1|{}|{}|{}|{}|{}|{}",
+        miner.trim().to_uppercase(),
+        nonce,
+        timestamp.timestamp_millis(),
+        chain_id.trim(),
+        proof_hash.trim().to_ascii_lowercase(),
+        difficulty
+    );
+    Ok(preimage.into_bytes())
+}
+
+pub fn verify_tpow_proof_submission(
+    proof: &TPoWProofSubmission,
+    expected_chain_id: &str,
+) -> Result<String> {
+    let normalized_miner = proof.miner.trim().to_uppercase();
+    if !is_valid_anet_wallet(&normalized_miner) {
+        return Err(anyhow!("miner must be a valid ANET address"));
+    }
+    if proof.nonce == 0 {
+        return Err(anyhow!("proof nonce must be greater than zero"));
+    }
+    if proof.chain_id.trim().is_empty() {
+        return Err(anyhow!("proof chain_id is required"));
+    }
+    if proof.chain_id.trim() != expected_chain_id.trim() {
+        return Err(anyhow!("proof chain_id does not match this node"));
+    }
+    if proof.signature.trim().is_empty() {
+        return Err(anyhow!("proof signature is required"));
+    }
+    if proof.proof_hash.trim().is_empty() {
+        return Err(anyhow!("proof_hash is required"));
+    }
+    if proof.difficulty < 1 || proof.difficulty > 32 {
+        return Err(anyhow!("proof difficulty must be between 1 and 32"));
+    }
+
+    let proof_bytes = canonical_proof_bytes(
+        &normalized_miner,
+        proof.nonce,
+        proof.timestamp,
+        &proof.chain_id,
+        &proof.proof_hash,
+        proof.difficulty,
+    )?;
+    let mut hasher = Sha256::new();
+    hasher.update(proof_bytes);
+    let canonical_hash = hex::encode(hasher.finalize());
+
+    let recovered = recover_address_from_signature(&canonical_hash, &proof.signature)?;
+    if recovered != normalized_miner {
+        return Err(anyhow!(
+            "proof signature recovery does not match miner wallet"
+        ));
+    }
+
+    Ok(normalized_miner)
 }
 
 pub fn verify_signed_action_authorization(

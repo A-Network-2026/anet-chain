@@ -40,6 +40,106 @@ Validators should send signed heartbeat payloads every 30 seconds:
   - optional `node_endpoint`
   - optional `client_version`
 
+## 4.1 Mining Proof Submission (Phase 5)
+Miners submit decentralized proof-of-work proofs to the chain:
+
+- Endpoint: `POST /mining/submit-proof`
+- Request format:
+  ```json
+  {
+    "miner": "ANET1abc...",
+    "nonce": 1,
+    "timestamp": "2026-05-14T10:30:00Z",
+    "chain_id": "anet-private-mainnet-1",
+    "proof_hash": "000012ab...",
+    "difficulty": 12,
+    "signature": "0x1a2b3c..."
+  }
+  ```
+- Response (200):
+  ```json
+  {
+    "status": "ok",
+    "miner": "ANET1abc...",
+    "proof_hash": "000012ab...",
+    "difficulty": 12
+  }
+  ```
+
+### Proof Verification Steps
+1. **Validate wallet format**: Must be valid ANET address
+2. **Check nonce**: Must be > 0, not previously used by this miner
+3. **Verify signature**: Recover signer with secp256k1, must match miner wallet
+4. **Verify difficulty**: proof_hash must have >= N leading zero bits
+5. **Check chain_id**: Must match node's configured chain_id
+6. **Store nonce**: Persistent DB record prevents replay attacks
+
+### Proof Inclusion in Blocks
+- Accepted proofs stored in-memory buffer
+- Every epoch (~2 seconds), proofs <5 minutes old included in next block
+- Proofs appear in `Block.tpow_proofs` array as JSON objects
+- After block creation, proofs cleared from buffer
+
+### Example Proof Verification (Rust)
+```rust
+// In your validator RPC handler
+async fn post_mining_proof(
+    AxumState(context): AxumState<RpcContext>,
+    Json(proof): Json<TPoWProofSubmission>,
+) -> impl IntoResponse {
+    let chain_id = context.state.read().await.chain_id.clone();
+
+    // Verify signature and difficulty
+    let miner_wallet = match verify_tpow_proof_submission(&proof, &chain_id) {
+        Ok(wallet) => wallet,
+        Err(error) => {
+            return (
+                StatusCode::BAD_REQUEST,
+                Json(ApiError { error: error.to_string() }),
+            ).into_response();
+        }
+    };
+
+    // Check nonce replay (persistent DB)
+    let replay_recorded = match db::record_validator_heartbeat_nonce(
+        chain_db.as_ref(),
+        &chain_id,
+        &miner_wallet,
+        proof.nonce,
+    ).await {
+        Ok(recorded) => recorded,
+        Err(_) => {
+            return (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(ApiError { error: "Failed to verify proof nonce".into() }),
+            ).into_response();
+        }
+    };
+
+    if !replay_recorded {
+        return (
+            StatusCode::CONFLICT,
+            Json(ApiError { error: "Replayed nonce".into() }),
+        ).into_response();
+    }
+
+    // Record proof in state for block inclusion
+    let mut state = context.state.write().await;
+    state.record_mining_proof(
+        miner_wallet.clone(),
+        proof.proof_hash.clone(),
+        proof.difficulty,
+    );
+
+    Json(MiningProofResponse {
+        status: "ok",
+        miner: miner_wallet,
+        proof_hash: proof.proof_hash,
+        difficulty: proof.difficulty,
+    }).into_response()
+}
+```
+
 ## 5. Outage Recovery
 If node data is corrupted or host is replaced:
 
