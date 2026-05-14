@@ -1,16 +1,19 @@
-﻿{
-    "items":  [
-                  {
-                      "request_id":  "payout_req_0001",
-                      "user_wallet":  "ANET1234567890ABCDEF1234567890ABCDEF1234",
-                      "destination_bsc_address":  "0x1111111111111111111111111111111111111111",
-                      "usdc_amount":  1.25,
-                      "swap_reference":  "swap_block_42_wallet_ANET123...",
-                      "status":  "pending",
-                      "retries":  0,
-                      "created_at":  "2026-05-10T22:30:00Z",
-                      "last_error":  "wallet not found in web2 ledger",
-                      "updated_at":  "2026-05-10T22:35:53.1181183Z"
-                  }
-              ]
+{
+  "items": [
+    {
+      "request_id": "live-genesis-test-001",
+      "user_wallet": "ANETE53B24FD164529753D5B2CEA1251D616C923",
+      "destination_bsc_address": "0x9C7C1058fdc9b710f688ECb7562924D9AE771417",
+      "usdc_amount": 0.5,
+      "swap_reference": "swap-live-genesis-test-001",
+      "status": "paid",
+      "retries": 0,
+      "created_at": "2026-05-10T23:33:56.9708967Z",
+      "last_error": "wallet not eligible yet",
+      "updated_at": "2026-05-10T23:35:15.7235853Z",
+      "payout_tx_hash": "0x0b445c4070cf28f3824b3e04fa3fd3995022c66f774de1a22fc73cb95907d3b2",
+      "paid_at": "2026-05-10T23:35:15.7235853Z",
+      "chain_activity_error": ""
+    }
+  ]
 }

@@ -40,3 +40,5 @@ services:
         value: /var/data/anet/config/genesis.json
       - key: ANET_CHAIN_PATH
         value: /var/data/anet/data/chain.json
+      - key: DATABASE_URL
+        sync: false

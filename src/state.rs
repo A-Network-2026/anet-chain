@@ -66,6 +66,22 @@ pub struct ActivationSyncResult {
     pub credited_ants: u64,
 }
 
+#[derive(Debug, Clone, Serialize)]
+pub struct ValidatorHeartbeatView {
+    pub wallet: String,
+    pub endpoint: Option<String>,
+    pub client_version: Option<String>,
+    pub last_seen_at: DateTime<Utc>,
+    pub is_eligible: bool,
+}
+
+#[derive(Debug, Clone)]
+pub struct ValidatorHeartbeatState {
+    pub endpoint: Option<String>,
+    pub client_version: Option<String>,
+    pub last_seen_at: DateTime<Utc>,
+}
+
 #[derive(Debug)]
 pub struct NodeState {
     pub chain_id: String,
@@ -86,6 +102,7 @@ pub struct NodeState {
     pub epoch_seconds: u64,
     pub last_web2_sync_at: Option<DateTime<Utc>>,
     pub last_web2_sync_error: Option<String>,
+    pub validator_heartbeats: HashMap<String, ValidatorHeartbeatState>,
 }
 
 impl NodeState {
@@ -148,6 +165,7 @@ impl NodeState {
             epoch_seconds,
             last_web2_sync_at: None,
             last_web2_sync_error: None,
+            validator_heartbeats: HashMap::new(),
         })
     }
 
@@ -177,6 +195,50 @@ impl NodeState {
                     asset_balances: HashMap::new(),
                 });
         }
+    }
+
+    pub fn record_validator_heartbeat(
+        &mut self,
+        wallet: String,
+        endpoint: Option<String>,
+        client_version: Option<String>,
+    ) {
+        let normalized_wallet = wallet.trim().to_uppercase();
+        if normalized_wallet.is_empty() {
+            return;
+        }
+
+        self.validator_heartbeats.insert(
+            normalized_wallet,
+            ValidatorHeartbeatState {
+                endpoint: endpoint
+                    .map(|value| value.trim().to_owned())
+                    .filter(|value| !value.is_empty()),
+                client_version: client_version
+                    .map(|value| value.trim().to_owned())
+                    .filter(|value| !value.is_empty()),
+                last_seen_at: Utc::now(),
+            },
+        );
+    }
+
+    pub fn validator_heartbeat_views(&self, max_age_seconds: i64) -> Vec<ValidatorHeartbeatView> {
+        let cutoff = Utc::now() - chrono::Duration::seconds(max_age_seconds.max(1));
+        let mut entries = self
+            .validator_heartbeats
+            .iter()
+            .filter(|(_, heartbeat)| heartbeat.last_seen_at >= cutoff)
+            .map(|(wallet, heartbeat)| ValidatorHeartbeatView {
+                wallet: wallet.clone(),
+                endpoint: heartbeat.endpoint.clone(),
+                client_version: heartbeat.client_version.clone(),
+                last_seen_at: heartbeat.last_seen_at,
+                is_eligible: self.eligible_miners.iter().any(|miner| miner == wallet),
+            })
+            .collect::<Vec<_>>();
+
+        entries.sort_by(|left, right| right.last_seen_at.cmp(&left.last_seen_at));
+        entries
     }
 
     pub fn sync_activated_accounts(

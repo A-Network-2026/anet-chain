@@ -418,6 +418,44 @@ struct AppActivityResponse {
     action: String,
 }
 
+#[derive(Debug, Serialize)]
+struct SeedNodesResponse {
+    chain_id: String,
+    seeds: Vec<String>,
+}
+
+#[derive(Debug, Serialize)]
+struct PublicRpcEndpointsResponse {
+    chain_id: String,
+    endpoints: Vec<String>,
+}
+
+#[derive(Debug, Serialize)]
+struct NetworkDiscoveryResponse {
+    chain_id: String,
+    seed_nodes: Vec<String>,
+    public_rpc_endpoints: Vec<String>,
+    eligible_validators: Vec<String>,
+    active_validator_heartbeats: Vec<state::ValidatorHeartbeatView>,
+}
+
+#[derive(Debug, Deserialize)]
+struct ValidatorHeartbeatRequest {
+    wallet: String,
+    auth: SignedActionAuthorization,
+    #[serde(default)]
+    node_endpoint: Option<String>,
+    #[serde(default)]
+    client_version: Option<String>,
+}
+
+#[derive(Debug, Serialize)]
+struct ValidatorHeartbeatResponse {
+    status: &'static str,
+    wallet: String,
+    active_validator_heartbeats: usize,
+}
+
 pub async fn run_server(state: SharedState, bind_addr: SocketAddr) -> Result<()> {
     let context = RpcContext { state };
     let allowed_origins = [
@@ -477,6 +515,11 @@ pub async fn run_server(state: SharedState, bind_addr: SocketAddr) -> Result<()>
         .route("/web2/account/:address", get(get_web2_account))
         .route("/account/full/:address", get(get_full_account))
         .route("/stats/investor", get(get_investor_metrics))
+        .route("/network/seeds", get(get_network_seeds))
+        .route("/network/rpc/endpoints", get(get_public_rpc_endpoints))
+        .route("/network/discovery", get(get_network_discovery))
+        .route("/validators/heartbeats", get(get_validator_heartbeats))
+        .route("/validators/heartbeat", post(post_validator_heartbeat))
         .route(
             "/explorer/login",
             get(explorer_login_page).post(explorer_login_submit),
@@ -502,6 +545,146 @@ pub async fn run_server(state: SharedState, bind_addr: SocketAddr) -> Result<()>
     tracing::info!(address = %bind_addr, "rpc server listening");
     axum::serve(listener, router).await?;
     Ok(())
+}
+
+fn parse_csv_env_list(key: &str) -> Vec<String> {
+    std::env::var(key)
+        .unwrap_or_default()
+        .split(',')
+        .map(|value| value.trim().to_owned())
+        .filter(|value| !value.is_empty())
+        .collect()
+}
+
+fn default_seed_nodes() -> Vec<String> {
+    vec!["https://node1.a-network.net".to_owned()]
+}
+
+fn default_public_rpc_endpoints() -> Vec<String> {
+    vec!["https://anet-private-mainnet.onrender.com".to_owned()]
+}
+
+fn resolved_seed_nodes() -> Vec<String> {
+    let mut seeds = parse_csv_env_list("ANET_SEED_NODES");
+    if seeds.is_empty() {
+        seeds = default_seed_nodes();
+    }
+    seeds.sort();
+    seeds.dedup();
+    seeds
+}
+
+fn resolved_public_rpc_endpoints(bind_addr: SocketAddr) -> Vec<String> {
+    let mut endpoints = parse_csv_env_list("ANET_PUBLIC_RPC_ENDPOINTS");
+    if endpoints.is_empty() {
+        endpoints = default_public_rpc_endpoints();
+    }
+
+    let local_endpoint = format!("http://{}", bind_addr);
+    if !endpoints.contains(&local_endpoint) {
+        endpoints.push(local_endpoint);
+    }
+
+    endpoints.sort();
+    endpoints.dedup();
+    endpoints
+}
+
+async fn get_network_seeds(AxumState(context): AxumState<RpcContext>) -> impl IntoResponse {
+    let chain_id = context.state.read().await.chain_id.clone();
+    Json(SeedNodesResponse {
+        chain_id,
+        seeds: resolved_seed_nodes(),
+    })
+}
+
+async fn get_public_rpc_endpoints(
+    AxumState(context): AxumState<RpcContext>,
+) -> impl IntoResponse {
+    let chain_id = context.state.read().await.chain_id.clone();
+    let bind_addr = std::env::var("PORT")
+        .ok()
+        .and_then(|port| port.parse::<u16>().ok())
+        .map(|port| SocketAddr::from(([0, 0, 0, 0], port)))
+        .unwrap_or_else(|| SocketAddr::from(([0, 0, 0, 0], 8080)));
+
+    Json(PublicRpcEndpointsResponse {
+        chain_id,
+        endpoints: resolved_public_rpc_endpoints(bind_addr),
+    })
+}
+
+async fn get_network_discovery(AxumState(context): AxumState<RpcContext>) -> impl IntoResponse {
+    let state = context.state.read().await;
+    let bind_addr = std::env::var("PORT")
+        .ok()
+        .and_then(|port| port.parse::<u16>().ok())
+        .map(|port| SocketAddr::from(([0, 0, 0, 0], port)))
+        .unwrap_or_else(|| SocketAddr::from(([0, 0, 0, 0], 8080)));
+
+    Json(NetworkDiscoveryResponse {
+        chain_id: state.chain_id.clone(),
+        seed_nodes: resolved_seed_nodes(),
+        public_rpc_endpoints: resolved_public_rpc_endpoints(bind_addr),
+        eligible_validators: state.eligible_miners.clone(),
+        active_validator_heartbeats: state.validator_heartbeat_views(120),
+    })
+}
+
+async fn get_validator_heartbeats(
+    AxumState(context): AxumState<RpcContext>,
+) -> impl IntoResponse {
+    let state = context.state.read().await;
+    Json(state.validator_heartbeat_views(120))
+}
+
+async fn post_validator_heartbeat(
+    AxumState(context): AxumState<RpcContext>,
+    Json(request): Json<ValidatorHeartbeatRequest>,
+) -> impl IntoResponse {
+    let chain_id = context.state.read().await.chain_id.clone();
+    let auth_wallet = match verify_signed_action_authorization(
+        "validator_heartbeat",
+        &request.auth,
+        &chain_id,
+    ) {
+        Ok(wallet) => wallet,
+        Err(error) => {
+            return (
+                StatusCode::UNAUTHORIZED,
+                Json(ApiError {
+                    error: error.to_string(),
+                }),
+            )
+                .into_response();
+        }
+    };
+
+    if auth_wallet != request.wallet.trim().to_uppercase() {
+        return (
+            StatusCode::UNAUTHORIZED,
+            Json(ApiError {
+                error: "wallet does not match signed authorization".to_owned(),
+            }),
+        )
+            .into_response();
+    }
+
+    let mut state = context.state.write().await;
+    state.record_validator_heartbeat(
+        auth_wallet.clone(),
+        request.node_endpoint.clone(),
+        request.client_version.clone(),
+    );
+
+    let active = state.validator_heartbeat_views(120).len();
+
+    Json(ValidatorHeartbeatResponse {
+        status: "ok",
+        wallet: auth_wallet,
+        active_validator_heartbeats: active,
+    })
+    .into_response()
 }
 
 async fn root() -> impl IntoResponse {
