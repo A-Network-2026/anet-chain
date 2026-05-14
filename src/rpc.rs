@@ -775,7 +775,10 @@ async fn post_mining_proof(
     AxumState(context): AxumState<RpcContext>,
     Json(proof): Json<TPoWProofSubmission>,
 ) -> impl IntoResponse {
-    let chain_id = context.state.read().await.chain_id.clone();
+    let (chain_id, chain_db) = {
+        let state = context.state.read().await;
+        (state.chain_id.clone(), state.chain_db.clone())
+    };
 
     let miner_wallet = match verify_tpow_proof_submission(&proof, &chain_id) {
         Ok(wallet) => wallet,
@@ -789,6 +792,37 @@ async fn post_mining_proof(
                 .into_response();
         }
     };
+
+    let replay_recorded = match db::record_mining_proof_nonce(
+        chain_db.as_ref(),
+        &chain_id,
+        &miner_wallet,
+        proof.nonce,
+    )
+    .await
+    {
+        Ok(recorded) => recorded,
+        Err(error) => {
+            tracing::warn!(?error, wallet = %miner_wallet, "failed to store mining proof nonce");
+            return (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(ApiError {
+                    error: "failed to persist mining proof nonce".to_owned(),
+                }),
+            )
+                .into_response();
+        }
+    };
+
+    if !replay_recorded {
+        return (
+            StatusCode::CONFLICT,
+            Json(ApiError {
+                error: "replayed or stale mining proof nonce".to_owned(),
+            }),
+        )
+            .into_response();
+    }
 
     let mut state = context.state.write().await;
     state.record_mining_proof(

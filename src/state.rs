@@ -583,7 +583,10 @@ impl NodeState {
     }
 
     pub fn has_pending_block_work(&self) -> bool {
-        !self.mempool.is_empty() || self.pending_activated_supply_ants > 0 || self.pending_state_commit
+        !self.mempool.is_empty()
+            || self.pending_activated_supply_ants > 0
+            || self.pending_state_commit
+            || !self.pending_mining_proofs.is_empty()
     }
 
     pub fn dex_pool_list(&self) -> Vec<DexPoolView> {

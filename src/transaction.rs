@@ -422,12 +422,39 @@ pub fn verify_tpow_proof_submission(
         return Err(anyhow!("proof difficulty must be between 1 and 32"));
     }
 
+    let normalized_proof_hash = proof.proof_hash.trim().to_ascii_lowercase();
+    if normalized_proof_hash.len() != 64
+        || !normalized_proof_hash
+            .bytes()
+            .all(|byte| byte.is_ascii_hexdigit())
+    {
+        return Err(anyhow!(
+            "proof_hash must be a 32-byte SHA256 digest encoded as hex"
+        ));
+    }
+
+    let expected_proof_hash = compute_pow_hash(
+        &normalized_miner,
+        proof.timestamp,
+        proof.nonce,
+    );
+    if normalized_proof_hash != expected_proof_hash {
+        return Err(anyhow!("proof_hash does not match miner/timestamp/nonce preimage"));
+    }
+
+    let proof_hash_bytes = hex::decode(&normalized_proof_hash)?;
+    if leading_zero_bits(&proof_hash_bytes) < proof.difficulty {
+        return Err(anyhow!(
+            "proof_hash does not satisfy declared difficulty target"
+        ));
+    }
+
     let proof_bytes = canonical_proof_bytes(
         &normalized_miner,
         proof.nonce,
         proof.timestamp,
         &proof.chain_id,
-        &proof.proof_hash,
+        &normalized_proof_hash,
         proof.difficulty,
     )?;
     let mut hasher = Sha256::new();
@@ -442,6 +469,26 @@ pub fn verify_tpow_proof_submission(
     }
 
     Ok(normalized_miner)
+}
+
+fn compute_pow_hash(miner: &str, timestamp: DateTime<Utc>, nonce: u64) -> String {
+    let preimage = format!("{}|{}|{}", miner.trim().to_uppercase(), timestamp.timestamp_millis(), nonce);
+    let mut hasher = Sha256::new();
+    hasher.update(preimage.as_bytes());
+    hex::encode(hasher.finalize())
+}
+
+fn leading_zero_bits(bytes: &[u8]) -> u32 {
+    let mut count = 0_u32;
+    for byte in bytes {
+        if *byte == 0 {
+            count += 8;
+            continue;
+        }
+        count += byte.leading_zeros() - 24;
+        break;
+    }
+    count
 }
 
 pub fn verify_signed_action_authorization(
