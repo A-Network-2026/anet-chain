@@ -125,12 +125,17 @@ async fn main() -> Result<()> {
         }
 
         let shared_state = Arc::new(RwLock::new(node_state));
-        let consensus_state = shared_state.clone();
-        tokio::spawn(async move {
-            if let Err(error) = consensus::run_consensus(consensus_state, epoch_seconds).await {
-                tracing::error!(?error, "consensus loop exited");
-            }
-        });
+        if consensus_enabled() {
+            let consensus_state = shared_state.clone();
+            tokio::spawn(async move {
+                if let Err(error) = consensus::run_consensus(consensus_state, epoch_seconds).await {
+                    tracing::error!(?error, "consensus loop exited");
+                }
+            });
+            tracing::info!("consensus loop enabled");
+        } else {
+            tracing::warn!("consensus loop disabled by ANET_ENABLE_CONSENSUS=false");
+        }
 
         if let Some(sync_interval_seconds) = sync_interval_seconds()? {
             let sync_state = shared_state.clone();
@@ -249,6 +254,18 @@ fn validate_epoch_seconds(epoch_seconds: u64) -> Result<u64> {
     }
 
     Ok(epoch_seconds)
+}
+
+fn consensus_enabled() -> bool {
+    std::env::var("ANET_ENABLE_CONSENSUS")
+        .map(|value| {
+            let normalized = value.trim().to_ascii_lowercase();
+            !(normalized == "0"
+                || normalized == "false"
+                || normalized == "no"
+                || normalized == "off")
+        })
+        .unwrap_or(true)
 }
 
 fn init_tracing() {
