@@ -157,7 +157,21 @@ impl NodeState {
 
         replay_blocks(&mut accounts, &blocks)?;
         let account_nonces = rebuild_account_nonces(&blocks)?;
-        let dex_pools = rebuild_dex_pools_from_blocks(&blocks);
+        let mut dex_pools = rebuild_dex_pools_from_blocks(&blocks);
+        // One-time startup migration: upgrade any pools still using the legacy
+        // 30 bps (0.30%) fee to the current DEFAULT_FEE_BPS (1.00%).
+        for pool in dex_pools.values_mut() {
+            if pool.fee_bps < dex::DEFAULT_FEE_BPS {
+                tracing::info!(
+                    pair_id = %pool.pair_id,
+                    old_bps = pool.fee_bps,
+                    new_bps = dex::DEFAULT_FEE_BPS,
+                    "migrating pool fee_bps"
+                );
+                pool.fee_bps = dex::DEFAULT_FEE_BPS;
+                pool.updated_at = Utc::now();
+            }
+        }
         let token_registry = rebuild_token_registry_from_blocks(&blocks);
 
         Ok(Self {

@@ -5,7 +5,7 @@ use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 
 pub const MAX_FEE_BPS: u16 = 300;
-pub const DEFAULT_FEE_BPS: u16 = 30;
+pub const DEFAULT_FEE_BPS: u16 = 100;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct DexPool {
