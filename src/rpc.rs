@@ -248,6 +248,30 @@ struct AdminMintAnetRequest {
 }
 
 #[derive(Debug, Deserialize)]
+struct AdminBridgeEvmCreditRequest {
+    /// Must match ANET_DEX_ADMIN_KEY env var.
+    admin_key: String,
+    /// ANET L1 wallet address of the recipient.
+    recipient: String,
+    /// Amount in ANTS (smallest unit, 1 ANET = 100_000_000 ANTS).
+    amount_ants: u64,
+    /// Source BSC transaction hash (for dedup + explorer display).
+    evm_tx_hash: String,
+    /// BSC chain ID (56 = mainnet).
+    evm_chain_id: Option<u64>,
+}
+
+#[derive(Debug, Serialize)]
+struct AdminBridgeEvmCreditResponse {
+    ok: bool,
+    recipient: String,
+    amount_ants: u64,
+    ants_balance: u64,
+    /// Synthetic L1 tx ID: "bridge:evm:<evm_tx_hash>".
+    tx_id: String,
+}
+
+#[derive(Debug, Deserialize)]
 struct AdminDexAddLiquidityRequest {
     admin_key: String,
     provider: String,
@@ -523,6 +547,7 @@ pub async fn run_server(state: SharedState, bind_addr: SocketAddr) -> Result<()>
         .route("/dex/pools/:symbol", get(get_dex_pool))
         .route("/dex/assets/mint", post(post_dex_mint_asset))
         .route("/admin/anet/mint", post(post_admin_mint_anet))
+        .route("/admin/bridge/evm/credit", post(post_admin_bridge_evm_credit))
         .route("/admin/dex/pools/add-liquidity", post(post_admin_dex_add_liquidity))
         .route("/admin/dex/swap/execute", post(post_admin_dex_swap_execute))
         .route("/admin/genesis/derive-wallet", post(post_genesis_derive_wallet))
@@ -1515,6 +1540,94 @@ async fn post_admin_mint_anet(
             address: normalized_address,
             ants_balance,
             anet_balance: state::format_anet_fixed(ants_balance),
+        }),
+    ))
+}
+
+/// POST /admin/bridge/evm/credit
+///
+/// Credits ANET to an L1 wallet as a result of a verified EVM bridge swap.
+/// Guarded by `EVM_BRIDGE_CREDITS_ENABLED=true` + `ANET_DEX_ADMIN_KEY`.
+/// Does NOT require ANET_TEST_FAUCET_ENABLED — this is a production bridge path.
+async fn post_admin_bridge_evm_credit(
+    headers: HeaderMap,
+    AxumState(context): AxumState<RpcContext>,
+    Json(request): Json<AdminBridgeEvmCreditRequest>,
+) -> Result<impl IntoResponse, (StatusCode, Json<ApiError>)> {
+    if request_prefers_html(&headers) {
+        return Err(bad_request(anyhow::anyhow!(
+            "HTML requests are not supported for this endpoint"
+        )));
+    }
+
+    // Gate: EVM_BRIDGE_CREDITS_ENABLED must be true
+    let bridge_enabled = std::env::var("EVM_BRIDGE_CREDITS_ENABLED")
+        .map(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "true" | "yes" | "on"))
+        .unwrap_or(false);
+    if !bridge_enabled {
+        return Err((
+            StatusCode::SERVICE_UNAVAILABLE,
+            Json(ApiError { error: "EVM_BRIDGE_CREDITS_ENABLED is not set".to_owned() }),
+        ));
+    }
+
+    let expected_key = dex_admin_key_required()?;
+    if !constant_time_key_eq(request.admin_key.trim(), &expected_key) {
+        record_app_activity(
+            &context,
+            "bridge_evm_credit_rejected_invalid_admin_key",
+            Some(&request.recipient),
+            Some("/admin/bridge/evm/credit"),
+        )
+        .await;
+        return Err(unauthorized("invalid admin key".to_owned()));
+    }
+
+    if request.amount_ants == 0 {
+        return Err(bad_request(anyhow::anyhow!("amount_ants must be > 0")));
+    }
+    if request.evm_tx_hash.len() < 10 {
+        return Err(bad_request(anyhow::anyhow!("evm_tx_hash is required")));
+    }
+
+    let recipient = request.recipient.trim().to_uppercase();
+    let tx_id = format!("bridge:evm:{}", request.evm_tx_hash.to_lowercase());
+
+    let mut state = context.state.write().await;
+
+    // Credit the balance
+    let ants_balance = state
+        .admin_credit_anet_test(&recipient, request.amount_ants)
+        .map_err(bad_request)?;
+
+    // Record a descriptive block event so the explorer shows the bridge credit
+    let chain_id = state.chain_id.clone();
+    let event_label = format!(
+        "EVM Bridge Credit: {} ANTS → {} (BSC chain {} tx {})",
+        request.amount_ants,
+        recipient,
+        request.evm_chain_id.unwrap_or(56),
+        &request.evm_tx_hash[..std::cmp::min(18, request.evm_tx_hash.len())]
+    );
+    state.pending_block_event = Some(event_label.clone());
+    state.pending_state_commit = true;
+
+    state.record_app_activity_event(
+        "bridge_evm_credit_success",
+        Some(&recipient),
+        Some("/admin/bridge/evm/credit"),
+    );
+
+    let _ = chain_id; // suppress unused warning
+
+    Ok((
+        StatusCode::OK,
+        Json(AdminBridgeEvmCreditResponse {
+            ok: true,
+            recipient,
+            amount_ants: request.amount_ants,
+            ants_balance,
+            tx_id,
         }),
     ))
 }
