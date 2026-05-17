@@ -20,6 +20,7 @@ use axum::{
 };
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
+use subtle::ConstantTimeEq;
 use tokio::sync::RwLock;
 use tokio::time::timeout;
 use tower_http::{
@@ -41,6 +42,17 @@ use crate::{
 const EXPLORER_CSS: &str = include_str!("explorer_assets/explorer.css");
 const EXPLORER_JS: &str = include_str!("explorer_assets/explorer.js");
 const EXPLORER_AUTH_COOKIE: &str = "anet_explorer_wallet";
+
+/// Constant-time key comparison to prevent timing oracle attacks on admin endpoints.
+/// Prevents byte-by-byte timing leaks within same-length comparisons.
+fn constant_time_key_eq(provided: &str, expected: &str) -> bool {
+    let a = provided.as_bytes();
+    let b = expected.as_bytes();
+    if a.len() != b.len() {
+        return false;
+    }
+    a.ct_eq(b).into()
+}
 
 #[derive(Clone)]
 struct RpcContext {
@@ -1310,7 +1322,7 @@ async fn post_genesis_derive_wallet(
     Json(request): Json<GenesisDerivWalletRequest>,
 ) -> Result<Json<GenesisDerivWalletResponse>, (StatusCode, Json<ApiError>)> {
     let expected_key = dex_admin_key_required()?;
-    if request.admin_key.trim() != expected_key {
+    if !constant_time_key_eq(request.admin_key.trim(), &expected_key) {
         record_app_activity(
             &context,
             "admin_genesis_derive_wallet_rejected_invalid_admin_key",
@@ -1347,7 +1359,7 @@ async fn post_genesis_bootstrap(
     ensure_admin_native_mint_allowed()?;
     
     let expected_key = dex_admin_key_required()?;
-    if request.admin_key.trim() != expected_key {
+    if !constant_time_key_eq(request.admin_key.trim(), &expected_key) {
         record_app_activity(
             &context,
             "admin_genesis_bootstrap_rejected_invalid_admin_key",
@@ -1424,7 +1436,7 @@ async fn post_dex_mint_asset(
             "ANET_DEX_ADMIN_KEY is not configured".to_owned(),
         ));
     }
-    if request.admin_key.trim() != expected_key {
+    if !constant_time_key_eq(request.admin_key.trim(), &expected_key) {
         record_app_activity(
             &context,
             "admin_dex_mint_asset_rejected_invalid_admin_key",
@@ -1475,7 +1487,7 @@ async fn post_admin_mint_anet(
     ensure_admin_native_mint_allowed()?;
 
     let expected_key = dex_admin_key_required()?;
-    if request.admin_key.trim() != expected_key {
+    if !constant_time_key_eq(request.admin_key.trim(), &expected_key) {
         record_app_activity(
             &context,
             "admin_native_mint_rejected_invalid_admin_key",
@@ -1522,7 +1534,7 @@ async fn post_admin_dex_add_liquidity(
     }
 
     let expected_key = dex_admin_key_required()?;
-    if request.admin_key.trim() != expected_key {
+    if !constant_time_key_eq(request.admin_key.trim(), &expected_key) {
         record_app_activity(
             &context,
             "admin_dex_add_liquidity_rejected_invalid_admin_key",
@@ -1565,7 +1577,7 @@ async fn post_admin_dex_swap_execute(
     }
 
     let expected_key = dex_admin_key_required()?;
-    if request.admin_key.trim() != expected_key {
+    if !constant_time_key_eq(request.admin_key.trim(), &expected_key) {
         record_app_activity(
             &context,
             "admin_dex_swap_execute_rejected_invalid_admin_key",
