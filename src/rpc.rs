@@ -24,7 +24,7 @@ use tokio::sync::RwLock;
 use tokio::time::timeout;
 use tower_http::{
     compression::CompressionLayer,
-    cors::CorsLayer,
+    cors::{AllowOrigin, CorsLayer},
 };
 
 use crate::{
@@ -189,7 +189,6 @@ struct GenesisDerivWalletRequest {
 
 #[derive(Debug, Serialize)]
 struct GenesisDerivWalletResponse {
-    seed_phrase: String,
     wallet_address: String,
 }
 
@@ -466,15 +465,25 @@ struct MiningProofResponse {
 
 pub async fn run_server(state: SharedState, bind_addr: SocketAddr) -> Result<()> {
     let context = RpcContext { state };
-    let allowed_origins = [
-        HeaderValue::from_static("https://a-network.net"),
-        HeaderValue::from_static("https://www.a-network.net"),
-        HeaderValue::from_static("http://localhost:3000"),
-        HeaderValue::from_static("http://127.0.0.1:3000"),
-    ];
+    let allowed_origins = {
+        let mut v: Vec<HeaderValue> = vec![
+            HeaderValue::from_static("https://a-network.net"),
+            HeaderValue::from_static("https://www.a-network.net"),
+        ];
+        // Localhost origins are disabled in production by default.
+        // Set CORS_ALLOW_LOCALHOST=true to re-enable (e.g. for local development).
+        if std::env::var("CORS_ALLOW_LOCALHOST")
+            .map(|s| s.eq_ignore_ascii_case("true"))
+            .unwrap_or(false)
+        {
+            v.push(HeaderValue::from_str("http://localhost:3000").expect("valid header"));
+            v.push(HeaderValue::from_str("http://127.0.0.1:3000").expect("valid header"));
+        }
+        v
+    };
 
     let cors = CorsLayer::new()
-        .allow_origin(allowed_origins)
+        .allow_origin(AllowOrigin::list(allowed_origins))
         .allow_credentials(true)
         .allow_methods([Method::GET, Method::POST, Method::OPTIONS])
         .allow_headers([
@@ -1323,7 +1332,6 @@ async fn post_genesis_derive_wallet(
     )
     .await;
     Ok(Json(GenesisDerivWalletResponse {
-        seed_phrase: request.seed_phrase.trim().to_owned(),
         wallet_address,
     }))
 }
@@ -2036,6 +2044,27 @@ async fn post_pi_settlement(
         )));
     }
 
+    // Require PI_SETTLEMENT_KEY header if the key is configured.
+    let settlement_key = std::env::var("PI_SETTLEMENT_KEY").unwrap_or_default();
+    if !settlement_key.is_empty() {
+        let provided = headers
+            .get("x-pi-settlement-key")
+            .and_then(|v| v.to_str().ok())
+            .unwrap_or("");
+        // Constant-time comparison: accumulate XOR differences.
+        let expected_bytes = settlement_key.trim().as_bytes();
+        let provided_bytes = provided.trim().as_bytes();
+        let key_valid = expected_bytes.len() == provided_bytes.len()
+            && expected_bytes
+                .iter()
+                .zip(provided_bytes.iter())
+                .fold(0u8, |acc, (a, b)| acc | (a ^ b))
+                == 0;
+        if !key_valid {
+            return Err(unauthorized("invalid settlement key".to_owned()));
+        }
+    }
+
     // Validate request fields
     let pi_payment_id = request.pi_payment_id.trim();
     let pi_txid = request.pi_txid.trim();
@@ -2051,6 +2080,16 @@ async fn post_pi_settlement(
     }
     if pi_amount.is_empty() {
         return Err(bad_request(anyhow::anyhow!("pi_amount is required")));
+    }
+    // Validate pi_amount is a finite positive number to prevent injection of
+    // non-numeric strings (e.g. "999999999999999999999" overflow, NaN, Inf).
+    let pi_amount_val: f64 = pi_amount
+        .parse()
+        .map_err(|_| bad_request(anyhow::anyhow!("pi_amount must be a valid number")))?;
+    if !pi_amount_val.is_finite() || pi_amount_val <= 0.0 {
+        return Err(bad_request(anyhow::anyhow!(
+            "pi_amount must be a positive finite number"
+        )));
     }
     if from_address.is_empty() {
         return Err(bad_request(anyhow::anyhow!("from_address is required")));
