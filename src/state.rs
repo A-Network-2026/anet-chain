@@ -1,4 +1,4 @@
-use std::{collections::HashMap, path::PathBuf, sync::Arc};
+use std::{collections::{HashMap, HashSet}, path::PathBuf, sync::Arc};
 
 use anyhow::{anyhow, Result};
 use chrono::{DateTime, Utc};
@@ -112,6 +112,11 @@ pub struct NodeState {
     pub last_web2_sync_error: Option<String>,
     pub validator_heartbeats: HashMap<String, ValidatorHeartbeatState>,
     pub pending_mining_proofs: Vec<PendingMiningProof>,
+    /// In-memory dedup set for EVM bridge credits — prevents double-crediting the
+    /// same BSC tx hash within a server session. Populated in post_admin_bridge_evm_credit.
+    /// NOTE: cleared on restart; the pi-backend `processed` flag provides the primary
+    /// persistence-layer guard across restarts.
+    pub processed_evm_bridge_hashes: HashSet<String>,
 }
 
 impl NodeState {
@@ -176,6 +181,7 @@ impl NodeState {
             last_web2_sync_error: None,
             validator_heartbeats: HashMap::new(),
             pending_mining_proofs: Vec::new(),
+            processed_evm_bridge_hashes: HashSet::new(),
         })
     }
 

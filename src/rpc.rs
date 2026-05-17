@@ -1591,9 +1591,30 @@ async fn post_admin_bridge_evm_credit(
     }
 
     let recipient = request.recipient.trim().to_uppercase();
-    let tx_id = format!("bridge:evm:{}", request.evm_tx_hash.to_lowercase());
+    let evm_tx_hash_normalized = request.evm_tx_hash.to_lowercase();
+    let tx_id = format!("bridge:evm:{}", evm_tx_hash_normalized);
 
     let mut state = context.state.write().await;
+
+    // Idempotency guard: if this BSC tx hash was already credited in this session,
+    // return the cached success response rather than double-crediting.
+    if state.processed_evm_bridge_hashes.contains(&evm_tx_hash_normalized) {
+        let ants_balance = state
+            .accounts
+            .get(&recipient)
+            .map(|a| a.ants_balance)
+            .unwrap_or(0);
+        return Ok((
+            StatusCode::OK,
+            Json(AdminBridgeEvmCreditResponse {
+                ok: true,
+                recipient,
+                amount_ants: request.amount_ants,
+                ants_balance,
+                tx_id,
+            }),
+        ));
+    }
 
     // Credit the balance
     let ants_balance = state
@@ -1611,6 +1632,9 @@ async fn post_admin_bridge_evm_credit(
     );
     state.pending_block_event = Some(event_label.clone());
     state.pending_state_commit = true;
+
+    // Mark this tx hash as processed to prevent double-credits within this session
+    state.processed_evm_bridge_hashes.insert(evm_tx_hash_normalized);
 
     state.record_app_activity_event(
         "bridge_evm_credit_success",
