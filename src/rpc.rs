@@ -1717,8 +1717,14 @@ async fn post_admin_evm_activity(
         return Err(unauthorized("invalid admin key".to_owned()));
     }
 
-    if request.evm_tx_hash.len() < 10 {
-        return Err(bad_request(anyhow::anyhow!("evm_tx_hash is required")));
+    // Validate tx hash format: must be 0x + exactly 64 hex chars (66 total).
+    let tx_hash_valid = request.evm_tx_hash.len() == 66
+        && request.evm_tx_hash.starts_with("0x")
+        && request.evm_tx_hash[2..].chars().all(|c| c.is_ascii_hexdigit());
+    if !tx_hash_valid {
+        return Err(bad_request(anyhow::anyhow!(
+            "evm_tx_hash must be a valid EVM transaction hash (0x + 64 hex chars)"
+        )));
     }
     let activity_type = request.activity_type.trim().to_lowercase();
     if !["send", "swap", "receive"].contains(&activity_type.as_str()) {
@@ -1731,13 +1737,20 @@ async fn post_admin_evm_activity(
 
     let mut state = context.state.write().await;
 
+    // Truncate user-supplied strings before using in event labels to prevent
+    // unbounded data in chain state.
+    let amount_display: String = request.amount_str.as_deref().unwrap_or("?")
+        .chars().take(24).collect();
+    let symbol_display: String = request.token_symbol.as_deref().unwrap_or("TOKEN")
+        .chars().take(20).collect();
+
     // Idempotency: skip duplicate activity events in this session.
     if state.processed_evm_activity_hashes.contains(&evm_tx_hash_normalized) {
         let event_label = format!(
             "EVM {}: {} {} (BSC tx {})",
             activity_type.to_uppercase(),
-            request.amount_str.as_deref().unwrap_or("?"),
-            request.token_symbol.as_deref().unwrap_or("TOKEN"),
+            amount_display,
+            symbol_display,
             &request.evm_tx_hash[..std::cmp::min(18, request.evm_tx_hash.len())]
         );
         return Ok((
@@ -1755,8 +1768,8 @@ async fn post_admin_evm_activity(
     let event_label = format!(
         "EVM {}: {} {} on BSC (chain {} tx {})",
         activity_type.to_uppercase(),
-        request.amount_str.as_deref().unwrap_or("?"),
-        request.token_symbol.as_deref().unwrap_or("TOKEN"),
+        amount_display,
+        symbol_display,
         request.evm_chain_id.unwrap_or(56),
         &request.evm_tx_hash[..std::cmp::min(18, request.evm_tx_hash.len())]
     );
