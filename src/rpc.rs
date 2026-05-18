@@ -271,6 +271,39 @@ struct AdminBridgeEvmCreditResponse {
     tx_id: String,
 }
 
+/// Request body for POST /admin/evm/activity.
+/// Records an EVM wallet action (send / swap) as a block event on the ANET L1 chain.
+#[derive(Debug, Deserialize)]
+struct AdminEvmActivityRequest {
+    /// Must match ANET_DEX_ADMIN_KEY env var.
+    admin_key: String,
+    /// BSC transaction hash (for dedup + explorer display). Required.
+    evm_tx_hash: String,
+    /// Type of activity: "send", "swap", or "receive".
+    activity_type: String,
+    /// Token symbol involved (e.g. "BNB", "USDT", "ANET").
+    token_symbol: Option<String>,
+    /// Human-readable amount string (e.g. "1.5").
+    amount_str: Option<String>,
+    /// BSC sender address.
+    evm_address: Option<String>,
+    /// ANET L1 address of the user (optional, for display only).
+    anet_address: Option<String>,
+    /// BSC chain ID (56 = mainnet).
+    evm_chain_id: Option<u64>,
+}
+
+#[derive(Debug, Serialize)]
+struct AdminEvmActivityResponse {
+    ok: bool,
+    activity_type: String,
+    evm_tx_hash: String,
+    /// L1 block event label recorded.
+    block_event: String,
+    /// Whether a new block was triggered (false if tx was already processed).
+    new_block_triggered: bool,
+}
+
 #[derive(Debug, Deserialize)]
 struct AdminDexAddLiquidityRequest {
     admin_key: String,
@@ -548,6 +581,7 @@ pub async fn run_server(state: SharedState, bind_addr: SocketAddr) -> Result<()>
         .route("/dex/assets/mint", post(post_dex_mint_asset))
         .route("/admin/anet/mint", post(post_admin_mint_anet))
         .route("/admin/bridge/evm/credit", post(post_admin_bridge_evm_credit))
+        .route("/admin/evm/activity", post(post_admin_evm_activity))
         .route("/admin/dex/pools/add-liquidity", post(post_admin_dex_add_liquidity))
         .route("/admin/dex/swap/execute", post(post_admin_dex_swap_execute))
         .route("/admin/genesis/derive-wallet", post(post_genesis_derive_wallet))
@@ -1652,6 +1686,99 @@ async fn post_admin_bridge_evm_credit(
             amount_ants: request.amount_ants,
             ants_balance,
             tx_id,
+        }),
+    ))
+}
+
+/// POST /admin/evm/activity — Records an EVM wallet activity (send/swap/receive) as a
+/// block event on the ANET L1 chain. Guarded by `ANET_DEX_ADMIN_KEY`.
+/// This is the lightweight counterpart to /admin/bridge/evm/credit: it triggers a block
+/// event WITHOUT crediting any ANET balance. Used to prove EVM activity on L1.
+async fn post_admin_evm_activity(
+    headers: HeaderMap,
+    AxumState(context): AxumState<RpcContext>,
+    Json(request): Json<AdminEvmActivityRequest>,
+) -> Result<impl IntoResponse, (StatusCode, Json<ApiError>)> {
+    if request_prefers_html(&headers) {
+        return Err(bad_request(anyhow::anyhow!(
+            "HTML requests are not supported for this endpoint"
+        )));
+    }
+
+    let expected_key = dex_admin_key_required()?;
+    if !constant_time_key_eq(request.admin_key.trim(), &expected_key) {
+        record_app_activity(
+            &context,
+            "evm_activity_rejected_invalid_admin_key",
+            request.anet_address.as_deref(),
+            Some("/admin/evm/activity"),
+        )
+        .await;
+        return Err(unauthorized("invalid admin key".to_owned()));
+    }
+
+    if request.evm_tx_hash.len() < 10 {
+        return Err(bad_request(anyhow::anyhow!("evm_tx_hash is required")));
+    }
+    let activity_type = request.activity_type.trim().to_lowercase();
+    if !["send", "swap", "receive"].contains(&activity_type.as_str()) {
+        return Err(bad_request(anyhow::anyhow!(
+            "activity_type must be 'send', 'swap', or 'receive'"
+        )));
+    }
+
+    let evm_tx_hash_normalized = request.evm_tx_hash.to_lowercase();
+
+    let mut state = context.state.write().await;
+
+    // Idempotency: skip duplicate activity events in this session.
+    if state.processed_evm_activity_hashes.contains(&evm_tx_hash_normalized) {
+        let event_label = format!(
+            "EVM {}: {} {} (BSC tx {})",
+            activity_type.to_uppercase(),
+            request.amount_str.as_deref().unwrap_or("?"),
+            request.token_symbol.as_deref().unwrap_or("TOKEN"),
+            &request.evm_tx_hash[..std::cmp::min(18, request.evm_tx_hash.len())]
+        );
+        return Ok((
+            StatusCode::OK,
+            Json(AdminEvmActivityResponse {
+                ok: true,
+                activity_type,
+                evm_tx_hash: evm_tx_hash_normalized,
+                block_event: event_label,
+                new_block_triggered: false,
+            }),
+        ));
+    }
+
+    let event_label = format!(
+        "EVM {}: {} {} on BSC (chain {} tx {})",
+        activity_type.to_uppercase(),
+        request.amount_str.as_deref().unwrap_or("?"),
+        request.token_symbol.as_deref().unwrap_or("TOKEN"),
+        request.evm_chain_id.unwrap_or(56),
+        &request.evm_tx_hash[..std::cmp::min(18, request.evm_tx_hash.len())]
+    );
+    state.pending_block_event = Some(event_label.clone());
+    state.pending_state_commit = true;
+
+    state.processed_evm_activity_hashes.insert(evm_tx_hash_normalized.clone());
+
+    state.record_app_activity_event(
+        "evm_activity_block_event",
+        request.anet_address.as_deref(),
+        Some("/admin/evm/activity"),
+    );
+
+    Ok((
+        StatusCode::OK,
+        Json(AdminEvmActivityResponse {
+            ok: true,
+            activity_type,
+            evm_tx_hash: evm_tx_hash_normalized,
+            block_event: event_label,
+            new_block_triggered: true,
         }),
     ))
 }

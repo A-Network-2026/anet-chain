@@ -117,6 +117,9 @@ pub struct NodeState {
     /// NOTE: cleared on restart; the pi-backend `processed` flag provides the primary
     /// persistence-layer guard across restarts.
     pub processed_evm_bridge_hashes: HashSet<String>,
+    /// In-memory dedup set for EVM wallet activity events (send/swap) — prevents
+    /// duplicate block events for the same BSC tx hash within a server session.
+    pub processed_evm_activity_hashes: HashSet<String>,
 }
 
 impl NodeState {
@@ -182,6 +185,7 @@ impl NodeState {
             validator_heartbeats: HashMap::new(),
             pending_mining_proofs: Vec::new(),
             processed_evm_bridge_hashes: HashSet::new(),
+            processed_evm_activity_hashes: HashSet::new(),
         })
     }
 
