@@ -65,6 +65,12 @@ struct CachedDashboardMetrics {
 }
 
 #[derive(Clone)]
+struct CachedNetworkSummary {
+    summary: state::NetworkSummary,
+    cached_at: Instant,
+}
+
+#[derive(Clone)]
 struct CachedNetworkStatsSnapshot {
     snapshot: db::NetworkStatsSnapshot,
     cached_at: Instant,
@@ -84,6 +90,7 @@ struct CachedValue<T> {
 
 static DASHBOARD_METRICS_CACHE: OnceLock<RwLock<Option<CachedDashboardMetrics>>> = OnceLock::new();
 static DASHBOARD_METRICS_BACKOFF_UNTIL: OnceLock<RwLock<Option<Instant>>> = OnceLock::new();
+static NETWORK_SUMMARY_CACHE: OnceLock<RwLock<Option<CachedNetworkSummary>>> = OnceLock::new();
 static NETWORK_STATS_SNAPSHOT_CACHE: OnceLock<RwLock<Option<CachedNetworkStatsSnapshot>>> =
     OnceLock::new();
 static EXPLORER_COMMUNITY_SNAPSHOT_CACHE: OnceLock<
@@ -2949,10 +2956,7 @@ async fn get_investor_metrics(
         return Ok(Redirect::to("/explorer/api").into_response());
     }
 
-    let summary = {
-        let state = context.state.read().await;
-        state.network_summary()
-    };
+    let summary = load_network_summary_cached(&context).await;
 
     let metrics = load_dashboard_metrics_fast().await?;
 
@@ -5143,6 +5147,37 @@ async fn postgres_ready_fast() -> bool {
     )
 }
 
+/// Returns a cached `NetworkSummary` to avoid re-iterating all accounts and
+/// blocks (and contending on the state `RwLock` against block-processing
+/// writers) on every Explorer poll. TTL reuses `ANET_EXPLORER_DASHBOARD_CACHE_MS`
+/// (default 5 s). Cached fields like `seconds_until_epoch_end` can be up to
+/// that many seconds stale, which clients can compensate for client-side.
+async fn load_network_summary_cached(context: &RpcContext) -> state::NetworkSummary {
+    let cache_ttl = dashboard_metrics_cache_ttl();
+    let cache = network_summary_cache();
+    {
+        let cached = cache.read().await;
+        if let Some(cached) = cached.as_ref() {
+            if cached.cached_at.elapsed() < cache_ttl {
+                return cached.summary.clone();
+            }
+        }
+    }
+
+    let summary = {
+        let state = context.state.read().await;
+        state.network_summary()
+    };
+
+    let mut cached = cache.write().await;
+    *cached = Some(CachedNetworkSummary {
+        summary: summary.clone(),
+        cached_at: Instant::now(),
+    });
+
+    summary
+}
+
 async fn load_dashboard_metrics_fast() -> Result<db::DashboardMetrics, (StatusCode, Json<ApiError>)>
 {
     let cache_ttl = dashboard_metrics_cache_ttl();
@@ -5461,6 +5496,10 @@ async fn try_load_web2_account_fast(address: &str) -> Option<db::Web2AccountRow>
 
 fn dashboard_metrics_cache() -> &'static RwLock<Option<CachedDashboardMetrics>> {
     DASHBOARD_METRICS_CACHE.get_or_init(|| RwLock::new(None))
+}
+
+fn network_summary_cache() -> &'static RwLock<Option<CachedNetworkSummary>> {
+    NETWORK_SUMMARY_CACHE.get_or_init(|| RwLock::new(None))
 }
 
 fn dashboard_metrics_backoff() -> &'static RwLock<Option<Instant>> {
