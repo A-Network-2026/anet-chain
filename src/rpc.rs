@@ -303,6 +303,18 @@ struct AdminEvmActivityResponse {
     new_block_triggered: bool,
 }
 
+/// Response for GET /bridge/evm/credit/:evm_tx_hash (public lookup).
+#[derive(Debug, Serialize)]
+struct BridgeEvmCreditLookupResponse {
+    ok: bool,
+    /// Whether L1 has already credited this BSC tx hash this session.
+    processed: bool,
+    /// Normalized lowercase BSC tx hash that was queried.
+    evm_tx_hash: String,
+    /// Synthetic L1 tx ID (always returned; only meaningful when `processed=true`).
+    tx_id: String,
+}
+
 // ── Bridge (L1 → BSC) burn requests/responses ──────────────────────────────
 
 #[derive(Debug, Deserialize)]
@@ -647,6 +659,10 @@ pub async fn run_server(state: SharedState, bind_addr: SocketAddr) -> Result<()>
             post(post_admin_bridge_evm_credit),
         )
         .route("/admin/evm/activity", post(post_admin_evm_activity))
+        .route(
+            "/bridge/evm/credit/:evm_tx_hash",
+            get(get_bridge_evm_credit_lookup),
+        )
         .route("/bridge/burn", post(post_bridge_burn))
         .route("/bridge/burns", get(get_bridge_burns_pending))
         .route(
@@ -1783,6 +1799,47 @@ async fn post_admin_bridge_evm_credit(
             recipient,
             amount_ants: request.amount_ants,
             ants_balance,
+            tx_id,
+        }),
+    ))
+}
+
+/// GET /bridge/evm/credit/:evm_tx_hash — Public lookup. Returns whether a given
+/// BSC transaction hash has already been credited by `/admin/bridge/evm/credit`
+/// in the current chain session. Used by pi-backend to answer mobile-app
+/// "is my bridge swap done?" polls without granting any admin-key access.
+///
+/// Note: backed by an in-memory HashSet (`processed_evm_bridge_hashes`) that is
+/// rebuilt on chain restart. Once the chain restarts, this will report
+/// `processed=false` even for historically-credited txs until a fresh credit
+/// call re-populates the set. That is acceptable for status-polling purposes:
+/// the underlying balance change on the recipient account is the durable truth.
+async fn get_bridge_evm_credit_lookup(
+    AxumState(context): AxumState<RpcContext>,
+    axum::extract::Path(evm_tx_hash): axum::extract::Path<String>,
+) -> Result<impl IntoResponse, (StatusCode, Json<ApiError>)> {
+    let normalized = evm_tx_hash.trim().to_lowercase();
+
+    // Cheap format guard: must look like 0x + 64 hex chars.
+    let looks_valid = normalized.len() == 66
+        && normalized.starts_with("0x")
+        && normalized[2..].chars().all(|c| c.is_ascii_hexdigit());
+    if !looks_valid {
+        return Err(bad_request(anyhow::anyhow!(
+            "evm_tx_hash must be 0x + 64 hex chars"
+        )));
+    }
+
+    let state = context.state.read().await;
+    let processed = state.processed_evm_bridge_hashes.contains(&normalized);
+    let tx_id = format!("bridge:evm:{}", normalized);
+
+    Ok((
+        StatusCode::OK,
+        Json(BridgeEvmCreditLookupResponse {
+            ok: true,
+            processed,
+            evm_tx_hash: normalized,
             tx_id,
         }),
     ))
