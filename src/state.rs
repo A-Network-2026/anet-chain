@@ -1,4 +1,8 @@
-use std::{collections::{HashMap, HashSet}, path::PathBuf, sync::Arc};
+use std::{
+    collections::{HashMap, HashSet},
+    path::PathBuf,
+    sync::Arc,
+};
 
 use anyhow::{anyhow, Result};
 use chrono::{DateTime, Utc};
@@ -261,12 +265,7 @@ impl NodeState {
         entries
     }
 
-    pub fn record_mining_proof(
-        &mut self,
-        miner: String,
-        proof_hash: String,
-        difficulty: u32,
-    ) {
+    pub fn record_mining_proof(&mut self, miner: String, proof_hash: String, difficulty: u32) {
         let normalized_miner = miner.trim().to_uppercase();
         if normalized_miner.is_empty() {
             return;
@@ -519,7 +518,11 @@ impl NodeState {
             ));
         }
 
-        let committed_nonce = self.account_nonces.get(&transaction.from).copied().unwrap_or(0);
+        let committed_nonce = self
+            .account_nonces
+            .get(&transaction.from)
+            .copied()
+            .unwrap_or(0);
         if transaction.nonce <= committed_nonce {
             return Err(anyhow!(
                 "stale nonce: expected nonce greater than {}",
@@ -535,7 +538,10 @@ impl NodeState {
             .collect::<Vec<_>>();
         pending_nonces.sort_unstable();
 
-        if pending_nonces.iter().any(|nonce| *nonce == transaction.nonce) {
+        if pending_nonces
+            .iter()
+            .any(|nonce| *nonce == transaction.nonce)
+        {
             return Err(anyhow!("duplicate nonce already queued for sender"));
         }
 
@@ -626,14 +632,17 @@ impl NodeState {
 
         let symbol = dex::normalize_token_symbol(token_symbol)?;
         let normalized = address.trim().to_uppercase();
-        let account = self.accounts.entry(normalized.clone()).or_insert_with(|| AccountState {
-            address: normalized,
-            ants_balance: 0,
-            activated_ants: 0,
-            total_activated_ants: 0,
-            sessions: 0,
-            asset_balances: HashMap::new(),
-        });
+        let account = self
+            .accounts
+            .entry(normalized.clone())
+            .or_insert_with(|| AccountState {
+                address: normalized,
+                ants_balance: 0,
+                activated_ants: 0,
+                total_activated_ants: 0,
+                sessions: 0,
+                asset_balances: HashMap::new(),
+            });
 
         let new_balance = account
             .asset_balances
@@ -654,14 +663,17 @@ impl NodeState {
         }
 
         let normalized = address.trim().to_uppercase();
-        let account = self.accounts.entry(normalized.clone()).or_insert_with(|| AccountState {
-            address: normalized,
-            ants_balance: 0,
-            activated_ants: 0,
-            total_activated_ants: 0,
-            sessions: 0,
-            asset_balances: HashMap::new(),
-        });
+        let account = self
+            .accounts
+            .entry(normalized.clone())
+            .or_insert_with(|| AccountState {
+                address: normalized,
+                ants_balance: 0,
+                activated_ants: 0,
+                total_activated_ants: 0,
+                sessions: 0,
+                asset_balances: HashMap::new(),
+            });
 
         let new_balance = account
             .ants_balance
@@ -669,6 +681,38 @@ impl NodeState {
             .ok_or_else(|| anyhow!("ANET balance overflowed"))?;
         account.ants_balance = new_balance;
         self.pending_block_event = Some("Admin: Credit ANET Test".to_string());
+        self.pending_state_commit = true;
+        Ok(new_balance)
+    }
+
+    /// Permanently burn `amount_ants` from `address` for an L1 → BSC
+    /// bridge transfer. The ants disappear from L1 supply entirely;
+    /// the relayer is responsible for releasing the equivalent wANET
+    /// (or USDC/USDT) on BSC. Returns the new L1 ants balance.
+    pub fn bridge_burn_anet(&mut self, address: &str, amount_ants: u64) -> Result<u64> {
+        if amount_ants == 0 {
+            return Err(anyhow!("burn amount must be greater than zero"));
+        }
+
+        let normalized = address.trim().to_uppercase();
+        let account = self
+            .accounts
+            .get_mut(&normalized)
+            .ok_or_else(|| anyhow!("account not found"))?;
+
+        if account.ants_balance < amount_ants {
+            return Err(anyhow!(
+                "insufficient ANET balance: have {} ants, need {} ants",
+                account.ants_balance,
+                amount_ants
+            ));
+        }
+
+        debit_anet(account, amount_ants)?;
+        let new_balance = account.ants_balance;
+        self.pending_block_event = Some(format!(
+            "Bridge: Burn {amount_ants} ants from {normalized} for BSC release"
+        ));
         self.pending_state_commit = true;
         Ok(new_balance)
     }
@@ -697,14 +741,17 @@ impl NodeState {
 
         // Ensure account exists and is eligible (bypass 1k session check for genesis)
         {
-            let account = self.accounts.entry(normalized.clone()).or_insert_with(|| AccountState {
-                address: normalized.clone(),
-                ants_balance: 0,
-                activated_ants: 0,
-                total_activated_ants: 0,
-                sessions: crate::activation::MIN_SESSIONS_FOR_ANET,
-                asset_balances: HashMap::new(),
-            });
+            let account = self
+                .accounts
+                .entry(normalized.clone())
+                .or_insert_with(|| AccountState {
+                    address: normalized.clone(),
+                    ants_balance: 0,
+                    activated_ants: 0,
+                    total_activated_ants: 0,
+                    sessions: crate::activation::MIN_SESSIONS_FOR_ANET,
+                    asset_balances: HashMap::new(),
+                });
             if account.sessions < crate::activation::MIN_SESSIONS_FOR_ANET {
                 account.sessions = crate::activation::MIN_SESSIONS_FOR_ANET;
             }
@@ -961,14 +1008,17 @@ impl NodeState {
         let symbol = dex::normalize_token_symbol(token_symbol)?;
 
         {
-            let account = self.accounts.entry(provider.clone()).or_insert_with(|| AccountState {
-                address: provider.clone(),
-                ants_balance: 0,
-                activated_ants: 0,
-                total_activated_ants: 0,
-                sessions: crate::activation::MIN_SESSIONS_FOR_ANET,
-                asset_balances: HashMap::new(),
-            });
+            let account = self
+                .accounts
+                .entry(provider.clone())
+                .or_insert_with(|| AccountState {
+                    address: provider.clone(),
+                    ants_balance: 0,
+                    activated_ants: 0,
+                    total_activated_ants: 0,
+                    sessions: crate::activation::MIN_SESSIONS_FOR_ANET,
+                    asset_balances: HashMap::new(),
+                });
 
             if account.sessions < crate::activation::MIN_SESSIONS_FOR_ANET {
                 account.sessions = crate::activation::MIN_SESSIONS_FOR_ANET;
@@ -1048,7 +1098,11 @@ impl NodeState {
         min_amount_out: Option<u64>,
         deadline_block: Option<u64>,
     ) -> Result<DexSwapResult> {
-        let current_height = self.blocks.last().map(|block| block.block_height).unwrap_or(0);
+        let current_height = self
+            .blocks
+            .last()
+            .map(|block| block.block_height)
+            .unwrap_or(0);
         if let Some(deadline_block) = deadline_block {
             if current_height > deadline_block {
                 return Err(anyhow!(
@@ -1194,7 +1248,9 @@ impl NodeState {
     ) -> Result<()> {
         // Validate addresses
         if !crate::transaction::is_valid_anet_wallet(from_address) {
-            return Err(anyhow!("invalid from address for Pi settlement transaction"));
+            return Err(anyhow!(
+                "invalid from address for Pi settlement transaction"
+            ));
         }
         if !crate::transaction::is_valid_anet_wallet(to_address) {
             return Err(anyhow!("invalid to address for Pi settlement transaction"));
@@ -1210,8 +1266,8 @@ impl NodeState {
             tx_type: String::new(),
             from: from_address.to_uppercase(),
             to: to_address.to_uppercase(),
-            amount_ants: 1,     // Minimal transfer to keep the settlement ledger-visible as a transaction
-            fee_ants: 1_000,    // Preserve minimum fee policy
+            amount_ants: 1, // Minimal transfer to keep the settlement ledger-visible as a transaction
+            fee_ants: 1_000, // Preserve minimum fee policy
             nonce: 0,
             memo,
             timestamp: Utc::now(),
@@ -1300,14 +1356,17 @@ impl NodeState {
         }
 
         let owner = owner.trim().to_uppercase();
-        let owner_account = self.accounts.entry(owner.clone()).or_insert_with(|| AccountState {
-            address: owner.clone(),
-            ants_balance: 0,
-            activated_ants: 0,
-            total_activated_ants: 0,
-            sessions: 0,
-            asset_balances: HashMap::new(),
-        });
+        let owner_account = self
+            .accounts
+            .entry(owner.clone())
+            .or_insert_with(|| AccountState {
+                address: owner.clone(),
+                ants_balance: 0,
+                activated_ants: 0,
+                total_activated_ants: 0,
+                sessions: 0,
+                asset_balances: HashMap::new(),
+            });
 
         if initial_supply > 0 {
             credit_asset(owner_account, &symbol, initial_supply)?;
@@ -1383,14 +1442,17 @@ impl NodeState {
             );
         }
 
-        let to_account = self.accounts.entry(to.clone()).or_insert_with(|| AccountState {
-            address: to.clone(),
-            ants_balance: 0,
-            activated_ants: 0,
-            total_activated_ants: 0,
-            sessions: 0,
-            asset_balances: HashMap::new(),
-        });
+        let to_account = self
+            .accounts
+            .entry(to.clone())
+            .or_insert_with(|| AccountState {
+                address: to.clone(),
+                ants_balance: 0,
+                activated_ants: 0,
+                total_activated_ants: 0,
+                sessions: 0,
+                asset_balances: HashMap::new(),
+            });
         credit_asset(to_account, &symbol, amount)?;
 
         self.pending_block_event = Some("ANRC20: Mint".to_string());
@@ -1433,14 +1495,17 @@ impl NodeState {
             .ok_or_else(|| anyhow!("sender account not found"))?;
         debit_asset(from_account, &symbol, amount)?;
 
-        let to_account = self.accounts.entry(to.clone()).or_insert_with(|| AccountState {
-            address: to.clone(),
-            ants_balance: 0,
-            activated_ants: 0,
-            total_activated_ants: 0,
-            sessions: 0,
-            asset_balances: HashMap::new(),
-        });
+        let to_account = self
+            .accounts
+            .entry(to.clone())
+            .or_insert_with(|| AccountState {
+                address: to.clone(),
+                ants_balance: 0,
+                activated_ants: 0,
+                total_activated_ants: 0,
+                sessions: 0,
+                asset_balances: HashMap::new(),
+            });
         credit_asset(to_account, &symbol, amount)?;
 
         let token = self
@@ -1994,7 +2059,10 @@ mod tests {
             fee_ants: 1_000,
             nonce,
             memo: String::new(),
-            timestamp: Utc.timestamp_opt(ts_seconds, 0).single().expect("valid timestamp"),
+            timestamp: Utc
+                .timestamp_opt(ts_seconds, 0)
+                .single()
+                .expect("valid timestamp"),
             chain_id: "anet-mainnet".to_owned(),
             payload: Value::Object(serde_json::Map::new()),
             signature: "sig".to_owned(),
@@ -2045,7 +2113,15 @@ mod tests {
 
         let ordered = transactions
             .iter()
-            .map(|item| format!("{}:{}:{}:{}", item.timestamp.timestamp(), item.from, item.nonce, item.tx_hash))
+            .map(|item| {
+                format!(
+                    "{}:{}:{}:{}",
+                    item.timestamp.timestamp(),
+                    item.from,
+                    item.nonce,
+                    item.tx_hash
+                )
+            })
             .collect::<Vec<_>>();
 
         assert_eq!(
@@ -2110,10 +2186,8 @@ mod tests {
         )];
 
         let error = rebuild_account_nonces(&blocks).expect_err("nonce gap must fail");
-        assert!(
-            error
-                .to_string()
-                .contains("invalid nonce sequence for ANETAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA")
-        );
+        assert!(error
+            .to_string()
+            .contains("invalid nonce sequence for ANETAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"));
     }
 }

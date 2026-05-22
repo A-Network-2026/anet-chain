@@ -148,7 +148,10 @@ impl TransactionRequest {
                     Value::Object(serde_json::Map::new())
                 } else {
                     let mut object = serde_json::Map::new();
-                    object.insert("memo".to_owned(), Value::String(self.memo.trim().to_owned()));
+                    object.insert(
+                        "memo".to_owned(),
+                        Value::String(self.memo.trim().to_owned()),
+                    );
                     Value::Object(object)
                 }
             } else {
@@ -181,9 +184,7 @@ impl Transaction {
         }
 
         if self.chain_id.trim() != expected_chain_id.trim() {
-            return Err(anyhow!(
-                "transaction chain_id does not match this node"
-            ));
+            return Err(anyhow!("transaction chain_id does not match this node"));
         }
 
         self.validate_signed_fields()
@@ -245,7 +246,9 @@ impl Transaction {
         if self.nonce < 1 && self.chain_id != "anet-mainnet" {
             // Allow nonce=0 only for genesis/mainnet transactions
             // (legacy blocks before signed tx system was added)
-            return Err(anyhow!("nonce must be greater than zero for non-genesis chains"));
+            return Err(anyhow!(
+                "nonce must be greater than zero for non-genesis chains"
+            ));
         }
 
         if self.chain_id.trim().is_empty() {
@@ -258,7 +261,9 @@ impl Transaction {
 
         let canonical_hash = self.compute_canonical_hash()?;
         if self.tx_hash.trim().to_ascii_lowercase() != canonical_hash {
-            return Err(anyhow!("tx_hash mismatch for canonical transaction payload"));
+            return Err(anyhow!(
+                "tx_hash mismatch for canonical transaction payload"
+            ));
         }
 
         let recovered = recover_address_from_signature(&canonical_hash, &self.signature)?;
@@ -433,13 +438,11 @@ pub fn verify_tpow_proof_submission(
         ));
     }
 
-    let expected_proof_hash = compute_pow_hash(
-        &normalized_miner,
-        proof.timestamp,
-        proof.nonce,
-    );
+    let expected_proof_hash = compute_pow_hash(&normalized_miner, proof.timestamp, proof.nonce);
     if normalized_proof_hash != expected_proof_hash {
-        return Err(anyhow!("proof_hash does not match miner/timestamp/nonce preimage"));
+        return Err(anyhow!(
+            "proof_hash does not match miner/timestamp/nonce preimage"
+        ));
     }
 
     let proof_hash_bytes = hex::decode(&normalized_proof_hash)?;
@@ -472,7 +475,12 @@ pub fn verify_tpow_proof_submission(
 }
 
 fn compute_pow_hash(miner: &str, timestamp: DateTime<Utc>, nonce: u64) -> String {
-    let preimage = format!("{}|{}|{}", miner.trim().to_uppercase(), timestamp.timestamp_millis(), nonce);
+    let preimage = format!(
+        "{}|{}|{}",
+        miner.trim().to_uppercase(),
+        timestamp.timestamp_millis(),
+        nonce
+    );
     let mut hasher = Sha256::new();
     hasher.update(preimage.as_bytes());
     hex::encode(hasher.finalize())
@@ -534,9 +542,7 @@ pub fn verify_signed_action_authorization(
 
     let recovered = recover_address_from_signature(&canonical_hash, &auth.signature)?;
     if recovered != normalized_wallet {
-        return Err(anyhow!(
-            "signature recovery does not match action wallet"
-        ));
+        return Err(anyhow!("signature recovery does not match action wallet"));
     }
 
     Ok(normalized_wallet)
@@ -666,7 +672,9 @@ pub fn wallet_seed_matches(address: &str, seed: &str) -> bool {
 
 #[cfg(test)]
 mod tests {
-    use super::{canonical_signing_bytes, derive_address_from_public_key, SignedTransactionRequest};
+    use super::{
+        canonical_signing_bytes, derive_address_from_public_key, SignedTransactionRequest,
+    };
     use chrono::Utc;
     use secp256k1::{Message, Secp256k1, SecretKey};
     use serde_json::json;
@@ -674,8 +682,10 @@ mod tests {
 
     fn sign(hash_hex: &str, private_key_hex: &str) -> String {
         let secp = Secp256k1::new();
-        let message = Message::from_digest_slice(&hex::decode(hash_hex).expect("hash hex")).expect("digest");
-        let secret = SecretKey::from_slice(&hex::decode(private_key_hex).expect("secret hex")).expect("secret");
+        let message =
+            Message::from_digest_slice(&hex::decode(hash_hex).expect("hash hex")).expect("digest");
+        let secret = SecretKey::from_slice(&hex::decode(private_key_hex).expect("secret hex"))
+            .expect("secret");
         let sig = secp.sign_ecdsa_recoverable(&message, &secret);
         let (recovery_id, compact) = sig.serialize_compact();
         let mut out = Vec::from(compact);

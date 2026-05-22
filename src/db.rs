@@ -1000,12 +1000,199 @@ pub async fn ensure_blockchain_tables(client: &Client) -> Result<()> {
                 updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
                 PRIMARY KEY (chain_id, wallet)
             );
+
+            -- L1 → BSC bridge: irreversible burns of ANET on the L1
+            -- chain that the relayer mirrors with a release of wANET
+            -- (or USDC/USDT) on BSC. Each row represents one outbound
+            -- bridge intent. The L1 supply has already been decreased
+            -- by the time this row exists (debit happens atomically
+            -- with the insert in `state::bridge_burn_anet`).
+            CREATE TABLE IF NOT EXISTS bridge_burns (
+                burn_id        BIGSERIAL PRIMARY KEY,
+                l1_sender      TEXT        NOT NULL,
+                bsc_recipient  TEXT        NOT NULL,
+                ants           BIGINT      NOT NULL CHECK (ants > 0),
+                token_symbol   TEXT        NOT NULL,
+                status         TEXT        NOT NULL DEFAULT 'pending',
+                bsc_tx_hash    TEXT,
+                error          TEXT,
+                created_at     TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+                released_at    TIMESTAMPTZ
+            );
+
+            CREATE INDEX IF NOT EXISTS bridge_burns_status_idx
+                ON bridge_burns (status, burn_id);
+            CREATE INDEX IF NOT EXISTS bridge_burns_sender_idx
+                ON bridge_burns (l1_sender, burn_id);
             "#,
         )
         .await
         .context("failed to ensure blockchain tables")?;
 
     Ok(())
+}
+
+// ── Bridge burn helpers (L1 → BSC) ─────────────────────────────────────────
+
+#[derive(Debug, Clone, Serialize)]
+pub struct BridgeBurnRow {
+    pub burn_id: i64,
+    pub l1_sender: String,
+    pub bsc_recipient: String,
+    pub ants: i64,
+    pub token_symbol: String,
+    pub status: String,
+    pub bsc_tx_hash: Option<String>,
+    pub error: Option<String>,
+    pub created_at: String,
+    pub released_at: Option<String>,
+}
+
+fn row_to_bridge_burn(row: &tokio_postgres::Row) -> BridgeBurnRow {
+    BridgeBurnRow {
+        burn_id: row.get::<_, i64>(0),
+        l1_sender: row.get::<_, String>(1),
+        bsc_recipient: row.get::<_, String>(2),
+        ants: row.get::<_, i64>(3),
+        token_symbol: row.get::<_, String>(4),
+        status: row.get::<_, String>(5),
+        bsc_tx_hash: row.get::<_, Option<String>>(6),
+        error: row.get::<_, Option<String>>(7),
+        created_at: row.get::<_, DateTime<Utc>>(8).to_rfc3339(),
+        released_at: row
+            .get::<_, Option<DateTime<Utc>>>(9)
+            .map(|t| t.to_rfc3339()),
+    }
+}
+
+pub async fn insert_bridge_burn(
+    client: &Client,
+    l1_sender: &str,
+    bsc_recipient: &str,
+    ants: u64,
+    token_symbol: &str,
+) -> Result<BridgeBurnRow> {
+    let ants_i64 =
+        i64::try_from(ants).with_context(|| format!("burn amount {ants} does not fit BIGINT"))?;
+    let row = client
+        .query_one(
+            r#"
+            INSERT INTO bridge_burns (l1_sender, bsc_recipient, ants, token_symbol)
+            VALUES ($1, $2, $3, $4)
+            RETURNING burn_id, l1_sender, bsc_recipient, ants, token_symbol,
+                      status, bsc_tx_hash, error, created_at, released_at
+            "#,
+            &[&l1_sender, &bsc_recipient, &ants_i64, &token_symbol],
+        )
+        .await
+        .context("failed to insert bridge_burns row")?;
+    Ok(row_to_bridge_burn(&row))
+}
+
+pub async fn list_pending_bridge_burns(
+    client: &Client,
+    since: i64,
+    limit: i64,
+) -> Result<Vec<BridgeBurnRow>> {
+    let rows = client
+        .query(
+            r#"
+            SELECT burn_id, l1_sender, bsc_recipient, ants, token_symbol,
+                   status, bsc_tx_hash, error, created_at, released_at
+            FROM bridge_burns
+            WHERE burn_id > $1 AND status = 'pending'
+            ORDER BY burn_id ASC
+            LIMIT $2
+            "#,
+            &[&since, &limit],
+        )
+        .await
+        .context("failed to query pending bridge_burns")?;
+    Ok(rows.iter().map(row_to_bridge_burn).collect())
+}
+
+pub async fn get_bridge_burn(client: &Client, burn_id: i64) -> Result<Option<BridgeBurnRow>> {
+    let row = client
+        .query_opt(
+            r#"
+            SELECT burn_id, l1_sender, bsc_recipient, ants, token_symbol,
+                   status, bsc_tx_hash, error, created_at, released_at
+            FROM bridge_burns
+            WHERE burn_id = $1
+            "#,
+            &[&burn_id],
+        )
+        .await
+        .context("failed to query bridge_burn by id")?;
+    Ok(row.map(|r| row_to_bridge_burn(&r)))
+}
+
+pub async fn list_bridge_burns_for_sender(
+    client: &Client,
+    sender: &str,
+    limit: i64,
+) -> Result<Vec<BridgeBurnRow>> {
+    let rows = client
+        .query(
+            r#"
+            SELECT burn_id, l1_sender, bsc_recipient, ants, token_symbol,
+                   status, bsc_tx_hash, error, created_at, released_at
+            FROM bridge_burns
+            WHERE l1_sender = $1
+            ORDER BY burn_id DESC
+            LIMIT $2
+            "#,
+            &[&sender, &limit],
+        )
+        .await
+        .context("failed to query bridge_burns by sender")?;
+    Ok(rows.iter().map(row_to_bridge_burn).collect())
+}
+
+pub async fn mark_bridge_burn_released(
+    client: &Client,
+    burn_id: i64,
+    bsc_tx_hash: &str,
+) -> Result<Option<BridgeBurnRow>> {
+    let row = client
+        .query_opt(
+            r#"
+            UPDATE bridge_burns
+            SET status = 'released',
+                bsc_tx_hash = $2,
+                released_at = NOW(),
+                error = NULL
+            WHERE burn_id = $1 AND status = 'pending'
+            RETURNING burn_id, l1_sender, bsc_recipient, ants, token_symbol,
+                      status, bsc_tx_hash, error, created_at, released_at
+            "#,
+            &[&burn_id, &bsc_tx_hash],
+        )
+        .await
+        .context("failed to mark bridge_burn released")?;
+    Ok(row.map(|r| row_to_bridge_burn(&r)))
+}
+
+pub async fn mark_bridge_burn_failed(
+    client: &Client,
+    burn_id: i64,
+    error_msg: &str,
+) -> Result<Option<BridgeBurnRow>> {
+    let row = client
+        .query_opt(
+            r#"
+            UPDATE bridge_burns
+            SET status = 'failed',
+                error = $2
+            WHERE burn_id = $1 AND status = 'pending'
+            RETURNING burn_id, l1_sender, bsc_recipient, ants, token_symbol,
+                      status, bsc_tx_hash, error, created_at, released_at
+            "#,
+            &[&burn_id, &error_msg],
+        )
+        .await
+        .context("failed to mark bridge_burn failed")?;
+    Ok(row.map(|r| row_to_bridge_burn(&r)))
 }
 
 pub async fn record_validator_heartbeat_nonce(

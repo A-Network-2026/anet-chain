@@ -9,9 +9,7 @@ use anyhow::Result;
 use axum::{
     extract::{Form, Path, Query, State as AxumState},
     http::{
-        header::{
-            HeaderName, ACCEPT, CACHE_CONTROL, CONTENT_TYPE, COOKIE, SET_COOKIE, USER_AGENT,
-        },
+        header::{HeaderName, ACCEPT, CACHE_CONTROL, CONTENT_TYPE, COOKIE, SET_COOKIE, USER_AGENT},
         HeaderMap, HeaderValue, Method, StatusCode,
     },
     response::{Html, IntoResponse, Redirect},
@@ -35,7 +33,8 @@ use crate::{
     token::Anrc20TokenView,
     transaction::{
         derive_address_from_seed, verify_signed_action_authorization, verify_tpow_proof_submission,
-        wallet_seed_matches, SignedActionAuthorization, SignedTransactionRequest, TPoWProofSubmission,
+        wallet_seed_matches, SignedActionAuthorization, SignedTransactionRequest,
+        TPoWProofSubmission,
     },
 };
 
@@ -302,6 +301,69 @@ struct AdminEvmActivityResponse {
     block_event: String,
     /// Whether a new block was triggered (false if tx was already processed).
     new_block_triggered: bool,
+}
+
+// ── Bridge (L1 → BSC) burn requests/responses ──────────────────────────────
+
+#[derive(Debug, Deserialize)]
+struct BridgeBurnRequest {
+    /// L1 wallet the burn is being charged to (e.g. `ANET…`).
+    sender: String,
+    /// BSC address (0x-prefixed, EIP-55 or all-lower) that should receive
+    /// the released funds.
+    bsc_recipient: String,
+    /// Amount to burn, in ants. The same amount (minus relayer fees,
+    /// configured on the BSC side) will be released on BSC.
+    amount_ants: u64,
+    /// Token symbol to release on BSC. For now: "ANET" (wrapped ANET).
+    /// Future: "USDC", "USDT" if the escrow runs through the L1 AMM.
+    #[serde(default = "default_bridge_token")]
+    token_symbol: String,
+    /// ECDSA action-auth produced by the Flutter wallet, action_type = "bridge_burn".
+    auth: SignedActionAuthorization,
+}
+
+fn default_bridge_token() -> String {
+    "ANET".to_owned()
+}
+
+#[derive(Debug, Serialize)]
+struct BridgeBurnResponse {
+    burn_id: i64,
+    l1_sender: String,
+    bsc_recipient: String,
+    ants_burned: u64,
+    anet_burned: String,
+    token_symbol: String,
+    new_l1_ants_balance: u64,
+    new_l1_anet_balance: String,
+    status: String,
+    created_at: String,
+}
+
+#[derive(Debug, Deserialize)]
+struct BridgeBurnListQuery {
+    #[serde(default)]
+    since: i64,
+    #[serde(default = "default_burn_limit")]
+    limit: i64,
+    admin_key: String,
+}
+
+fn default_burn_limit() -> i64 {
+    50
+}
+
+#[derive(Debug, Deserialize)]
+struct BridgeBurnReleaseRequest {
+    bsc_tx_hash: String,
+    admin_key: String,
+}
+
+#[derive(Debug, Deserialize)]
+struct BridgeBurnFailRequest {
+    error: String,
+    admin_key: String,
 }
 
 #[derive(Debug, Deserialize)]
@@ -580,11 +642,32 @@ pub async fn run_server(state: SharedState, bind_addr: SocketAddr) -> Result<()>
         .route("/dex/pools/:symbol", get(get_dex_pool))
         .route("/dex/assets/mint", post(post_dex_mint_asset))
         .route("/admin/anet/mint", post(post_admin_mint_anet))
-        .route("/admin/bridge/evm/credit", post(post_admin_bridge_evm_credit))
+        .route(
+            "/admin/bridge/evm/credit",
+            post(post_admin_bridge_evm_credit),
+        )
         .route("/admin/evm/activity", post(post_admin_evm_activity))
-        .route("/admin/dex/pools/add-liquidity", post(post_admin_dex_add_liquidity))
+        .route("/bridge/burn", post(post_bridge_burn))
+        .route("/bridge/burns", get(get_bridge_burns_pending))
+        .route(
+            "/bridge/burns/by-sender/:address",
+            get(get_bridge_burns_by_sender),
+        )
+        .route("/bridge/burns/:id", get(get_bridge_burn_by_id))
+        .route(
+            "/bridge/burns/:id/released",
+            post(post_bridge_burn_released),
+        )
+        .route("/bridge/burns/:id/failed", post(post_bridge_burn_failed))
+        .route(
+            "/admin/dex/pools/add-liquidity",
+            post(post_admin_dex_add_liquidity),
+        )
         .route("/admin/dex/swap/execute", post(post_admin_dex_swap_execute))
-        .route("/admin/genesis/derive-wallet", post(post_genesis_derive_wallet))
+        .route(
+            "/admin/genesis/derive-wallet",
+            post(post_genesis_derive_wallet),
+        )
         .route("/admin/genesis/bootstrap", post(post_genesis_bootstrap))
         .route("/dex/wrap", post(post_dex_wrap))
         .route("/dex/unwrap", post(post_dex_unwrap))
@@ -725,9 +808,7 @@ async fn get_network_seeds(AxumState(context): AxumState<RpcContext>) -> impl In
     })
 }
 
-async fn get_public_rpc_endpoints(
-    AxumState(context): AxumState<RpcContext>,
-) -> impl IntoResponse {
+async fn get_public_rpc_endpoints(AxumState(context): AxumState<RpcContext>) -> impl IntoResponse {
     let chain_id = context.state.read().await.chain_id.clone();
 
     Json(PublicRpcEndpointsResponse {
@@ -748,9 +829,7 @@ async fn get_network_discovery(AxumState(context): AxumState<RpcContext>) -> imp
     })
 }
 
-async fn get_validator_heartbeats(
-    AxumState(context): AxumState<RpcContext>,
-) -> impl IntoResponse {
+async fn get_validator_heartbeats(AxumState(context): AxumState<RpcContext>) -> impl IntoResponse {
     let state = context.state.read().await;
     Json(state.validator_heartbeat_views(120))
 }
@@ -764,22 +843,19 @@ async fn post_validator_heartbeat(
         (state.chain_id.clone(), state.chain_db.clone())
     };
 
-    let auth_wallet = match verify_signed_action_authorization(
-        "validator_heartbeat",
-        &request.auth,
-        &chain_id,
-    ) {
-        Ok(wallet) => wallet,
-        Err(error) => {
-            return (
-                StatusCode::UNAUTHORIZED,
-                Json(ApiError {
-                    error: error.to_string(),
-                }),
-            )
-                .into_response();
-        }
-    };
+    let auth_wallet =
+        match verify_signed_action_authorization("validator_heartbeat", &request.auth, &chain_id) {
+            Ok(wallet) => wallet,
+            Err(error) => {
+                return (
+                    StatusCode::UNAUTHORIZED,
+                    Json(ApiError {
+                        error: error.to_string(),
+                    }),
+                )
+                    .into_response();
+            }
+        };
 
     if auth_wallet != request.wallet.trim().to_uppercase() {
         return (
@@ -1086,7 +1162,6 @@ async fn explorer_logout(
         .into_response()
 }
 
-
 async fn robots_txt() -> impl IntoResponse {
     (
         cache_control_header("public, max-age=600"),
@@ -1298,11 +1373,19 @@ async fn post_app_activity(
     }
 
     let mut detail_parts = Vec::new();
-    if let Some(screen) = request.screen.as_deref().map(str::trim).filter(|value| !value.is_empty())
+    if let Some(screen) = request
+        .screen
+        .as_deref()
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
     {
         detail_parts.push(format!("screen={screen}"));
     }
-    if let Some(status) = request.status.as_deref().map(str::trim).filter(|value| !value.is_empty())
+    if let Some(status) = request
+        .status
+        .as_deref()
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
     {
         detail_parts.push(format!("status={status}"));
     }
@@ -1314,7 +1397,12 @@ async fn post_app_activity(
     {
         detail_parts.push(format!("client_version={version}"));
     }
-    if let Some(detail) = request.detail.as_deref().map(str::trim).filter(|value| !value.is_empty()) {
+    if let Some(detail) = request
+        .detail
+        .as_deref()
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+    {
         detail_parts.push(format!("detail={detail}"));
     }
 
@@ -1402,9 +1490,7 @@ async fn post_genesis_derive_wallet(
         Some("/admin/genesis/derive-wallet"),
     )
     .await;
-    Ok(Json(GenesisDerivWalletResponse {
-        wallet_address,
-    }))
+    Ok(Json(GenesisDerivWalletResponse { wallet_address }))
 }
 
 /// One-shot genesis pool bootstrap.
@@ -1416,7 +1502,7 @@ async fn post_genesis_bootstrap(
 ) -> Result<(StatusCode, Json<GenesisBootstrapResponse>), (StatusCode, Json<ApiError>)> {
     admin_endpoints_enabled()?;
     ensure_admin_native_mint_allowed()?;
-    
+
     let expected_key = dex_admin_key_required()?;
     if !constant_time_key_eq(request.admin_key.trim(), &expected_key) {
         record_app_activity(
@@ -1596,12 +1682,19 @@ async fn post_admin_bridge_evm_credit(
 
     // Gate: EVM_BRIDGE_CREDITS_ENABLED must be true
     let bridge_enabled = std::env::var("EVM_BRIDGE_CREDITS_ENABLED")
-        .map(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "true" | "yes" | "on"))
+        .map(|v| {
+            matches!(
+                v.trim().to_ascii_lowercase().as_str(),
+                "1" | "true" | "yes" | "on"
+            )
+        })
         .unwrap_or(false);
     if !bridge_enabled {
         return Err((
             StatusCode::SERVICE_UNAVAILABLE,
-            Json(ApiError { error: "EVM_BRIDGE_CREDITS_ENABLED is not set".to_owned() }),
+            Json(ApiError {
+                error: "EVM_BRIDGE_CREDITS_ENABLED is not set".to_owned(),
+            }),
         ));
     }
 
@@ -1632,7 +1725,10 @@ async fn post_admin_bridge_evm_credit(
 
     // Idempotency guard: if this BSC tx hash was already credited in this session,
     // return the cached success response rather than double-crediting.
-    if state.processed_evm_bridge_hashes.contains(&evm_tx_hash_normalized) {
+    if state
+        .processed_evm_bridge_hashes
+        .contains(&evm_tx_hash_normalized)
+    {
         let ants_balance = state
             .accounts
             .get(&recipient)
@@ -1668,7 +1764,9 @@ async fn post_admin_bridge_evm_credit(
     state.pending_state_commit = true;
 
     // Mark this tx hash as processed to prevent double-credits within this session
-    state.processed_evm_bridge_hashes.insert(evm_tx_hash_normalized);
+    state
+        .processed_evm_bridge_hashes
+        .insert(evm_tx_hash_normalized);
 
     state.record_app_activity_event(
         "bridge_evm_credit_success",
@@ -1720,7 +1818,9 @@ async fn post_admin_evm_activity(
     // Validate tx hash format: must be 0x + exactly 64 hex chars (66 total).
     let tx_hash_valid = request.evm_tx_hash.len() == 66
         && request.evm_tx_hash.starts_with("0x")
-        && request.evm_tx_hash[2..].chars().all(|c| c.is_ascii_hexdigit());
+        && request.evm_tx_hash[2..]
+            .chars()
+            .all(|c| c.is_ascii_hexdigit());
     if !tx_hash_valid {
         return Err(bad_request(anyhow::anyhow!(
             "evm_tx_hash must be a valid EVM transaction hash (0x + 64 hex chars)"
@@ -1739,13 +1839,26 @@ async fn post_admin_evm_activity(
 
     // Truncate user-supplied strings before using in event labels to prevent
     // unbounded data in chain state.
-    let amount_display: String = request.amount_str.as_deref().unwrap_or("?")
-        .chars().take(24).collect();
-    let symbol_display: String = request.token_symbol.as_deref().unwrap_or("TOKEN")
-        .chars().take(20).collect();
+    let amount_display: String = request
+        .amount_str
+        .as_deref()
+        .unwrap_or("?")
+        .chars()
+        .take(24)
+        .collect();
+    let symbol_display: String = request
+        .token_symbol
+        .as_deref()
+        .unwrap_or("TOKEN")
+        .chars()
+        .take(20)
+        .collect();
 
     // Idempotency: skip duplicate activity events in this session.
-    if state.processed_evm_activity_hashes.contains(&evm_tx_hash_normalized) {
+    if state
+        .processed_evm_activity_hashes
+        .contains(&evm_tx_hash_normalized)
+    {
         let event_label = format!(
             "EVM {}: {} {} (BSC tx {})",
             activity_type.to_uppercase(),
@@ -1776,7 +1889,9 @@ async fn post_admin_evm_activity(
     state.pending_block_event = Some(event_label.clone());
     state.pending_state_commit = true;
 
-    state.processed_evm_activity_hashes.insert(evm_tx_hash_normalized.clone());
+    state
+        .processed_evm_activity_hashes
+        .insert(evm_tx_hash_normalized.clone());
 
     state.record_app_activity_event(
         "evm_activity_block_event",
@@ -1796,6 +1911,285 @@ async fn post_admin_evm_activity(
     ))
 }
 
+// ── Bridge (L1 → BSC) burn handlers ────────────────────────────────────────
+
+/// Validate that a string looks like a BSC address (0x + 40 hex chars).
+fn is_valid_bsc_address(addr: &str) -> bool {
+    let s = addr.trim();
+    if !s.starts_with("0x") && !s.starts_with("0X") {
+        return false;
+    }
+    let hex = &s[2..];
+    hex.len() == 40 && hex.chars().all(|c| c.is_ascii_hexdigit())
+}
+
+/// Whether L1 → BSC bridge burn endpoints are enabled.
+/// Gated by `ANET_BRIDGE_BURN_ENABLED=true` env var (default: disabled).
+fn bridge_burn_enabled() -> Result<(), (StatusCode, Json<ApiError>)> {
+    let enabled = std::env::var("ANET_BRIDGE_BURN_ENABLED")
+        .ok()
+        .map(|v| v.trim().eq_ignore_ascii_case("true") || v.trim() == "1")
+        .unwrap_or(false);
+    if !enabled {
+        return Err(not_found(
+            "bridge burn endpoint is disabled on this node".to_owned(),
+        ));
+    }
+    Ok(())
+}
+
+/// User-initiated L1 → BSC bridge burn. Burns `amount_ants` from the
+/// caller's L1 balance and records a `bridge_burns` row with status
+/// `pending`. The relayer polls `/bridge/burns` and releases the
+/// equivalent amount on BSC, then calls `/bridge/burns/:id/released`.
+async fn post_bridge_burn(
+    headers: HeaderMap,
+    AxumState(context): AxumState<RpcContext>,
+    Json(request): Json<BridgeBurnRequest>,
+) -> Result<(StatusCode, Json<BridgeBurnResponse>), (StatusCode, Json<ApiError>)> {
+    bridge_burn_enabled()?;
+    if request_prefers_html(&headers) {
+        return Err(bad_request(
+            "HTML requests are not supported for this endpoint",
+        ));
+    }
+
+    // ── Auth: verify ECDSA action signature ──────────────────────────────
+    let (chain_id, chain_db) = {
+        let state = context.state.read().await;
+        (state.chain_id.clone(), state.chain_db.clone())
+    };
+    let auth_wallet = verify_signed_action_authorization("bridge_burn", &request.auth, &chain_id)
+        .map_err(|error| unauthorized(error.to_string()))?;
+
+    let sender_claim = request.sender.trim().to_uppercase();
+    if auth_wallet != sender_claim {
+        return Err(unauthorized("auth wallet does not match sender".to_owned()));
+    }
+
+    let bsc_recipient = request.bsc_recipient.trim().to_lowercase();
+    if !is_valid_bsc_address(&bsc_recipient) {
+        return Err(bad_request(
+            "bsc_recipient must be a 0x-prefixed 40-hex BSC address",
+        ));
+    }
+
+    if request.amount_ants == 0 {
+        return Err(bad_request("amount_ants must be greater than zero"));
+    }
+
+    let token_symbol = request.token_symbol.trim().to_uppercase();
+    if token_symbol.is_empty() {
+        return Err(bad_request("token_symbol is required (e.g. \"ANET\")"));
+    }
+
+    // Per-tx safety cap (in ANET) — mirrors the BSC-side relayer cap so a
+    // compromised wallet cannot drain the BSC escrow in a single call.
+    let max_per_burn_anet: u64 = std::env::var("ANET_BRIDGE_MAX_BURN_PER_TX_ANET")
+        .ok()
+        .and_then(|v| v.trim().parse::<u64>().ok())
+        .unwrap_or(10_000);
+    let max_per_burn_ants = max_per_burn_anet.saturating_mul(crate::activation::ANTS_PER_ANET);
+    if request.amount_ants > max_per_burn_ants {
+        return Err(bad_request(format!(
+            "burn exceeds per-tx cap of {max_per_burn_anet} ANET"
+        )));
+    }
+
+    // ── 1. Debit L1 balance (atomic, in-memory) ──────────────────────────
+    let new_balance = {
+        let mut state = context.state.write().await;
+        state
+            .bridge_burn_anet(&sender_claim, request.amount_ants)
+            .map_err(bad_request)?
+    };
+
+    // ── 2. Persist the burn intent to Postgres ───────────────────────────
+    // If this insert fails after the in-memory debit, we'd have an
+    // inconsistency. To recover we re-credit the user and surface the
+    // error.
+    let row = match db::insert_bridge_burn(
+        chain_db.as_ref(),
+        &sender_claim,
+        &bsc_recipient,
+        request.amount_ants,
+        &token_symbol,
+    )
+    .await
+    {
+        Ok(r) => r,
+        Err(e) => {
+            // Re-credit the caller before bailing out.
+            let mut state = context.state.write().await;
+            let _ = state.admin_credit_anet_test(&sender_claim, request.amount_ants);
+            return Err(service_unavailable(format!(
+                "bridge burn could not be recorded: {e}"
+            )));
+        }
+    };
+
+    tracing::info!(
+        burn_id = row.burn_id,
+        sender = %sender_claim,
+        bsc_recipient = %bsc_recipient,
+        ants = request.amount_ants,
+        "L1 bridge burn recorded"
+    );
+
+    Ok((
+        StatusCode::OK,
+        Json(BridgeBurnResponse {
+            burn_id: row.burn_id,
+            l1_sender: row.l1_sender,
+            bsc_recipient: row.bsc_recipient,
+            ants_burned: request.amount_ants,
+            anet_burned: state::format_anet_fixed(request.amount_ants),
+            token_symbol: row.token_symbol,
+            new_l1_ants_balance: new_balance,
+            new_l1_anet_balance: state::format_anet_fixed(new_balance),
+            status: row.status,
+            created_at: row.created_at,
+        }),
+    ))
+}
+
+/// Relayer polling endpoint. Returns up to `limit` pending burns with
+/// `burn_id > since`, oldest first. Admin-key protected.
+async fn get_bridge_burns_pending(
+    AxumState(context): AxumState<RpcContext>,
+    Query(query): Query<BridgeBurnListQuery>,
+) -> Result<Json<Vec<db::BridgeBurnRow>>, (StatusCode, Json<ApiError>)> {
+    bridge_burn_enabled()?;
+    let expected_key = dex_admin_key_required()?;
+    if !constant_time_key_eq(query.admin_key.trim(), &expected_key) {
+        return Err(unauthorized("invalid admin key".to_owned()));
+    }
+
+    let chain_db = {
+        let state = context.state.read().await;
+        state.chain_db.clone()
+    };
+    let limit = query.limit.clamp(1, 500);
+    let rows = db::list_pending_bridge_burns(chain_db.as_ref(), query.since, limit)
+        .await
+        .map_err(service_unavailable)?;
+    Ok(Json(rows))
+}
+
+/// Public read of a single burn by id. Used by the wallet UI to poll
+/// status after submitting a burn.
+async fn get_bridge_burn_by_id(
+    AxumState(context): AxumState<RpcContext>,
+    Path(id): Path<i64>,
+) -> Result<Json<db::BridgeBurnRow>, (StatusCode, Json<ApiError>)> {
+    bridge_burn_enabled()?;
+    let chain_db = {
+        let state = context.state.read().await;
+        state.chain_db.clone()
+    };
+    let row = db::get_bridge_burn(chain_db.as_ref(), id)
+        .await
+        .map_err(service_unavailable)?;
+    match row {
+        Some(r) => Ok(Json(r)),
+        None => Err(not_found(format!("burn {id} not found"))),
+    }
+}
+
+/// Wallet history endpoint: most recent burns for a given L1 sender.
+async fn get_bridge_burns_by_sender(
+    AxumState(context): AxumState<RpcContext>,
+    Path(address): Path<String>,
+) -> Result<Json<Vec<db::BridgeBurnRow>>, (StatusCode, Json<ApiError>)> {
+    bridge_burn_enabled()?;
+    let normalized = address.trim().to_uppercase();
+    let chain_db = {
+        let state = context.state.read().await;
+        state.chain_db.clone()
+    };
+    let rows = db::list_bridge_burns_for_sender(chain_db.as_ref(), &normalized, 100)
+        .await
+        .map_err(service_unavailable)?;
+    Ok(Json(rows))
+}
+
+/// Relayer callback: marks a burn as released on BSC. Admin-key protected.
+async fn post_bridge_burn_released(
+    AxumState(context): AxumState<RpcContext>,
+    Path(id): Path<i64>,
+    Json(request): Json<BridgeBurnReleaseRequest>,
+) -> Result<Json<db::BridgeBurnRow>, (StatusCode, Json<ApiError>)> {
+    bridge_burn_enabled()?;
+    let expected_key = dex_admin_key_required()?;
+    if !constant_time_key_eq(request.admin_key.trim(), &expected_key) {
+        return Err(unauthorized("invalid admin key".to_owned()));
+    }
+    let bsc_tx_hash = request.bsc_tx_hash.trim().to_string();
+    if bsc_tx_hash.is_empty() {
+        return Err(bad_request("bsc_tx_hash is required"));
+    }
+    let chain_db = {
+        let state = context.state.read().await;
+        state.chain_db.clone()
+    };
+    let row = db::mark_bridge_burn_released(chain_db.as_ref(), id, &bsc_tx_hash)
+        .await
+        .map_err(service_unavailable)?;
+    match row {
+        Some(r) => {
+            tracing::info!(
+                burn_id = r.burn_id,
+                bsc_tx_hash = %bsc_tx_hash,
+                "L1 bridge burn marked released"
+            );
+            Ok(Json(r))
+        }
+        None => Err(not_found(format!(
+            "burn {id} not found or no longer pending"
+        ))),
+    }
+}
+
+/// Relayer callback: marks a burn as failed (e.g. BSC tx reverted).
+/// Note: this does NOT re-credit the user. Failure recovery is a
+/// manual operator action — verify on BSC what actually happened
+/// first to avoid double-paying.
+async fn post_bridge_burn_failed(
+    AxumState(context): AxumState<RpcContext>,
+    Path(id): Path<i64>,
+    Json(request): Json<BridgeBurnFailRequest>,
+) -> Result<Json<db::BridgeBurnRow>, (StatusCode, Json<ApiError>)> {
+    bridge_burn_enabled()?;
+    let expected_key = dex_admin_key_required()?;
+    if !constant_time_key_eq(request.admin_key.trim(), &expected_key) {
+        return Err(unauthorized("invalid admin key".to_owned()));
+    }
+    let err_msg = request.error.trim().to_string();
+    if err_msg.is_empty() {
+        return Err(bad_request("error message is required"));
+    }
+    let chain_db = {
+        let state = context.state.read().await;
+        state.chain_db.clone()
+    };
+    let row = db::mark_bridge_burn_failed(chain_db.as_ref(), id, &err_msg)
+        .await
+        .map_err(service_unavailable)?;
+    match row {
+        Some(r) => {
+            tracing::warn!(
+                burn_id = r.burn_id,
+                error = %err_msg,
+                "L1 bridge burn marked failed (operator action required)"
+            );
+            Ok(Json(r))
+        }
+        None => Err(not_found(format!(
+            "burn {id} not found or no longer pending"
+        ))),
+    }
+}
+
 async fn post_admin_dex_add_liquidity(
     headers: HeaderMap,
     AxumState(context): AxumState<RpcContext>,
@@ -1803,7 +2197,7 @@ async fn post_admin_dex_add_liquidity(
 ) -> Result<(StatusCode, Json<DexLiquidityResult>), (StatusCode, Json<ApiError>)> {
     admin_endpoints_enabled()?;
     ensure_admin_native_mint_allowed()?;
-    
+
     if request_prefers_html(&headers) {
         return Err(bad_request(anyhow::anyhow!(
             "HTML requests are not supported for this endpoint"
@@ -1846,7 +2240,7 @@ async fn post_admin_dex_swap_execute(
     Json(request): Json<AdminDexSwapExecuteRequest>,
 ) -> Result<impl IntoResponse, (StatusCode, Json<ApiError>)> {
     admin_endpoints_enabled()?;
-    
+
     if request_prefers_html(&headers) {
         return Err(bad_request(anyhow::anyhow!(
             "HTML requests are not supported for this endpoint"
@@ -1869,16 +2263,11 @@ async fn post_admin_dex_swap_execute(
         let state = context.state.read().await;
         state.chain_id.clone()
     };
-    let auth_wallet = verify_signed_action_authorization(
-        "dex_swap_admin",
-        &request.auth,
-        &chain_id,
-    )
-    .map_err(|error| unauthorized(error.to_string()))?;
+    let auth_wallet =
+        verify_signed_action_authorization("dex_swap_admin", &request.auth, &chain_id)
+            .map_err(|error| unauthorized(error.to_string()))?;
     if request.trader.trim().to_uppercase() != auth_wallet {
-        return Err(unauthorized(
-            "action wallet must match trader".to_owned(),
-        ));
+        return Err(unauthorized("action wallet must match trader".to_owned()));
     }
 
     let mut state = context.state.write().await;
@@ -1927,11 +2316,14 @@ fn admin_endpoints_enabled() -> Result<(), (StatusCode, Json<ApiError>)> {
             normalized == "1" || normalized == "true" || normalized == "yes" || normalized == "on"
         })
         .unwrap_or(false);
-    
+
     if !enabled {
-        return Err((StatusCode::FORBIDDEN, Json(ApiError {
-            error: "Admin endpoints are disabled in production".to_owned(),
-        })));
+        return Err((
+            StatusCode::FORBIDDEN,
+            Json(ApiError {
+                error: "Admin endpoints are disabled in production".to_owned(),
+            }),
+        ));
     }
     Ok(())
 }
@@ -1940,10 +2332,7 @@ fn ensure_admin_native_mint_allowed() -> Result<(), (StatusCode, Json<ApiError>)
     let enabled = std::env::var("ANET_ALLOW_ADMIN_NATIVE_MINT")
         .map(|value| {
             let normalized = value.trim().to_ascii_lowercase();
-            normalized == "1"
-                || normalized == "true"
-                || normalized == "yes"
-                || normalized == "on"
+            normalized == "1" || normalized == "true" || normalized == "yes" || normalized == "on"
         })
         .unwrap_or(false);
 
@@ -1979,12 +2368,9 @@ async fn post_dex_create_pool(
         let state = context.state.read().await;
         state.chain_id.clone()
     };
-    let auth_wallet = verify_signed_action_authorization(
-        "dex_create_pool",
-        &request.auth,
-        &chain_id,
-    )
-    .map_err(|error| unauthorized(error.to_string()))?;
+    let auth_wallet =
+        verify_signed_action_authorization("dex_create_pool", &request.auth, &chain_id)
+            .map_err(|error| unauthorized(error.to_string()))?;
     if request.provider.trim().to_uppercase() != auth_wallet {
         return Err(unauthorized(
             "action wallet must match provider wallet".to_owned(),
@@ -2024,12 +2410,8 @@ async fn post_dex_wrap(
         let state = context.state.read().await;
         state.chain_id.clone()
     };
-    let auth_wallet = verify_signed_action_authorization(
-        "dex_wrap",
-        &request.auth,
-        &chain_id,
-    )
-    .map_err(|error| unauthorized(error.to_string()))?;
+    let auth_wallet = verify_signed_action_authorization("dex_wrap", &request.auth, &chain_id)
+        .map_err(|error| unauthorized(error.to_string()))?;
     if request.wallet.trim().to_uppercase() != auth_wallet {
         return Err(unauthorized(
             "action wallet must match request wallet".to_owned(),
@@ -2078,12 +2460,8 @@ async fn post_dex_unwrap(
         let state = context.state.read().await;
         state.chain_id.clone()
     };
-    let auth_wallet = verify_signed_action_authorization(
-        "dex_unwrap",
-        &request.auth,
-        &chain_id,
-    )
-    .map_err(|error| unauthorized(error.to_string()))?;
+    let auth_wallet = verify_signed_action_authorization("dex_unwrap", &request.auth, &chain_id)
+        .map_err(|error| unauthorized(error.to_string()))?;
     if request.wallet.trim().to_uppercase() != auth_wallet {
         return Err(unauthorized(
             "action wallet must match request wallet".to_owned(),
@@ -2133,12 +2511,9 @@ async fn post_dex_add_liquidity(
         let state = context.state.read().await;
         state.chain_id.clone()
     };
-    let auth_wallet = verify_signed_action_authorization(
-        "dex_add_liquidity",
-        &request.auth,
-        &chain_id,
-    )
-    .map_err(|error| unauthorized(error.to_string()))?;
+    let auth_wallet =
+        verify_signed_action_authorization("dex_add_liquidity", &request.auth, &chain_id)
+            .map_err(|error| unauthorized(error.to_string()))?;
     if request.provider.trim().to_uppercase() != auth_wallet {
         return Err(unauthorized(
             "action wallet must match provider wallet".to_owned(),
@@ -2193,12 +2568,8 @@ async fn post_dex_swap_execute(
         let state = context.state.read().await;
         state.chain_id.clone()
     };
-    let auth_wallet = verify_signed_action_authorization(
-        "dex_swap",
-        &request.auth,
-        &chain_id,
-    )
-    .map_err(|error| unauthorized(error.to_string()))?;
+    let auth_wallet = verify_signed_action_authorization("dex_swap", &request.auth, &chain_id)
+        .map_err(|error| unauthorized(error.to_string()))?;
     if request.trader.trim().to_uppercase() != auth_wallet {
         return Err(unauthorized(
             "action wallet must match trader wallet".to_owned(),
@@ -2389,7 +2760,13 @@ async fn post_pi_settlement(
 
     let mut state = context.state.write().await;
     state
-        .record_pi_settlement(pi_payment_id, pi_txid, pi_amount, &from_address, &to_address)
+        .record_pi_settlement(
+            pi_payment_id,
+            pi_txid,
+            pi_amount,
+            &from_address,
+            &to_address,
+        )
         .map_err(bad_request)?;
 
     // Get current block height (will increment when block is created)
@@ -2398,9 +2775,8 @@ async fn post_pi_settlement(
     drop(state); // Release lock before making external call
 
     // Notify Pi backend asynchronously (fire-and-forget to not block response)
-    let pi_backend_url = std::env::var("PI_BACKEND_URL").unwrap_or_else(|_| {
-        "https://pi-backend-q2ye.onrender.com".to_owned()
-    });
+    let pi_backend_url = std::env::var("PI_BACKEND_URL")
+        .unwrap_or_else(|_| "https://pi-backend-q2ye.onrender.com".to_owned());
     let pi_payment_id_clone = pi_payment_id.to_string();
     let pi_txid_clone = pi_txid.to_string();
     let pi_amount_clone = pi_amount.to_string();
@@ -4621,9 +4997,7 @@ fn normalize_app_activity_source(source: &str) -> Option<&'static str> {
     }
 }
 
-fn normalize_app_activity_action(
-    action: &str,
-) -> Result<String, (StatusCode, Json<ApiError>)> {
+fn normalize_app_activity_action(action: &str) -> Result<String, (StatusCode, Json<ApiError>)> {
     let normalized = action.trim().to_ascii_lowercase();
     if normalized.is_empty() || normalized.len() > 64 {
         return Err(bad_request(anyhow::anyhow!(

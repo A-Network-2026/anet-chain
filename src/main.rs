@@ -346,10 +346,7 @@ fn is_truthy_env(key: &str) -> bool {
     std::env::var(key)
         .map(|value| {
             let normalized = value.trim().to_ascii_lowercase();
-            normalized == "1"
-                || normalized == "true"
-                || normalized == "yes"
-                || normalized == "on"
+            normalized == "1" || normalized == "true" || normalized == "yes" || normalized == "on"
         })
         .unwrap_or(false)
 }
