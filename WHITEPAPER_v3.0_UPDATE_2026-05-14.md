@@ -11,7 +11,7 @@
 
 A-Network has successfully completed its Phase 5 release and entered **Satoshi Hardening Mode** (14-day reliability sprint). All systems are operational:
 
-- ✅ **Layer 1 Blockchain**: ANET mainnet live with DEX, token standards, and settlement engine
+- ✅ **Layer 1 Blockchain**: ANTS Mainnet live with DEX, token standards, and settlement engine
 - ✅ **Web2 Backend**: Ant Work mining, session validation, and settlement queue operational
 - ✅ **Mobile App**: Flutter-based with AI support, NFT profiles, and Wallet integration
 - ✅ **Web3 Integration**: DEX trading, wallet migration, and cross-chain support
@@ -37,7 +37,7 @@ A-Network has successfully completed its Phase 5 release and entered **Satoshi H
                   │
 ┌─────────────────▼───────────────────────────────────┐
 │ Layer 1 Blockchain (Rust)                            │
-│ - ANET Mainnet · TPoW Consensus              │
+│ - ANTS Mainnet · TPoW Consensus              │
 │ - DEX Pools · ANRC-20 Tokens · Activity Events       │
 │ - Web2→L1 Settlement Engine · Explorer               │
 └─────────────────┬───────────────────────────────────┘
@@ -447,7 +447,7 @@ A-Network has successfully completed its Phase 5 release and entered **Satoshi H
 - Mobile app v1.0.19 release
 
 ### v2.0 (March 2026)
-- Layer 1 mainnet activation
+- ANTS Mainnet activation
 - Genesis block from Web2 ledger
 - Settlement engine goes live
 

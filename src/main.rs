@@ -20,7 +20,7 @@ use tokio::time::{self, Duration};
 #[command(
     author,
     version,
-    about = "ANET Layer 1 Mainnet node with Genesis Activation"
+    about = "ANTS Mainnet node with Genesis Activation"
 )]
 struct Cli {
     #[arg(long)]
