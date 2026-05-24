@@ -37,7 +37,7 @@ A-Network has successfully completed its Phase 5 release and entered **Satoshi H
                   │
 ┌─────────────────▼───────────────────────────────────┐
 │ Layer 1 Blockchain (Rust)                            │
-│ - ANET Private Mainnet · TPoW Consensus              │
+│ - ANET Mainnet · TPoW Consensus              │
 │ - DEX Pools · ANRC-20 Tokens · Activity Events       │
 │ - Web2→L1 Settlement Engine · Explorer               │
 └─────────────────┬───────────────────────────────────┘

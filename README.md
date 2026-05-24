@@ -1,4 +1,4 @@
-# ANET Layer 1 Private Mainnet
+# ANET Layer 1 Mainnet
 
 Rust-based ANET Layer 1 private-mainnet node for A-Network. It performs Genesis Activation from the Web2 Ant Ledger into `config/genesis.json`, keeps ledger accounting in ANTS, displays balances in ANET, runs a fee-only Time-Based Proof-of-Work (TPoW) chain on fast transfer epochs, and can continuously settle newly mined Web2 ANTS into the running network.
 
@@ -6,7 +6,7 @@ Rust-based ANET Layer 1 private-mainnet node for A-Network. It performs Genesis 
 
 - `1 completed session = 4,882,812 ANTS`
 - `100,000,000 ANTS = 1 ANET`
-- No new ANET minting exists on this private mainnet
+- No new ANET minting exists on this Mainnet
 - The Ant Ledger becomes the chain at Genesis Activation
 - Web2 miners still complete 6-hour proof-of-time sessions in the backend
 - Layer 1 transfer blocks can run independently at a much faster cadence
@@ -251,7 +251,7 @@ Example transaction payload:
 }
 ```
 
-This private mainnet now uses signed payload validation and nonce-based replay protection for production transaction authorization.
+This Mainnet now uses signed payload validation and nonce-based replay protection for production transaction authorization.
 
 ## Migration notes: sender_seed -> signed payloads
 

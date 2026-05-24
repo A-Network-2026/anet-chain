@@ -5767,7 +5767,7 @@ fn layout(title: &str, body: &str) -> String {
             <div class=\"sidebar-section\">
                 <p class=\"sidebar-label\">Overview</p>
                 <div class=\"sidebar-note\">
-                    <strong>ANET Layer 1 Private Mainnet</strong>
+                    <strong>ANET Layer 1 Mainnet</strong>
                     This explorer tracks the private-mainnet Ant Ledger in real time, including worker balances, block formation, validator readiness, and ANT-denominated transaction fees.
                 </div>
             </div>
