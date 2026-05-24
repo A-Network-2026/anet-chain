@@ -5113,6 +5113,17 @@ fn explorer_db_timeout() -> Duration {
         .unwrap_or_else(|| Duration::from_millis(1500))
 }
 
+/// Floor of 8000 ms for explorer detail-page loaders (per-colony /
+/// per-territory room profiles). These queries are heavier than the
+/// generic list queries the 1.5 s default was sized for; without a floor
+/// a misconfigured `ANET_EXPLORER_DB_TIMEOUT_MS` (e.g. 1500) causes
+/// /explorer/colonies/<slug> to return 503
+/// "failed to load room profiles for colony <name>".
+/// Mirrors the same pattern already used by `explorer_dashboard_db_timeout`.
+fn explorer_detail_db_timeout() -> Duration {
+    explorer_db_timeout().max(Duration::from_millis(8000))
+}
+
 fn explorer_dashboard_db_timeout() -> Duration {
     std::env::var("ANET_EXPLORER_DASHBOARD_DB_TIMEOUT_MS")
         .ok()
@@ -5355,7 +5366,7 @@ async fn load_territory_room_profiles_fast(
         return Ok(cached);
     }
 
-    let timeout_window = explorer_db_timeout();
+    let timeout_window = explorer_detail_db_timeout();
     let client = timeout(timeout_window, db::connect())
         .await
         .map_err(|_| {
@@ -5393,7 +5404,7 @@ async fn load_colony_room_profiles_fast(
         return Ok(cached);
     }
 
-    let timeout_window = explorer_db_timeout();
+    let timeout_window = explorer_detail_db_timeout();
     let client = timeout(timeout_window, db::connect())
         .await
         .map_err(|_| {
