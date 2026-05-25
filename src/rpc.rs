@@ -27,7 +27,7 @@ use tower_http::{
 };
 
 use crate::{
-    db,
+    bridge_vault, db,
     dex::DexLiquidityResult,
     state::{self, AccountView, SharedState},
     token::Anrc20TokenView,
@@ -682,6 +682,9 @@ pub async fn run_server(state: SharedState, bind_addr: SocketAddr) -> Result<()>
             post(post_bridge_burn_released),
         )
         .route("/bridge/burns/:id/failed", post(post_bridge_burn_failed))
+        .route("/bridge/burns/:id/digest", get(get_bridge_burn_digest))
+        .route("/bridge/burns/:id/sigs", post(post_bridge_burn_sig))
+        .route("/bridge/burns/:id/sigs", get(get_bridge_burn_sigs))
         .route(
             "/admin/dex/pools/add-liquidity",
             post(post_admin_dex_add_liquidity),
@@ -2072,12 +2075,22 @@ async fn post_bridge_burn(
     // If this insert fails after the in-memory debit, we'd have an
     // inconsistency. To recover we re-credit the user and surface the
     // error.
+    // Canonical EIP-712 deadline for the BSC-side release. All vault signers
+    // must sign over this exact value so their sigs hash identically.
+    let deadline_secs: i64 = std::env::var("BRIDGE_DEADLINE_SECS")
+        .ok()
+        .and_then(|v| v.trim().parse::<i64>().ok())
+        .filter(|v| *v > 0 && *v <= 30 * 24 * 3600)
+        .unwrap_or(86_400);
+    let release_deadline = chrono::Utc::now().timestamp().saturating_add(deadline_secs);
+
     let row = match db::insert_bridge_burn(
         chain_db.as_ref(),
         &sender_claim,
         &bsc_recipient,
         request.amount_ants,
         &token_symbol,
+        release_deadline,
     )
     .await
     {
@@ -2252,6 +2265,234 @@ async fn post_bridge_burn_failed(
             "burn {id} not found or no longer pending"
         ))),
     }
+}
+
+// ── Decentralized BSC release: out-of-band signature aggregation ───────────
+//
+// The vault's `releaseBurn(...)` on BSC requires M-of-N EIP-712 signatures
+// over a `Release` struct. To avoid concentrating any private key on the
+// L1 node or the relayer, each signer runs their own signing daemon, signs
+// the digest locally, and POSTs the signature here. Anyone can read the
+// collected sigs and submit `releaseBurn` on BSC.
+//
+//   GET  /bridge/burns/:id/digest  → metadata + EIP-712 digest (hex)
+//   POST /bridge/burns/:id/sigs    → submit one signer's signature
+//   GET  /bridge/burns/:id/sigs    → list collected sigs (relayer reads)
+
+#[derive(Debug, serde::Serialize)]
+struct BridgeBurnDigestResponse {
+    burn_id: i64,
+    l1_sender: String,
+    bsc_recipient: String,
+    /// Amount in wei (1e18-scaled), 0x-prefixed lowercase hex of a uint256.
+    amount_wei_hex: String,
+    /// Same value as decimal string for convenience.
+    amount_wei_decimal: String,
+    /// Canonical EIP-712 deadline. All signers MUST use this exact value.
+    deadline: i64,
+    /// 0x-prefixed lowercase 32-byte digest the signer should sign.
+    digest: String,
+    /// Allowed signer set (for the signer daemon to refuse to sign if its
+    /// address is not in the set).
+    signers: Vec<String>,
+    threshold: u32,
+    /// Vault contract address (0x-prefixed lowercase).
+    vault_address: String,
+    chain_id: u64,
+    status: String,
+}
+
+#[derive(Debug, serde::Deserialize)]
+struct BridgeBurnSigRequest {
+    /// 0x-prefixed lowercase BSC address that produced `signature`.
+    signer: String,
+    /// 0x-prefixed 65-byte signature (r ‖ s ‖ v) hex.
+    signature: String,
+}
+
+/// Helper: read vault config from env, returning a 503 if unconfigured.
+fn require_vault_cfg() -> Result<bridge_vault::VaultConfig, (StatusCode, Json<ApiError>)> {
+    match bridge_vault::VaultConfig::from_env() {
+        Ok(Some(cfg)) => Ok(cfg),
+        Ok(None) => Err(service_unavailable(
+            "bridge vault config not set (BRIDGE_VAULT_ADDRESS missing)",
+        )),
+        Err(e) => Err(service_unavailable(format!(
+            "bridge vault config invalid: {e}"
+        ))),
+    }
+}
+
+/// Compute the EIP-712 digest a vault signer must sign for the given burn.
+/// Returns metadata + digest. Public read (no auth).
+async fn get_bridge_burn_digest(
+    AxumState(context): AxumState<RpcContext>,
+    Path(id): Path<i64>,
+) -> Result<Json<BridgeBurnDigestResponse>, (StatusCode, Json<ApiError>)> {
+    bridge_burn_enabled()?;
+    let cfg = require_vault_cfg()?;
+
+    let chain_db = {
+        let state = context.state.read().await;
+        state.chain_db.clone()
+    };
+    let row = db::get_bridge_burn(chain_db.as_ref(), id)
+        .await
+        .map_err(service_unavailable)?
+        .ok_or_else(|| not_found(format!("burn {id} not found")))?;
+
+    if row.status != "pending" {
+        return Err(bad_request(format!(
+            "burn {id} status is '{}', signatures not collectable",
+            row.status
+        )));
+    }
+    let deadline = row
+        .release_deadline
+        .ok_or_else(|| service_unavailable("burn has no release_deadline (pre-migration row)"))?;
+
+    let burn_id_u64 = u64::try_from(row.burn_id).map_err(|_| bad_request("burn_id negative"))?;
+    let deadline_u64 = u64::try_from(deadline).map_err(|_| bad_request("deadline negative"))?;
+    let ants_u64 = u64::try_from(row.ants).map_err(|_| bad_request("ants negative"))?;
+
+    let recipient = bridge_vault::parse_bsc_recipient(&row.bsc_recipient)
+        .ok_or_else(|| service_unavailable("burn has invalid bsc_recipient"))?;
+    let amount_wei = bridge_vault::ants_to_wei_be(ants_u64);
+
+    let digest = bridge_vault::release_digest(
+        &cfg,
+        burn_id_u64,
+        &row.l1_sender,
+        &recipient,
+        &amount_wei,
+        deadline_u64,
+    );
+
+    // Strip leading zeros for decimal display.
+    let amount_wei_decimal = {
+        let last16 = &amount_wei[16..];
+        u128::from_be_bytes(last16.try_into().unwrap()).to_string()
+    };
+
+    Ok(Json(BridgeBurnDigestResponse {
+        burn_id: row.burn_id,
+        l1_sender: row.l1_sender,
+        bsc_recipient: row.bsc_recipient,
+        amount_wei_hex: format!("0x{}", hex::encode(amount_wei)),
+        amount_wei_decimal,
+        deadline,
+        digest: format!("0x{}", hex::encode(digest)),
+        signers: cfg.signers.clone(),
+        threshold: cfg.threshold,
+        vault_address: format!("0x{}", hex::encode(cfg.vault_address)),
+        chain_id: cfg.chain_id,
+        status: row.status,
+    }))
+}
+
+/// Submit one signer's EIP-712 signature for the given burn. The handler
+/// independently recomputes the digest from the stored burn row, recovers
+/// the signer address via ecrecover, and verifies it matches both the
+/// `signer` field in the body AND the configured signer set. Idempotent:
+/// posting the same (burn_id, signer) twice overwrites the sig.
+async fn post_bridge_burn_sig(
+    AxumState(context): AxumState<RpcContext>,
+    Path(id): Path<i64>,
+    Json(request): Json<BridgeBurnSigRequest>,
+) -> Result<Json<db::BridgeBurnSignatureRow>, (StatusCode, Json<ApiError>)> {
+    bridge_burn_enabled()?;
+    let cfg = require_vault_cfg()?;
+
+    let claimed_signer = request.signer.trim().to_lowercase();
+    if !claimed_signer.starts_with("0x") || claimed_signer.len() != 42 {
+        return Err(bad_request("signer must be a 0x-prefixed BSC address"));
+    }
+    if !cfg.signers.iter().any(|s| s == &claimed_signer) {
+        return Err(unauthorized(format!(
+            "{claimed_signer} is not in the vault signer set"
+        )));
+    }
+
+    let sig_hex = request.signature.trim();
+    let sig_hex = sig_hex.strip_prefix("0x").unwrap_or(sig_hex);
+    let sig_bytes = hex::decode(sig_hex)
+        .map_err(|e| bad_request(format!("signature is not valid hex: {e}")))?;
+
+    let chain_db = {
+        let state = context.state.read().await;
+        state.chain_db.clone()
+    };
+    let row = db::get_bridge_burn(chain_db.as_ref(), id)
+        .await
+        .map_err(service_unavailable)?
+        .ok_or_else(|| not_found(format!("burn {id} not found")))?;
+    if row.status != "pending" {
+        return Err(bad_request(format!(
+            "burn {id} status is '{}'; signatures rejected",
+            row.status
+        )));
+    }
+    let deadline = row
+        .release_deadline
+        .ok_or_else(|| service_unavailable("burn has no release_deadline (pre-migration row)"))?;
+    let burn_id_u64 = u64::try_from(row.burn_id).map_err(|_| bad_request("burn_id negative"))?;
+    let deadline_u64 = u64::try_from(deadline).map_err(|_| bad_request("deadline negative"))?;
+    let ants_u64 = u64::try_from(row.ants).map_err(|_| bad_request("ants negative"))?;
+    if deadline < chrono::Utc::now().timestamp() {
+        return Err(bad_request("release deadline has expired"));
+    }
+
+    let recipient = bridge_vault::parse_bsc_recipient(&row.bsc_recipient)
+        .ok_or_else(|| service_unavailable("burn has invalid bsc_recipient"))?;
+    let amount_wei = bridge_vault::ants_to_wei_be(ants_u64);
+    let digest = bridge_vault::release_digest(
+        &cfg,
+        burn_id_u64,
+        &row.l1_sender,
+        &recipient,
+        &amount_wei,
+        deadline_u64,
+    );
+
+    let recovered = bridge_vault::recover_signer(&digest, &sig_bytes)
+        .map_err(|e| bad_request(format!("ecrecover failed: {e}")))?;
+    if recovered != claimed_signer {
+        return Err(unauthorized(format!(
+            "recovered signer {recovered} does not match claimed {claimed_signer}"
+        )));
+    }
+
+    let saved = db::insert_bridge_burn_signature(
+        chain_db.as_ref(),
+        id,
+        &claimed_signer,
+        &format!("0x{}", hex::encode(&sig_bytes)),
+    )
+    .await
+    .map_err(service_unavailable)?;
+    tracing::info!(
+        burn_id = id,
+        signer = %claimed_signer,
+        "bridge vault signature accepted"
+    );
+    Ok(Json(saved))
+}
+
+/// List collected signatures for a burn. Public read (the relayer or
+/// anyone uses this to assemble the M-of-N bundle for releaseBurn()).
+async fn get_bridge_burn_sigs(
+    AxumState(context): AxumState<RpcContext>,
+    Path(id): Path<i64>,
+) -> Result<Json<Vec<db::BridgeBurnSignatureRow>>, (StatusCode, Json<ApiError>)> {
+    bridge_burn_enabled()?;
+    let chain_db = {
+        let state = context.state.read().await;
+        state.chain_db.clone()
+    };
+    let rows = db::list_bridge_burn_signatures(chain_db.as_ref(), id)
+        .await
+        .map_err(service_unavailable)?;
+    Ok(Json(rows))
 }
 
 async fn post_admin_dex_add_liquidity(

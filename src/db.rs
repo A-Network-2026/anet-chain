@@ -1024,6 +1024,29 @@ pub async fn ensure_blockchain_tables(client: &Client) -> Result<()> {
                 ON bridge_burns (status, burn_id);
             CREATE INDEX IF NOT EXISTS bridge_burns_sender_idx
                 ON bridge_burns (l1_sender, burn_id);
+
+            -- Canonical EIP-712 deadline for the wANET release, computed at
+            -- burn-insert time as created_at_unix + BRIDGE_DEADLINE_SECS.
+            -- All signers must sign with this exact deadline so their
+            -- sigs hash identically and combine on-chain.
+            ALTER TABLE bridge_burns
+                ADD COLUMN IF NOT EXISTS release_deadline BIGINT;
+
+            -- Decentralized signature collection for AnetBridgeVault
+            -- releases. Each row is one signer's EIP-712 signature over
+            -- the canonical Release struct for a given burn.
+            -- The relayer (or anyone) reads M sigs and submits releaseBurn
+            -- on BSC. L1 has no signing power and never sees a private key.
+            CREATE TABLE IF NOT EXISTS bridge_burn_signatures (
+                burn_id     BIGINT      NOT NULL REFERENCES bridge_burns(burn_id),
+                signer      TEXT        NOT NULL,
+                signature   TEXT        NOT NULL,
+                created_at  TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+                PRIMARY KEY (burn_id, signer)
+            );
+
+            CREATE INDEX IF NOT EXISTS bridge_burn_signatures_burn_idx
+                ON bridge_burn_signatures (burn_id);
             "#,
         )
         .await
@@ -1046,6 +1069,11 @@ pub struct BridgeBurnRow {
     pub error: Option<String>,
     pub created_at: String,
     pub released_at: Option<String>,
+    /// EIP-712 deadline (unix seconds) that every vault signer must use
+    /// when signing the Release struct for this burn. Set once at insert.
+    /// Optional for backward compatibility with rows inserted pre-migration.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub release_deadline: Option<i64>,
 }
 
 fn row_to_bridge_burn(row: &tokio_postgres::Row) -> BridgeBurnRow {
@@ -1062,6 +1090,7 @@ fn row_to_bridge_burn(row: &tokio_postgres::Row) -> BridgeBurnRow {
         released_at: row
             .get::<_, Option<DateTime<Utc>>>(9)
             .map(|t| t.to_rfc3339()),
+        release_deadline: row.get::<_, Option<i64>>(10),
     }
 }
 
@@ -1071,18 +1100,19 @@ pub async fn insert_bridge_burn(
     bsc_recipient: &str,
     ants: u64,
     token_symbol: &str,
+    release_deadline_unix: i64,
 ) -> Result<BridgeBurnRow> {
     let ants_i64 =
         i64::try_from(ants).with_context(|| format!("burn amount {ants} does not fit BIGINT"))?;
     let row = client
         .query_one(
             r#"
-            INSERT INTO bridge_burns (l1_sender, bsc_recipient, ants, token_symbol)
-            VALUES ($1, $2, $3, $4)
+            INSERT INTO bridge_burns (l1_sender, bsc_recipient, ants, token_symbol, release_deadline)
+            VALUES ($1, $2, $3, $4, $5)
             RETURNING burn_id, l1_sender, bsc_recipient, ants, token_symbol,
-                      status, bsc_tx_hash, error, created_at, released_at
+                      status, bsc_tx_hash, error, created_at, released_at, release_deadline
             "#,
-            &[&l1_sender, &bsc_recipient, &ants_i64, &token_symbol],
+            &[&l1_sender, &bsc_recipient, &ants_i64, &token_symbol, &release_deadline_unix],
         )
         .await
         .context("failed to insert bridge_burns row")?;
@@ -1098,7 +1128,7 @@ pub async fn list_pending_bridge_burns(
         .query(
             r#"
             SELECT burn_id, l1_sender, bsc_recipient, ants, token_symbol,
-                   status, bsc_tx_hash, error, created_at, released_at
+                   status, bsc_tx_hash, error, created_at, released_at, release_deadline
             FROM bridge_burns
             WHERE burn_id > $1 AND status = 'pending'
             ORDER BY burn_id ASC
@@ -1116,7 +1146,7 @@ pub async fn get_bridge_burn(client: &Client, burn_id: i64) -> Result<Option<Bri
         .query_opt(
             r#"
             SELECT burn_id, l1_sender, bsc_recipient, ants, token_symbol,
-                   status, bsc_tx_hash, error, created_at, released_at
+                   status, bsc_tx_hash, error, created_at, released_at, release_deadline
             FROM bridge_burns
             WHERE burn_id = $1
             "#,
@@ -1136,7 +1166,7 @@ pub async fn list_bridge_burns_for_sender(
         .query(
             r#"
             SELECT burn_id, l1_sender, bsc_recipient, ants, token_symbol,
-                   status, bsc_tx_hash, error, created_at, released_at
+                   status, bsc_tx_hash, error, created_at, released_at, release_deadline
             FROM bridge_burns
             WHERE l1_sender = $1
             ORDER BY burn_id DESC
@@ -1164,7 +1194,7 @@ pub async fn mark_bridge_burn_released(
                 error = NULL
             WHERE burn_id = $1 AND status = 'pending'
             RETURNING burn_id, l1_sender, bsc_recipient, ants, token_symbol,
-                      status, bsc_tx_hash, error, created_at, released_at
+                      status, bsc_tx_hash, error, created_at, released_at, release_deadline
             "#,
             &[&burn_id, &bsc_tx_hash],
         )
@@ -1186,13 +1216,86 @@ pub async fn mark_bridge_burn_failed(
                 error = $2
             WHERE burn_id = $1 AND status = 'pending'
             RETURNING burn_id, l1_sender, bsc_recipient, ants, token_symbol,
-                      status, bsc_tx_hash, error, created_at, released_at
+                      status, bsc_tx_hash, error, created_at, released_at, release_deadline
             "#,
             &[&burn_id, &error_msg],
         )
         .await
         .context("failed to mark bridge_burn failed")?;
     Ok(row.map(|r| row_to_bridge_burn(&r)))
+}
+
+// ── Decentralized signature collection for AnetBridgeVault ─────────────────
+//
+// Each vault signer (identified by a BSC address that appears in the vault's
+// on-chain signer set) submits an EIP-712 signature over the canonical
+// Release struct for a pending burn. The L1 chain stores these sigs but does
+// NOT hold any private keys and cannot itself sign. Once ≥ threshold sigs
+// are collected, the relayer (or anyone) reads them via GET /bridge/burns/:id/sigs
+// and submits releaseBurn() on BSC.
+//
+// Invariants enforced at the rpc layer (NOT here) before insert:
+//   1. ecrecover(signature, digest) ∈ configured signer set
+//   2. burn_id exists and is still 'pending'
+//   3. signer is the same as the recovered address (case-insensitive)
+
+#[derive(Debug, Clone, Serialize)]
+pub struct BridgeBurnSignatureRow {
+    pub burn_id: i64,
+    pub signer: String,
+    pub signature: String,
+    pub created_at: String,
+}
+
+fn row_to_bridge_sig(row: &tokio_postgres::Row) -> BridgeBurnSignatureRow {
+    BridgeBurnSignatureRow {
+        burn_id: row.get::<_, i64>(0),
+        signer: row.get::<_, String>(1),
+        signature: row.get::<_, String>(2),
+        created_at: row.get::<_, DateTime<Utc>>(3).to_rfc3339(),
+    }
+}
+
+pub async fn insert_bridge_burn_signature(
+    client: &Client,
+    burn_id: i64,
+    signer: &str,
+    signature: &str,
+) -> Result<BridgeBurnSignatureRow> {
+    let row = client
+        .query_one(
+            r#"
+            INSERT INTO bridge_burn_signatures (burn_id, signer, signature)
+            VALUES ($1, $2, $3)
+            ON CONFLICT (burn_id, signer) DO UPDATE
+                SET signature  = EXCLUDED.signature,
+                    created_at = NOW()
+            RETURNING burn_id, signer, signature, created_at
+            "#,
+            &[&burn_id, &signer, &signature],
+        )
+        .await
+        .context("failed to insert bridge_burn_signatures row")?;
+    Ok(row_to_bridge_sig(&row))
+}
+
+pub async fn list_bridge_burn_signatures(
+    client: &Client,
+    burn_id: i64,
+) -> Result<Vec<BridgeBurnSignatureRow>> {
+    let rows = client
+        .query(
+            r#"
+            SELECT burn_id, signer, signature, created_at
+            FROM bridge_burn_signatures
+            WHERE burn_id = $1
+            ORDER BY signer ASC
+            "#,
+            &[&burn_id],
+        )
+        .await
+        .context("failed to query bridge_burn_signatures")?;
+    Ok(rows.iter().map(row_to_bridge_sig).collect())
 }
 
 pub async fn record_validator_heartbeat_nonce(

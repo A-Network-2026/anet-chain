@@ -1,5 +1,6 @@
 mod activation;
 mod block;
+mod bridge_vault;
 mod consensus;
 mod db;
 mod dex;
