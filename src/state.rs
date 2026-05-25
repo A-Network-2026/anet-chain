@@ -717,6 +717,95 @@ impl NodeState {
         Ok(new_balance)
     }
 
+    /// One-shot legacy-derivation → secp-derivation wallet migration.
+    /// Moves ALL balance (ants + activated + total_activated + sessions +
+    /// asset balances) from `legacy` to `secp`, atomically. Used after the
+    /// caller has proven, via the dual-derivation reveal in
+    /// `/wallet/migrate-legacy/reveal`, that the same private key controls
+    /// both addresses. After migration the legacy address is left at zero
+    /// and effectively retired; future deposits to it (e.g. delayed mining
+    /// rewards) can be claimed by running migrate-legacy again.
+    pub fn migrate_legacy_to_secp(
+        &mut self,
+        legacy: &str,
+        secp: &str,
+    ) -> Result<(u64, u64, u64)> {
+        let legacy_norm = legacy.trim().to_uppercase();
+        let secp_norm = secp.trim().to_uppercase();
+        if legacy_norm == secp_norm {
+            return Err(anyhow!("legacy and secp addresses must differ"));
+        }
+        let (
+            ants_moved,
+            activated_moved,
+            total_activated_moved,
+            sessions_moved,
+            assets_moved,
+        ) = {
+            let legacy_acct = self
+                .accounts
+                .get_mut(&legacy_norm)
+                .ok_or_else(|| anyhow!("legacy account not found"))?;
+            let ants = legacy_acct.ants_balance;
+            let activated = legacy_acct.activated_ants;
+            let total_activated = legacy_acct.total_activated_ants;
+            let sessions = legacy_acct.sessions;
+            let assets: Vec<(String, u64)> = legacy_acct
+                .asset_balances
+                .iter()
+                .map(|(k, v)| (k.clone(), *v))
+                .collect();
+            legacy_acct.ants_balance = 0;
+            legacy_acct.activated_ants = 0;
+            // Preserve historical total_activated on legacy (auditing) but zero
+            // the live counters. Sessions are migrated (transferred), not
+            // duplicated, so we zero them here.
+            legacy_acct.sessions = 0;
+            legacy_acct.asset_balances.clear();
+            (ants, activated, total_activated, sessions, assets)
+        };
+
+        let secp_acct = self
+            .accounts
+            .entry(secp_norm.clone())
+            .or_insert_with(|| AccountState {
+                address: secp_norm.clone(),
+                ants_balance: 0,
+                activated_ants: 0,
+                total_activated_ants: 0,
+                sessions: 0,
+                asset_balances: HashMap::new(),
+            });
+        secp_acct.ants_balance = secp_acct
+            .ants_balance
+            .checked_add(ants_moved)
+            .ok_or_else(|| anyhow!("ANET balance overflowed on secp side"))?;
+        secp_acct.activated_ants = secp_acct
+            .activated_ants
+            .checked_add(activated_moved)
+            .ok_or_else(|| anyhow!("activated_ants overflowed on secp side"))?;
+        secp_acct.total_activated_ants = secp_acct
+            .total_activated_ants
+            .checked_add(total_activated_moved)
+            .ok_or_else(|| anyhow!("total_activated_ants overflowed on secp side"))?;
+        secp_acct.sessions = secp_acct
+            .sessions
+            .checked_add(sessions_moved)
+            .ok_or_else(|| anyhow!("sessions overflowed on secp side"))?;
+        for (sym, amt) in assets_moved {
+            let entry = secp_acct.asset_balances.entry(sym).or_insert(0);
+            *entry = entry
+                .checked_add(amt)
+                .ok_or_else(|| anyhow!("asset balance overflowed on secp side"))?;
+        }
+
+        self.pending_block_event = Some(format!(
+            "WalletMigration: {legacy_norm} -> {secp_norm} ants={ants_moved} sessions={sessions_moved}"
+        ));
+        self.pending_state_commit = true;
+        Ok((ants_moved, sessions_moved, total_activated_moved))
+    }
+
     /// Admin-only genesis bootstrap: creates a wallet with enough sessions to be
     /// eligible, mints the supplied ANET + stablecoin amounts, and opens the
     /// first DEX pool in a single atomic call — no real mined balance required.

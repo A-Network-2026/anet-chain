@@ -686,6 +686,18 @@ pub async fn run_server(state: SharedState, bind_addr: SocketAddr) -> Result<()>
         .route("/bridge/burns/:id/sigs", post(post_bridge_burn_sig))
         .route("/bridge/burns/:id/sigs", get(get_bridge_burn_sigs))
         .route(
+            "/wallet/migrate-legacy/commit",
+            post(post_wallet_migrate_commit),
+        )
+        .route(
+            "/wallet/migrate-legacy/reveal",
+            post(post_wallet_migrate_reveal),
+        )
+        .route(
+            "/wallet/migrate-legacy/:legacy_address",
+            get(get_wallet_migrate_status),
+        )
+        .route(
             "/admin/dex/pools/add-liquidity",
             post(post_admin_dex_add_liquidity),
         )
@@ -2493,6 +2505,326 @@ async fn get_bridge_burn_sigs(
         .await
         .map_err(service_unavailable)?;
     Ok(Json(rows))
+}
+
+// ── Wallet migration: legacy-derivation → secp-derivation ──────────────────
+//
+// Bitcoin-aligned, permissionless sweep that lets a holder of a legacy
+// address (RIPEMD160(SHA256(seed)_hex_string)) migrate their balance to a
+// signing-capable secp address (RIPEMD160(compressed_pubkey)), without any
+// admin involvement. Uses commit-reveal to prevent mempool front-running
+// of the revealed private key.
+//
+// Phase 1 — commit (this endpoint just records the binding):
+//   commit_hash = SHA256( hex_lower(privkey_bytes) || ":" ||
+//                          secp_address_upper      || ":" ||
+//                          nonce_decimal )
+//   Auth: action_v1 signed by the secp privkey, action_type "migrate_commit".
+//
+// Phase 2 — reveal: caller posts privkey_hex + nonce. Server verifies:
+//   1) auth recovers to the same secp_address that was committed,
+//   2) the privkey reproduces commit_hash exactly,
+//   3) RIPEMD160(SHA256(hex_lower(privkey))_hex_lower_bytes) == legacy_address,
+//   4) derive_address_from_public_key(secp_pubkey_of(privkey)) == secp_address,
+//   then atomically moves the legacy balance to secp and records the migration
+//   in the next block as "WalletMigration: <legacy> -> <secp> ants=... sessions=...".
+
+#[derive(Debug, Deserialize)]
+struct WalletMigrateCommitRequest {
+    legacy_address: String,
+    secp_address: String,
+    commit_hash: String,
+    auth: SignedActionAuthorization,
+}
+
+#[derive(Debug, Serialize)]
+struct WalletMigrateCommitResponse {
+    legacy_address: String,
+    secp_address: String,
+    commit_hash: String,
+    status: String,
+    committed_at: String,
+}
+
+#[derive(Debug, Deserialize)]
+struct WalletMigrateRevealRequest {
+    legacy_address: String,
+    secp_address: String,
+    privkey_hex: String,
+    nonce: u64,
+    auth: SignedActionAuthorization,
+}
+
+#[derive(Debug, Serialize)]
+struct WalletMigrateRevealResponse {
+    legacy_address: String,
+    secp_address: String,
+    ants_migrated: u64,
+    sessions_migrated: u64,
+    new_secp_ants_balance: u64,
+    status: String,
+}
+
+fn normalize_anet_addr(s: &str) -> String {
+    s.trim().to_uppercase()
+}
+
+fn migration_enabled() -> Result<(), (StatusCode, Json<ApiError>)> {
+    let enabled = std::env::var("ANET_WALLET_MIGRATION_ENABLED")
+        .ok()
+        .map(|v| v.trim().eq_ignore_ascii_case("true") || v.trim() == "1")
+        .unwrap_or(true);
+    if !enabled {
+        return Err(not_found(
+            "wallet migration endpoint is disabled on this node".to_owned(),
+        ));
+    }
+    Ok(())
+}
+
+async fn post_wallet_migrate_commit(
+    headers: HeaderMap,
+    AxumState(context): AxumState<RpcContext>,
+    Json(request): Json<WalletMigrateCommitRequest>,
+) -> Result<(StatusCode, Json<WalletMigrateCommitResponse>), (StatusCode, Json<ApiError>)> {
+    migration_enabled()?;
+    if request_prefers_html(&headers) {
+        return Err(bad_request(
+            "HTML requests are not supported for this endpoint",
+        ));
+    }
+
+    let legacy = normalize_anet_addr(&request.legacy_address);
+    let secp = normalize_anet_addr(&request.secp_address);
+    let commit_hash = request.commit_hash.trim().to_lowercase();
+
+    if legacy == secp {
+        return Err(bad_request(
+            "legacy_address and secp_address must differ".to_owned(),
+        ));
+    }
+    if !crate::transaction::is_valid_anet_wallet(&legacy)
+        || !crate::transaction::is_valid_anet_wallet(&secp)
+    {
+        return Err(bad_request("invalid ANET address format".to_owned()));
+    }
+    if commit_hash.len() != 64 || !commit_hash.chars().all(|c| c.is_ascii_hexdigit()) {
+        return Err(bad_request(
+            "commit_hash must be 64 lowercase hex chars (SHA-256)".to_owned(),
+        ));
+    }
+
+    let (chain_id, chain_db) = {
+        let state = context.state.read().await;
+        (state.chain_id.clone(), state.chain_db.clone())
+    };
+    let auth_wallet = verify_signed_action_authorization("migrate_commit", &request.auth, &chain_id)
+        .map_err(|e| unauthorized(e.to_string()))?;
+    if auth_wallet != secp {
+        return Err(unauthorized(
+            "auth wallet does not match secp_address".to_owned(),
+        ));
+    }
+
+    // Reject if a migration row already exists for this legacy address.
+    if let Some(existing) = db::get_wallet_migration(chain_db.as_ref(), &legacy)
+        .await
+        .map_err(service_unavailable)?
+    {
+        return Err((
+            StatusCode::CONFLICT,
+            Json(ApiError {
+                error: format!(
+                    "legacy_address already has migration row (status={}, committed_at={})",
+                    existing.status, existing.committed_at
+                ),
+            }),
+        ));
+    }
+
+    let row = db::insert_wallet_migration_commit(chain_db.as_ref(), &legacy, &secp, &commit_hash)
+        .await
+        .map_err(service_unavailable)?;
+
+    tracing::info!(
+        legacy = %legacy,
+        secp = %secp,
+        "wallet migration commit recorded"
+    );
+
+    Ok((
+        StatusCode::OK,
+        Json(WalletMigrateCommitResponse {
+            legacy_address: row.legacy_address,
+            secp_address: row.secp_address,
+            commit_hash: row.commit_hash,
+            status: row.status,
+            committed_at: row.committed_at,
+        }),
+    ))
+}
+
+async fn post_wallet_migrate_reveal(
+    headers: HeaderMap,
+    AxumState(context): AxumState<RpcContext>,
+    Json(request): Json<WalletMigrateRevealRequest>,
+) -> Result<(StatusCode, Json<WalletMigrateRevealResponse>), (StatusCode, Json<ApiError>)> {
+    migration_enabled()?;
+    if request_prefers_html(&headers) {
+        return Err(bad_request(
+            "HTML requests are not supported for this endpoint",
+        ));
+    }
+
+    let legacy = normalize_anet_addr(&request.legacy_address);
+    let secp = normalize_anet_addr(&request.secp_address);
+    let privkey_hex = request
+        .privkey_hex
+        .trim()
+        .trim_start_matches("0x")
+        .to_lowercase();
+    let nonce = request.nonce;
+
+    if privkey_hex.len() != 64 || !privkey_hex.chars().all(|c| c.is_ascii_hexdigit()) {
+        return Err(bad_request(
+            "privkey_hex must be 64 hex chars (32 bytes)".to_owned(),
+        ));
+    }
+    let privkey_bytes_vec = hex::decode(&privkey_hex)
+        .map_err(|e| bad_request(format!("privkey_hex decode failed: {e}")))?;
+    let privkey_bytes: [u8; 32] = privkey_bytes_vec
+        .as_slice()
+        .try_into()
+        .map_err(|_| bad_request("privkey_hex must be exactly 32 bytes".to_owned()))?;
+
+    let (chain_id, chain_db) = {
+        let state = context.state.read().await;
+        (state.chain_id.clone(), state.chain_db.clone())
+    };
+
+    // Auth: must be signed by the secp key being claimed.
+    let auth_wallet = verify_signed_action_authorization("migrate_reveal", &request.auth, &chain_id)
+        .map_err(|e| unauthorized(e.to_string()))?;
+    if auth_wallet != secp {
+        return Err(unauthorized(
+            "auth wallet does not match secp_address".to_owned(),
+        ));
+    }
+
+    // Look up the prior commit.
+    let migration_row = db::get_wallet_migration(chain_db.as_ref(), &legacy)
+        .await
+        .map_err(service_unavailable)?
+        .ok_or_else(|| {
+            bad_request("no prior commit found for this legacy_address".to_owned())
+        })?;
+    if migration_row.status != "committed" {
+        return Err(bad_request(format!(
+            "migration already in status {}",
+            migration_row.status
+        )));
+    }
+    if normalize_anet_addr(&migration_row.secp_address) != secp {
+        return Err(unauthorized(
+            "secp_address does not match committed secp_address (front-run attempt rejected)"
+                .to_owned(),
+        ));
+    }
+
+    // Recompute commit_hash and compare with stored.
+    let preimage = format!("{privkey_hex}:{secp}:{nonce}");
+    let mut sha = Sha256::new();
+    sha.update(preimage.as_bytes());
+    let computed_commit = hex::encode(sha.finalize());
+    if computed_commit != migration_row.commit_hash.to_lowercase() {
+        return Err(unauthorized(
+            "commit hash mismatch: provided privkey/nonce do not match the recorded commitment"
+                .to_owned(),
+        ));
+    }
+
+    // Verify legacy derivation from privkey.
+    let derived_legacy = crate::transaction::derive_legacy_address_from_privkey_bytes(&privkey_bytes);
+    if derived_legacy != legacy {
+        return Err(unauthorized(format!(
+            "privkey does not control legacy_address (derived={derived_legacy})"
+        )));
+    }
+
+    // Verify secp derivation from privkey.
+    let secret = secp256k1::SecretKey::from_slice(&privkey_bytes)
+        .map_err(|e| bad_request(format!("privkey invalid for secp256k1: {e}")))?;
+    let secp_ctx = secp256k1::Secp256k1::new();
+    let pubkey = secp256k1::PublicKey::from_secret_key(&secp_ctx, &secret);
+    let derived_secp = crate::transaction::derive_address_from_public_key(&pubkey);
+    if derived_secp != secp {
+        return Err(unauthorized(format!(
+            "privkey does not control secp_address (derived={derived_secp})"
+        )));
+    }
+
+    // All checks passed — atomic state mutation.
+    let (ants_moved, sessions_moved, _total_activated_moved) = {
+        let mut state = context.state.write().await;
+        state
+            .migrate_legacy_to_secp(&legacy, &secp)
+            .map_err(bad_request)?
+    };
+
+    // Persist completion record.
+    let _completed = db::complete_wallet_migration(
+        chain_db.as_ref(),
+        &legacy,
+        ants_moved,
+        sessions_moved,
+    )
+    .await
+    .map_err(service_unavailable)?;
+
+    let new_secp_balance = {
+        let state = context.state.read().await;
+        state
+            .account_view(&secp)
+            .map(|v| v.ants_balance)
+            .unwrap_or(0)
+    };
+
+    tracing::info!(
+        legacy = %legacy,
+        secp = %secp,
+        ants_moved,
+        sessions_moved,
+        "wallet migration completed"
+    );
+
+    Ok((
+        StatusCode::OK,
+        Json(WalletMigrateRevealResponse {
+            legacy_address: legacy,
+            secp_address: secp,
+            ants_migrated: ants_moved,
+            sessions_migrated: sessions_moved,
+            new_secp_ants_balance: new_secp_balance,
+            status: "revealed".to_owned(),
+        }),
+    ))
+}
+
+async fn get_wallet_migrate_status(
+    AxumState(context): AxumState<RpcContext>,
+    Path(legacy_address): Path<String>,
+) -> Result<Json<db::WalletMigrationRow>, (StatusCode, Json<ApiError>)> {
+    migration_enabled()?;
+    let legacy = normalize_anet_addr(&legacy_address);
+    let chain_db = {
+        let state = context.state.read().await;
+        state.chain_db.clone()
+    };
+    let row = db::get_wallet_migration(chain_db.as_ref(), &legacy)
+        .await
+        .map_err(service_unavailable)?
+        .ok_or_else(|| not_found("no migration record for this address".to_owned()))?;
+    Ok(Json(row))
 }
 
 async fn post_admin_dex_add_liquidity(

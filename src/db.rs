@@ -1047,6 +1047,25 @@ pub async fn ensure_blockchain_tables(client: &Client) -> Result<()> {
 
             CREATE INDEX IF NOT EXISTS bridge_burn_signatures_burn_idx
                 ON bridge_burn_signatures (burn_id);
+
+            -- Permissionless legacy → secp wallet migration. Implements a
+            -- commit-reveal scheme that lets a user sweep an old legacy-
+            -- derivation wallet (RIPEMD160(SHA256(seed)_hex)) into a new
+            -- signing-capable secp-derivation wallet, atomically and
+            -- on-chain, without any admin involvement. Each legacy_address
+            -- can only be migrated once (PRIMARY KEY).
+            CREATE TABLE IF NOT EXISTS wallet_migrations (
+                legacy_address   TEXT        NOT NULL PRIMARY KEY,
+                secp_address     TEXT        NOT NULL,
+                commit_hash      TEXT        NOT NULL,
+                status           TEXT        NOT NULL DEFAULT 'committed',
+                ants_migrated    BIGINT,
+                sessions_migrated BIGINT,
+                committed_at     TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+                revealed_at      TIMESTAMPTZ
+            );
+            CREATE INDEX IF NOT EXISTS wallet_migrations_secp_idx
+                ON wallet_migrations (secp_address);
             "#,
         )
         .await
@@ -1296,6 +1315,104 @@ pub async fn list_bridge_burn_signatures(
         .await
         .context("failed to query bridge_burn_signatures")?;
     Ok(rows.iter().map(row_to_bridge_sig).collect())
+}
+
+// ── Wallet migration helpers (legacy → secp) ───────────────────────────────
+
+#[derive(Debug, Clone, Serialize)]
+pub struct WalletMigrationRow {
+    pub legacy_address: String,
+    pub secp_address: String,
+    pub commit_hash: String,
+    pub status: String,
+    pub ants_migrated: Option<i64>,
+    pub sessions_migrated: Option<i64>,
+    pub committed_at: String,
+    pub revealed_at: Option<String>,
+}
+
+fn row_to_wallet_migration(row: &tokio_postgres::Row) -> WalletMigrationRow {
+    WalletMigrationRow {
+        legacy_address: row.get::<_, String>(0),
+        secp_address: row.get::<_, String>(1),
+        commit_hash: row.get::<_, String>(2),
+        status: row.get::<_, String>(3),
+        ants_migrated: row.get::<_, Option<i64>>(4),
+        sessions_migrated: row.get::<_, Option<i64>>(5),
+        committed_at: row.get::<_, DateTime<Utc>>(6).to_rfc3339(),
+        revealed_at: row
+            .get::<_, Option<DateTime<Utc>>>(7)
+            .map(|t| t.to_rfc3339()),
+    }
+}
+
+pub async fn get_wallet_migration(
+    client: &Client,
+    legacy_address: &str,
+) -> Result<Option<WalletMigrationRow>> {
+    let row = client
+        .query_opt(
+            r#"
+            SELECT legacy_address, secp_address, commit_hash, status,
+                   ants_migrated, sessions_migrated, committed_at, revealed_at
+              FROM wallet_migrations
+             WHERE legacy_address = $1
+            "#,
+            &[&legacy_address],
+        )
+        .await
+        .context("failed to query wallet_migrations")?;
+    Ok(row.as_ref().map(row_to_wallet_migration))
+}
+
+pub async fn insert_wallet_migration_commit(
+    client: &Client,
+    legacy_address: &str,
+    secp_address: &str,
+    commit_hash: &str,
+) -> Result<WalletMigrationRow> {
+    let row = client
+        .query_one(
+            r#"
+            INSERT INTO wallet_migrations (legacy_address, secp_address, commit_hash, status)
+            VALUES ($1, $2, $3, 'committed')
+            RETURNING legacy_address, secp_address, commit_hash, status,
+                      ants_migrated, sessions_migrated, committed_at, revealed_at
+            "#,
+            &[&legacy_address, &secp_address, &commit_hash],
+        )
+        .await
+        .context("failed to insert wallet_migrations commit")?;
+    Ok(row_to_wallet_migration(&row))
+}
+
+pub async fn complete_wallet_migration(
+    client: &Client,
+    legacy_address: &str,
+    ants_migrated: u64,
+    sessions_migrated: u64,
+) -> Result<WalletMigrationRow> {
+    let ants_i64 = i64::try_from(ants_migrated)
+        .with_context(|| format!("ants_migrated {ants_migrated} does not fit BIGINT"))?;
+    let sessions_i64 = i64::try_from(sessions_migrated)
+        .with_context(|| format!("sessions_migrated {sessions_migrated} does not fit BIGINT"))?;
+    let row = client
+        .query_one(
+            r#"
+            UPDATE wallet_migrations
+               SET status            = 'revealed',
+                   ants_migrated     = $2,
+                   sessions_migrated = $3,
+                   revealed_at       = NOW()
+             WHERE legacy_address = $1
+             RETURNING legacy_address, secp_address, commit_hash, status,
+                       ants_migrated, sessions_migrated, committed_at, revealed_at
+            "#,
+            &[&legacy_address, &ants_i64, &sessions_i64],
+        )
+        .await
+        .context("failed to complete wallet_migrations row")?;
+    Ok(row_to_wallet_migration(&row))
 }
 
 pub async fn record_validator_heartbeat_nonce(

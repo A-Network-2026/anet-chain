@@ -648,6 +648,26 @@ pub fn derive_address_from_seed(seed: &str) -> String {
     format!("{ANET_ADDRESS_PREFIX}{}", &wallet_hash[..36])
 }
 
+/// Legacy-derivation address from a raw 32-byte private key. This is the
+/// reverse of the chain that `derive_address_from_seed` performs: the
+/// "private_key" intermediate there is `hex_lower(SHA256(seed))` — which
+/// equals `hex_lower(privkey_bytes)` for any seed-derived key (where
+/// privkey_bytes = SHA256(seed)). The downstream hash chain is identical.
+/// Used by `/wallet/migrate-legacy/reveal` to prove that a given EVM
+/// secp private key is the SAME key that controlled the legacy address.
+pub fn derive_legacy_address_from_privkey_bytes(privkey: &[u8; 32]) -> String {
+    let private_key_str = hex::encode(privkey); // lowercase hex
+    let public_key_str = {
+        let mut sha = Sha256::new();
+        sha.update(private_key_str.as_bytes());
+        hex::encode(sha.finalize())
+    };
+    let mut rip = Ripemd160::new();
+    rip.update(public_key_str.as_bytes());
+    let wallet_hash = hex::encode_upper(rip.finalize());
+    format!("{ANET_ADDRESS_PREFIX}{}", &wallet_hash[..36])
+}
+
 fn hash_hex(input: &str) -> String {
     let mut hasher = Sha256::new();
     hasher.update(input.as_bytes());
