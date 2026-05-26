@@ -4348,8 +4348,9 @@ async fn explorer_dashboard(
         </form>
     </div>
     <div class="hero-panel card">
-        <div class="detail-kicker">Colony Status</div>
-        <div class="hero-stat mono break-anywhere">{chain_id}</div>
+        <div class="detail-kicker">Network</div>
+        <div class="hero-stat">ANET Mainnet</div>
+        <div class="mono break-anywhere" style="font-size:0.72rem;margin-top:6px;opacity:0.65">{chain_id}</div>
         <div class="hero-meta-grid">
             {hero_metrics_html}
         </div>

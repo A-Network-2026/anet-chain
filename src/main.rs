@@ -125,6 +125,28 @@ async fn main() -> Result<()> {
             }
         }
 
+        // Bootstrap validators (Satoshi-mode).
+        //
+        // Before any organic account crosses MIN_SESSIONS_FOR_ANET, the
+        // deterministic on-chain validator-selection rule would return an
+        // empty set and block production would halt. To mirror Bitcoin's
+        // earliest era — where Satoshi mined the first ~14k blocks largely
+        // alone, with no governance vote to enable him — we admit a small,
+        // operator-controlled set of addresses into the on-chain accounts
+        // map at exactly MIN_SESSIONS_FOR_ANET sessions. They then qualify
+        // under the same rule everyone else does. The seats sunset
+        // automatically: as soon as 2,100 organic accounts surpass the
+        // threshold, bootstrap seats fall out of the top-N and stop signing.
+        let bootstrap_validators = parse_bootstrap_validators();
+        if !bootstrap_validators.is_empty() {
+            let seeded = node_state.seed_bootstrap_validators(&bootstrap_validators);
+            tracing::info!(
+                configured = bootstrap_validators.len(),
+                seeded,
+                "bootstrap validators seeded (Satoshi-mode); will sunset automatically when organic validators surpass them"
+            );
+        }
+
         let shared_state = Arc::new(RwLock::new(node_state));
         if consensus_enabled() {
             let consensus_state = shared_state.clone();
@@ -145,6 +167,7 @@ async fn main() -> Result<()> {
                 interval.tick().await;
                 loop {
                     interval.tick().await;
+                    let bootstrap = parse_bootstrap_validators();
                     match load_postgres_sync_data().await {
                         Ok((activated_accounts, validators)) => {
                             let mut state = sync_state.write().await;
@@ -153,6 +176,9 @@ async fn main() -> Result<()> {
                                     state.mark_web2_sync_success();
                                     if !validators.is_empty() {
                                         state.replace_validators(validators);
+                                    }
+                                    if !bootstrap.is_empty() {
+                                        state.seed_bootstrap_validators(&bootstrap);
                                     }
                                     if sync.accounts_updated > 0 {
                                         tracing::info!(
@@ -174,6 +200,9 @@ async fn main() -> Result<()> {
                         Err(error) => {
                             let mut state = sync_state.write().await;
                             state.mark_web2_sync_failure(error.to_string());
+                            if !bootstrap.is_empty() {
+                                state.seed_bootstrap_validators(&bootstrap);
+                            }
                             tracing::warn!(?error, "failed to load PostgreSQL sync data");
                         }
                     }
@@ -267,6 +296,20 @@ fn consensus_enabled() -> bool {
                 || normalized == "off")
         })
         .unwrap_or(true)
+}
+
+/// Parse the comma-separated `ANET_BOOTSTRAP_VALIDATORS` env var into a list of
+/// normalized wallet addresses. Empty / unset → empty Vec.
+fn parse_bootstrap_validators() -> Vec<String> {
+    std::env::var("ANET_BOOTSTRAP_VALIDATORS")
+        .ok()
+        .map(|raw| {
+            raw.split(|c: char| c == ',' || c.is_whitespace())
+                .map(|part| part.trim().to_uppercase())
+                .filter(|part| !part.is_empty())
+                .collect::<Vec<_>>()
+        })
+        .unwrap_or_default()
 }
 
 fn init_tracing() {

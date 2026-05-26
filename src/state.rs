@@ -259,6 +259,56 @@ impl NodeState {
         self.eligible_miners = compute_validators_from_accounts(&self.accounts);
     }
 
+    /// Seed bootstrap validators (Satoshi-mode).
+    ///
+    /// During the first phase of the chain — before any organic account has
+    /// crossed `MIN_SESSIONS_FOR_ANET` — block production would halt because
+    /// the deterministic validator-selection rule would return an empty set.
+    ///
+    /// To mirror Bitcoin's earliest era (Satoshi mining the first ~14k blocks
+    /// largely alone, with no governance vote to enable him), this method
+    /// admits a small operator-controlled set of addresses into the on-chain
+    /// accounts map at exactly `MIN_SESSIONS_FOR_ANET` sessions. They then
+    /// qualify under the same deterministic rule everyone else does — no
+    /// override, no privileged code path, no separate registry.
+    ///
+    /// Sunset is automatic: as soon as any organic account exceeds the
+    /// bootstrap session count, the sort in `compute_validators_from_accounts`
+    /// (sessions DESC, address ASC) demotes the bootstrap seat. When 2,100
+    /// organic validators surpass `MIN_SESSIONS_FOR_ANET`, the bootstrap seats
+    /// fall out of the top-N entirely and stop signing.
+    ///
+    /// This call is idempotent and never decreases an existing session count,
+    /// so re-running it on every periodic Web2 sync is safe.
+    pub fn seed_bootstrap_validators(&mut self, addresses: &[String]) -> usize {
+        let mut seeded = 0_usize;
+        for raw in addresses {
+            let normalized = raw.trim().to_uppercase();
+            if normalized.is_empty() {
+                continue;
+            }
+            let entry = self
+                .accounts
+                .entry(normalized.clone())
+                .or_insert(AccountState {
+                    address: normalized.clone(),
+                    ants_balance: 0,
+                    activated_ants: 0,
+                    total_activated_ants: 0,
+                    sessions: 0,
+                    asset_balances: HashMap::new(),
+                });
+            if entry.sessions < crate::activation::MIN_SESSIONS_FOR_ANET {
+                entry.sessions = crate::activation::MIN_SESSIONS_FOR_ANET;
+                seeded += 1;
+            }
+        }
+        if seeded > 0 {
+            self.eligible_miners = compute_validators_from_accounts(&self.accounts);
+        }
+        seeded
+    }
+
     pub fn record_validator_heartbeat(
         &mut self,
         wallet: String,
@@ -2067,6 +2117,9 @@ fn empty_account_state(address: String) -> AccountState {
 fn validate_block_sequence(blocks: &[Block]) -> Result<()> {
     let mut previous_hash = "GENESIS".to_owned();
     let mut previous_epoch_end = None;
+    let mut label_mismatch_count = 0_usize;
+    let mut first_label_mismatch: Option<(u64, usize)> = None;
+    let mut last_label_mismatch: Option<(u64, usize)> = None;
 
     for (index, block) in blocks.iter().enumerate() {
         block.validate_structure()?;
@@ -2080,16 +2133,16 @@ fn validate_block_sequence(blocks: &[Block]) -> Result<()> {
         // block's hash via `previous_hash`) is the authoritative integrity
         // check. The `block_height` field is just a label; in early production
         // history a small number of blocks were minted with non-contiguous
-        // height labels. We log this so it stays visible, but we do NOT
-        // refuse to load the chain over a label mismatch — that would take
-        // a fully-intact, hash-linked history offline for a cosmetic field.
+        // height labels. We aggregate any mismatches into a single summary
+        // line at the end so logs stay readable, but we do NOT refuse to load
+        // the chain over a label mismatch — that would take a fully-intact,
+        // hash-linked history offline for a cosmetic field.
         if block.block_height != index as u64 {
-            tracing::warn!(
-                stored_height = block.block_height,
-                position = index,
-                "block height label does not match linked-list position; \
-                 cryptographic chain is intact, continuing"
-            );
+            label_mismatch_count += 1;
+            if first_label_mismatch.is_none() {
+                first_label_mismatch = Some((block.block_height, index));
+            }
+            last_label_mismatch = Some((block.block_height, index));
         }
         if block.previous_hash != previous_hash {
             return Err(anyhow!(
@@ -2108,6 +2161,20 @@ fn validate_block_sequence(blocks: &[Block]) -> Result<()> {
 
         previous_hash = block.hash.clone();
         previous_epoch_end = Some(block.epoch_end);
+    }
+
+    if label_mismatch_count > 0 {
+        let (first_stored, first_pos) = first_label_mismatch.unwrap_or((0, 0));
+        let (last_stored, last_pos) = last_label_mismatch.unwrap_or((0, 0));
+        tracing::warn!(
+            count = label_mismatch_count,
+            first_stored_height = first_stored,
+            first_position = first_pos,
+            last_stored_height = last_stored,
+            last_position = last_pos,
+            "block height labels diverge from linked-list position on {} legacy block(s); cryptographic chain is intact, continuing",
+            label_mismatch_count
+        );
     }
 
     Ok(())
