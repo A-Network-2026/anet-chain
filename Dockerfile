@@ -8,6 +8,10 @@ RUN apt-get update \
 
 COPY Cargo.toml ./
 COPY src ./src
+# `src/rpc.rs` embeds Revelation Block 0 assets via include_bytes!/include_str!
+# from ../config/genesis/revelation_block_0/, so the config dir must be present
+# at build time.
+COPY config ./config
 
 RUN cargo build --release
 
