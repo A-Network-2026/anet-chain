@@ -6998,6 +6998,7 @@ async fn genesis_verification_page() -> impl IntoResponse {
   <ul>
     <li>Bitcoin head at sealing: <a href="https://mempool.space/block/951158" rel="noopener">block #951158</a></li>
     <li>BSC head at sealing: <a href="https://bscscan.com/block/100593590" rel="noopener">block #100593590</a></li>
+    <li>BSC commitment tx (SHA-256 in <code>Input Data</code>): <a href="https://bscscan.com/tx/0xffade6523ab9c6a8efee858fe5c244e4be5f45f154fa90026d84892a75ddcec2" rel="noopener">0xffade652…ddcec2</a> in <a href="https://bscscan.com/block/100602262" rel="noopener">block #100602262</a></li>
   </ul>
 
   <h2>Aggregate state at seal</h2>
