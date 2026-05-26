@@ -42,6 +42,31 @@ const EXPLORER_CSS: &str = include_str!("explorer_assets/explorer.css");
 const EXPLORER_JS: &str = include_str!("explorer_assets/explorer.js");
 const EXPLORER_AUTH_COOKIE: &str = "anet_explorer_wallet";
 
+// ─────────────────────────────────────────────────────────────────────────────
+// REVELATION BLOCK 0 — sealed L1 genesis assets.
+//
+// These bytes are embedded into the binary at compile time. They are the
+// exact files used to compute the published SHA-256
+// (f8719ae352bdc77b40390580ef2149f271f823635da2a928c766e639fd13d27a) and the
+// matching ed25519 signature. Anyone in the world can download them from
+// `/genesis/*` and locally reproduce the hash; the binary itself becomes the
+// trustless distribution channel for the published commitment.
+//
+// Update path: when re-sealing genesis, replace the files in
+// config/genesis/revelation_block_0/ and rebuild — no other code needs to
+// change.
+// ─────────────────────────────────────────────────────────────────────────────
+const REVELATION_GENESIS_JSON: &[u8] =
+    include_bytes!("../config/genesis/revelation_block_0/genesis.json");
+const REVELATION_GENESIS_SHA256: &str =
+    include_str!("../config/genesis/revelation_block_0/genesis.sha256");
+const REVELATION_GENESIS_SIG: &str =
+    include_str!("../config/genesis/revelation_block_0/genesis.sig");
+const REVELATION_GENESIS_PUBKEY: &str =
+    include_str!("../config/genesis/revelation_block_0/genesis.pubkey");
+const REVELATION_GENESIS_MANIFEST: &str =
+    include_str!("../config/genesis/revelation_block_0/manifest.txt");
+
 /// Constant-time key comparison to prevent timing oracle attacks on admin endpoints.
 /// Prevents byte-by-byte timing leaks within same-length comparisons.
 fn constant_time_key_eq(provided: &str, expected: &str) -> bool {
@@ -765,6 +790,14 @@ pub async fn run_server(state: SharedState, bind_addr: SocketAddr) -> Result<()>
         .route("/explorer/blocks", get(explorer_blocks))
         .route("/explorer/blocks/:height", get(explorer_block))
         .route("/explorer/accounts/:address", get(explorer_account))
+        // Revelation Block 0 — public verification endpoints. No auth.
+        // Anyone can fetch the exact bytes that produced the published hash.
+        .route("/genesis", get(genesis_verification_page))
+        .route("/genesis/genesis.json", get(genesis_raw_json))
+        .route("/genesis/genesis.sha256", get(genesis_sha256))
+        .route("/genesis/genesis.sig", get(genesis_signature))
+        .route("/genesis/genesis.pubkey", get(genesis_pubkey))
+        .route("/genesis/manifest.txt", get(genesis_manifest))
         .with_state(context)
         .layer(cors)
         .layer(CompressionLayer::new());
@@ -6863,4 +6896,156 @@ fn preferred_colony_labels() -> [&'static str; 7] {
         "Scout Ants",
         "Soldier Ants",
     ]
+}
+
+// ─────────────────────────────────────────────────────────────────────────────
+// Revelation Block 0 — public verification handlers.
+//
+// Goal: anyone in the world can independently reproduce the published
+// SHA-256 (f8719ae3…d27a) by downloading these exact bytes from a running
+// node. No trust, no API key, no JavaScript required.
+// ─────────────────────────────────────────────────────────────────────────────
+
+fn plain_text_response(body: &'static str, content_type: &'static str) -> impl IntoResponse {
+    let mut headers = HeaderMap::new();
+    headers.insert(CONTENT_TYPE, HeaderValue::from_static(content_type));
+    headers.insert(
+        CACHE_CONTROL,
+        HeaderValue::from_static("public, max-age=300, immutable"),
+    );
+    (StatusCode::OK, headers, body)
+}
+
+async fn genesis_raw_json() -> impl IntoResponse {
+    let mut headers = HeaderMap::new();
+    headers.insert(
+        CONTENT_TYPE,
+        HeaderValue::from_static("application/json; charset=utf-8"),
+    );
+    headers.insert(
+        CACHE_CONTROL,
+        HeaderValue::from_static("public, max-age=300, immutable"),
+    );
+    headers.insert(
+        HeaderName::from_static("content-disposition"),
+        HeaderValue::from_static("inline; filename=\"genesis.json\""),
+    );
+    (StatusCode::OK, headers, REVELATION_GENESIS_JSON)
+}
+
+async fn genesis_sha256() -> impl IntoResponse {
+    plain_text_response(REVELATION_GENESIS_SHA256, "text/plain; charset=utf-8")
+}
+
+async fn genesis_signature() -> impl IntoResponse {
+    plain_text_response(REVELATION_GENESIS_SIG, "text/plain; charset=utf-8")
+}
+
+async fn genesis_pubkey() -> impl IntoResponse {
+    plain_text_response(REVELATION_GENESIS_PUBKEY, "text/plain; charset=utf-8")
+}
+
+async fn genesis_manifest() -> impl IntoResponse {
+    plain_text_response(REVELATION_GENESIS_MANIFEST, "text/plain; charset=utf-8")
+}
+
+async fn genesis_verification_page() -> impl IntoResponse {
+    let sha256 = REVELATION_GENESIS_SHA256
+        .split_whitespace()
+        .next()
+        .unwrap_or("")
+        .trim();
+    let pubkey = REVELATION_GENESIS_PUBKEY.trim();
+    let signature = REVELATION_GENESIS_SIG.trim();
+    let body = format!(
+        r##"<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Revelation Block 0 — A-Network Mainnet</title>
+<meta name="description" content="Public verification of the A-Network mainnet genesis. SHA-256 root, ed25519 signature, and downloadable artifacts.">
+<style>
+  :root {{ color-scheme: dark; }}
+  body {{ font-family: ui-monospace, SFMono-Regular, Menlo, monospace; background:#0a0a0a; color:#e6e6e6; margin:0; padding:32px 20px 80px; }}
+  .wrap {{ max-width: 880px; margin: 0 auto; }}
+  h1 {{ font-size: 26px; margin:0 0 6px; letter-spacing:.5px; color:#f5d76e; }}
+  h2 {{ font-size: 16px; margin:32px 0 10px; color:#f5d76e; border-bottom:1px solid #222; padding-bottom:6px; }}
+  .sub {{ color:#888; margin:0 0 20px; }}
+  .box {{ background:#111; border:1px solid #222; border-radius:8px; padding:14px 16px; margin:10px 0; overflow-x:auto; }}
+  .k {{ color:#888; }}
+  .v {{ color:#9ee493; word-break:break-all; }}
+  a {{ color:#7ec8ff; }}
+  code {{ color:#9ee493; }}
+  pre {{ background:#0d0d0d; border:1px solid #1c1c1c; border-radius:6px; padding:12px 14px; overflow-x:auto; color:#cfcfcf; }}
+  ul {{ padding-left: 20px; }}
+  li {{ margin: 4px 0; }}
+  .files a {{ display:inline-block; margin-right:14px; }}
+  .warn {{ color:#f5d76e; }}
+</style>
+</head>
+<body>
+<div class="wrap">
+  <h1>REVELATION BLOCK 0</h1>
+  <p class="sub">A-Network Mainnet — sealed 2026-05-26T19:14:23Z. No authority. No reversal. No governance. Truth revealed by computation.</p>
+
+  <h2>Cryptographic commitment</h2>
+  <div class="box"><span class="k">SHA-256 root</span><br><span class="v">{sha256}</span></div>
+  <div class="box"><span class="k">Ed25519 public key</span><br><span class="v">{pubkey}</span></div>
+  <div class="box"><span class="k">Ed25519 signature (over the SHA-256 bytes)</span><br><span class="v">{signature}</span></div>
+
+  <h2>External anchors</h2>
+  <ul>
+    <li>Bitcoin head at sealing: <a href="https://mempool.space/block/951158" rel="noopener">block #951158</a></li>
+    <li>BSC head at sealing: <a href="https://bscscan.com/block/100593590" rel="noopener">block #100593590</a></li>
+  </ul>
+
+  <h2>Aggregate state at seal</h2>
+  <ul>
+    <li>Unique wallets: <code>81,763</code></li>
+    <li>Total sessions: <code>2,446,072</code></li>
+    <li>Total ledger balance: <code>31,990.68690775 ANET</code> (<code>3,199,068,690,775</code> ANTS)</li>
+    <li>Hard cap headroom: <code>20,968,009.31309225 ANET</code></li>
+  </ul>
+
+  <h2>Files</h2>
+  <p class="files">
+    <a href="/genesis/genesis.json">genesis.json</a>
+    <a href="/genesis/genesis.sha256">genesis.sha256</a>
+    <a href="/genesis/genesis.sig">genesis.sig</a>
+    <a href="/genesis/genesis.pubkey">genesis.pubkey</a>
+    <a href="/genesis/manifest.txt">manifest.txt</a>
+  </p>
+
+  <h2>Verify the hash (any machine, no dependencies)</h2>
+<pre>curl -sO https://mainnet.explorer.a-network.net/genesis/genesis.json
+shasum -a 256 genesis.json
+# expected: {sha256}  genesis.json</pre>
+
+  <h2>Verify the signature (Python 3 + PyNaCl)</h2>
+<pre>pip install pynacl
+python3 - &lt;&lt;'PY'
+from nacl.signing import VerifyKey
+import hashlib, binascii
+pub = binascii.unhexlify("{pubkey}")
+sig = binascii.unhexlify("{signature}")
+with open("genesis.json","rb") as f:
+    digest = hashlib.sha256(f.read()).digest()
+VerifyKey(pub).verify(digest, sig)
+print("OK — signature valid for SHA-256 of genesis.json")
+PY</pre>
+
+  <p class="warn">If your hash or signature check fails, the bytes were tampered with in transit or this node is not the genuine A-Network mainnet node. Reject and report.</p>
+
+  <p style="margin-top:40px;color:#666;font-size:12px;">
+    Explorer: <a href="/explorer">/explorer</a> · Network: ANET Mainnet
+  </p>
+</div>
+</body>
+</html>"##,
+        sha256 = sha256,
+        pubkey = pubkey,
+        signature = signature,
+    );
+    Html(body)
 }
