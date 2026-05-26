@@ -11,6 +11,19 @@ pub const ANTS_PER_SESSION: u64 = 4_882_812;
 pub const ANTS_PER_ANET: u64 = 100_000_000;
 pub const MIN_SESSIONS_FOR_ANET: u64 = 1_000;
 
+/// Hard cap on the size of the active validator set.
+///
+/// Bitcoin-aligned design choice: small, deterministic, ungovernable.
+/// 2,100 is chosen as a nod to Bitcoin's "21" magic number (21M supply
+/// cap; 210,000 blocks per halving era). It is large enough for global
+/// geographic decentralization while keeping per-block fee distribution
+/// economically meaningful for each seated validator.
+///
+/// Selection when more than `MAX_VALIDATORS` accounts are eligible is
+/// deterministic: sessions DESC, then address ASC (see
+/// `state::compute_validators_from_accounts`).
+pub const MAX_VALIDATORS: usize = 2_100;
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct GenesisAccount {
     pub address: String,

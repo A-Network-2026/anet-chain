@@ -20,7 +20,7 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use subtle::ConstantTimeEq;
 use tokio::sync::RwLock;
-use tokio::time::timeout;
+use tokio::time::{sleep, timeout};
 use tower_http::{
     compression::CompressionLayer,
     cors::{AllowOrigin, CorsLayer},
@@ -371,6 +371,24 @@ struct BridgeBurnListQuery {
 
 fn default_burn_limit() -> i64 {
     50
+}
+
+/// Optional long-poll for `GET /bridge/burns/:id`. When `wait_ms` is set, the
+/// handler holds the connection open up to `wait_ms` milliseconds, polling the
+/// DB every ~400ms, and returns as soon as the burn reaches a terminal state
+/// (`released`, `failed`, or `skipped`). Lets the mobile wallet show the BSC
+/// tx hash without busy-polling. Cap is 25s (under common proxy/CDN timeouts).
+#[derive(Debug, Deserialize, Default)]
+struct BridgeBurnByIdQuery {
+    #[serde(default)]
+    wait_ms: Option<u64>,
+}
+
+const BRIDGE_BURN_LONGPOLL_MAX_MS: u64 = 25_000;
+const BRIDGE_BURN_LONGPOLL_TICK_MS: u64 = 400;
+
+fn is_terminal_burn_status(status: &str) -> bool {
+    matches!(status, "released" | "failed" | "skipped")
 }
 
 #[derive(Debug, Deserialize)]
@@ -2167,22 +2185,58 @@ async fn get_bridge_burns_pending(
 
 /// Public read of a single burn by id. Used by the wallet UI to poll
 /// status after submitting a burn.
+///
+/// Supports an optional `?wait_ms=N` long-poll: if the burn is not yet in a
+/// terminal state, the handler waits up to `N` ms (clamped to
+/// `BRIDGE_BURN_LONGPOLL_MAX_MS`) re-checking the DB roughly every
+/// `BRIDGE_BURN_LONGPOLL_TICK_MS`, and returns as soon as the status flips
+/// to `released`/`failed`/`skipped`. This is what powers "instant" L1→wANET
+/// swap UX from the mobile app — one request, returns with the BSC tx hash.
 async fn get_bridge_burn_by_id(
     AxumState(context): AxumState<RpcContext>,
     Path(id): Path<i64>,
+    Query(query): Query<BridgeBurnByIdQuery>,
 ) -> Result<Json<db::BridgeBurnRow>, (StatusCode, Json<ApiError>)> {
     bridge_burn_enabled()?;
     let chain_db = {
         let state = context.state.read().await;
         state.chain_db.clone()
     };
-    let row = db::get_bridge_burn(chain_db.as_ref(), id)
+
+    // Fast path: one read.
+    let initial = db::get_bridge_burn(chain_db.as_ref(), id)
         .await
         .map_err(service_unavailable)?;
-    match row {
-        Some(r) => Ok(Json(r)),
-        None => Err(not_found(format!("burn {id} not found"))),
+    let row = match initial {
+        Some(r) => r,
+        None => return Err(not_found(format!("burn {id} not found"))),
+    };
+
+    // No long-poll requested, or already terminal — return immediately.
+    let wait_ms = query.wait_ms.unwrap_or(0);
+    if wait_ms == 0 || is_terminal_burn_status(&row.status) {
+        return Ok(Json(row));
     }
+
+    // Long-poll: re-read up to wait_ms (clamped) until terminal or timeout.
+    let budget = Duration::from_millis(wait_ms.min(BRIDGE_BURN_LONGPOLL_MAX_MS));
+    let tick = Duration::from_millis(BRIDGE_BURN_LONGPOLL_TICK_MS);
+    let deadline = Instant::now() + budget;
+    let mut latest = row;
+    while Instant::now() < deadline {
+        sleep(tick).await;
+        let next = db::get_bridge_burn(chain_db.as_ref(), id)
+            .await
+            .map_err(service_unavailable)?;
+        if let Some(r) = next {
+            let terminal = is_terminal_burn_status(&r.status);
+            latest = r;
+            if terminal {
+                break;
+            }
+        }
+    }
+    Ok(Json(latest))
 }
 
 /// Wallet history endpoint: most recent burns for a given L1 sender.

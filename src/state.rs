@@ -25,6 +25,36 @@ const MAX_MEMPOOL_TRANSACTIONS: usize = 10_000;
 
 pub type SharedState = Arc<RwLock<NodeState>>;
 
+/// Derive the active validator set from on-chain account state alone.
+///
+/// Bitcoin-aligned (deterministic, no governance, no off-chain registry):
+///   1. Any account with `sessions >= MIN_SESSIONS_FOR_ANET` is eligible.
+///   2. Sort by `sessions` DESC (more proof-of-work history → higher seat
+///      priority), then by `address` ASC for a deterministic tie-break.
+///   3. Take the top `MAX_VALIDATORS` (= 2,100).
+///
+/// This function is referentially transparent — given the same accounts
+/// map it always returns the same vector — so every node arrives at the
+/// same validator set without consulting any external service.
+pub fn compute_validators_from_accounts(
+    accounts: &HashMap<String, AccountState>,
+) -> Vec<String> {
+    let mut eligible: Vec<&AccountState> = accounts
+        .values()
+        .filter(|a| a.sessions >= crate::activation::MIN_SESSIONS_FOR_ANET)
+        .collect();
+    eligible.sort_by(|a, b| {
+        b.sessions
+            .cmp(&a.sessions)
+            .then_with(|| a.address.cmp(&b.address))
+    });
+    eligible
+        .into_iter()
+        .take(crate::activation::MAX_VALIDATORS)
+        .map(|a| a.address.clone())
+        .collect()
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct AccountState {
     pub address: String,
@@ -154,13 +184,10 @@ impl NodeState {
             .await?;
         let blocks = db::load_chain_blocks(chain_db.as_ref()).await?;
         validate_block_sequence(&blocks)?;
-        let mut eligible_miners = accounts
-            .values()
-            .filter(|account| account.sessions >= crate::activation::MIN_SESSIONS_FOR_ANET)
-            .map(|account| account.address.clone())
-            .collect::<Vec<_>>();
-        eligible_miners.sort();
-        eligible_miners.dedup();
+        // Validator set is computed on-chain from session counts. No external
+        // registry, no governance — Bitcoin-style: the chain alone is the
+        // source of truth for who validates.
+        let eligible_miners = compute_validators_from_accounts(&accounts);
 
         replay_blocks(&mut accounts, &blocks)?;
         let account_nonces = rebuild_account_nonces(&blocks)?;
@@ -202,12 +229,21 @@ impl NodeState {
         self.last_web2_sync_error = Some(error.into());
     }
 
+    /// Accept an externally-supplied validator candidate list (currently
+    /// from the pi-backend sync). The list itself is treated as advisory:
+    /// it is used only to materialize stub accounts for addresses the L1
+    /// has not seen yet, so that on-chain session counts can later be
+    /// applied to them. The authoritative validator set is then re-derived
+    /// from on-chain account state via `compute_validators_from_accounts`.
+    ///
+    /// This makes the validator set Bitcoin-style autonomous: pi-backend
+    /// cannot promote, demote, or override which accounts are validating.
+    /// Only on-chain sessions (≥ `MIN_SESSIONS_FOR_ANET`) decide.
     pub fn replace_validators(&mut self, validators: Vec<String>) {
         let mut validators = validators;
         validators.sort();
         validators.dedup();
-        self.eligible_miners = validators;
-        for validator in &self.eligible_miners {
+        for validator in &validators {
             self.accounts
                 .entry(validator.clone())
                 .or_insert(AccountState {
@@ -219,6 +255,8 @@ impl NodeState {
                     asset_balances: HashMap::new(),
                 });
         }
+        // On-chain truth wins. The `validators` argument is informational.
+        self.eligible_miners = compute_validators_from_accounts(&self.accounts);
     }
 
     pub fn record_validator_heartbeat(
@@ -379,6 +417,13 @@ impl NodeState {
         if metadata_changed {
             self.persist_genesis_snapshot()?;
         }
+
+        // Re-derive validator set whenever session counts may have changed.
+        // Bitcoin-style: validation eligibility is an automatic, deterministic
+        // function of on-chain state; any account that just crossed
+        // `MIN_SESSIONS_FOR_ANET` becomes a validator on the next block, and
+        // any account that fell below (e.g. via clawback above) drops out.
+        self.eligible_miners = compute_validators_from_accounts(&self.accounts);
 
         if removed_ants > 0 {
             tracing::info!(
@@ -689,29 +734,95 @@ impl NodeState {
     /// bridge transfer. The ants disappear from L1 supply entirely;
     /// the relayer is responsible for releasing the equivalent wANET
     /// (or USDC/USDT) on BSC. Returns the new L1 ants balance.
+    ///
+    /// Validator fee (Bitcoin-style, sender-pays-on-top):
+    /// in addition to `amount_ants`, the sender is charged
+    /// `MIN_FEE_ANTS` (1,000 ANTS) which is distributed equally to the
+    /// current active validator set. The bridged amount stays clean —
+    /// L1 ants destroyed equals wANET minted on BSC, exactly — so the
+    /// fee never reduces the user's bridged value.
     pub fn bridge_burn_anet(&mut self, address: &str, amount_ants: u64) -> Result<u64> {
         if amount_ants == 0 {
             return Err(anyhow!("burn amount must be greater than zero"));
         }
 
-        let normalized = address.trim().to_uppercase();
-        let account = self
-            .accounts
-            .get_mut(&normalized)
-            .ok_or_else(|| anyhow!("account not found"))?;
+        let fee_ants = crate::transaction::MIN_FEE_ANTS;
+        let total_debit = amount_ants
+            .checked_add(fee_ants)
+            .ok_or_else(|| anyhow!("burn amount + validator fee overflowed u64"))?;
 
-        if account.ants_balance < amount_ants {
-            return Err(anyhow!(
-                "insufficient ANET balance: have {} ants, need {} ants",
-                account.ants_balance,
-                amount_ants
-            ));
+        let normalized = address.trim().to_uppercase();
+
+        // Snapshot validator set before mutable account borrows.
+        let validators: Vec<String> = self.eligible_miners.clone();
+
+        // Debit (burn amount + validator fee) atomically.
+        let new_balance = {
+            let account = self
+                .accounts
+                .get_mut(&normalized)
+                .ok_or_else(|| anyhow!("account not found"))?;
+            if account.ants_balance < total_debit {
+                return Err(anyhow!(
+                    "insufficient ANET balance: have {} ants, need {} ants \
+                     ({} bridge + {} validator fee)",
+                    account.ants_balance,
+                    total_debit,
+                    amount_ants,
+                    fee_ants
+                ));
+            }
+            debit_anet(account, total_debit)?;
+            account.ants_balance
+        };
+
+        // Distribute the validator fee. If there are no validators (genesis
+        // race or post-clawback empty set), the fee goes to the system fee
+        // reserve so it isn't lost.
+        if validators.is_empty() {
+            if let Some(reserve) = self.accounts.get_mut(SYSTEM_FEE_RESERVE_ADDRESS) {
+                reserve.ants_balance = reserve
+                    .ants_balance
+                    .checked_add(fee_ants)
+                    .ok_or_else(|| anyhow!("fee reserve overflow"))?;
+            }
+        } else {
+            let n = validators.len() as u64;
+            let per = fee_ants / n;
+            let remainder = fee_ants % n;
+            if per > 0 {
+                for v in &validators {
+                    let acc = self
+                        .accounts
+                        .entry(v.clone())
+                        .or_insert_with(|| AccountState {
+                            address: v.clone(),
+                            ants_balance: 0,
+                            activated_ants: 0,
+                            total_activated_ants: 0,
+                            sessions: 0,
+                            asset_balances: HashMap::new(),
+                        });
+                    acc.ants_balance = acc
+                        .ants_balance
+                        .checked_add(per)
+                        .ok_or_else(|| anyhow!("validator fee credit overflow"))?;
+                }
+            }
+            if remainder > 0 {
+                if let Some(reserve) = self.accounts.get_mut(SYSTEM_FEE_RESERVE_ADDRESS) {
+                    reserve.ants_balance = reserve
+                        .ants_balance
+                        .checked_add(remainder)
+                        .ok_or_else(|| anyhow!("fee reserve remainder overflow"))?;
+                }
+            }
         }
 
-        debit_anet(account, amount_ants)?;
-        let new_balance = account.ants_balance;
         self.pending_block_event = Some(format!(
-            "Bridge: Burn {amount_ants} ants from {normalized} for BSC release"
+            "Bridge: Burn {amount_ants} ants from {normalized} for BSC release \
+             (+{fee_ants} ANTS validator fee, split across {} validators)",
+            validators.len()
         ));
         self.pending_state_commit = true;
         Ok(new_balance)
@@ -2185,6 +2296,10 @@ mod tests {
             events: Vec::new(),
             dex_pools: HashMap::new(),
             token_registry: HashMap::new(),
+            tpow_proofs: Vec::new(),
+            validator_votes: Vec::new(),
+            state_root: String::new(),
+            proof_root: String::new(),
         }
     }
 
@@ -2278,5 +2393,68 @@ mod tests {
         assert!(error
             .to_string()
             .contains("invalid nonce sequence for ANETAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"));
+    }
+
+    fn account(addr: &str, sessions: u64) -> super::AccountState {
+        super::AccountState {
+            address: addr.to_owned(),
+            ants_balance: 0,
+            activated_ants: 0,
+            total_activated_ants: 0,
+            sessions,
+            asset_balances: std::collections::HashMap::new(),
+        }
+    }
+
+    #[test]
+    fn validator_compute_filters_below_min_sessions() {
+        let mut accounts = std::collections::HashMap::new();
+        accounts.insert("A".to_owned(), account("A", 1_000));
+        accounts.insert("B".to_owned(), account("B", 999));
+        accounts.insert("C".to_owned(), account("C", 5_000));
+
+        let validators = super::compute_validators_from_accounts(&accounts);
+        // B excluded (< MIN_SESSIONS_FOR_ANET); C first (more sessions), then A.
+        assert_eq!(validators, vec!["C".to_owned(), "A".to_owned()]);
+    }
+
+    #[test]
+    fn validator_compute_ties_broken_by_address_asc() {
+        let mut accounts = std::collections::HashMap::new();
+        accounts.insert("Z".to_owned(), account("Z", 2_000));
+        accounts.insert("A".to_owned(), account("A", 2_000));
+        accounts.insert("M".to_owned(), account("M", 2_000));
+
+        let validators = super::compute_validators_from_accounts(&accounts);
+        assert_eq!(
+            validators,
+            vec!["A".to_owned(), "M".to_owned(), "Z".to_owned()]
+        );
+    }
+
+    #[test]
+    fn validator_compute_caps_at_max_validators() {
+        let mut accounts = std::collections::HashMap::new();
+        // Insert MAX_VALIDATORS + 50 eligible accounts.
+        let total = crate::activation::MAX_VALIDATORS + 50;
+        for i in 0..total {
+            let addr = format!("ANET{:040}", i);
+            accounts.insert(addr.clone(), account(&addr, 1_000 + i as u64));
+        }
+        let validators = super::compute_validators_from_accounts(&accounts);
+        assert_eq!(validators.len(), crate::activation::MAX_VALIDATORS);
+    }
+
+    #[test]
+    fn validator_compute_is_deterministic() {
+        let mut accounts = std::collections::HashMap::new();
+        accounts.insert("X".to_owned(), account("X", 1_500));
+        accounts.insert("Y".to_owned(), account("Y", 1_500));
+        accounts.insert("W".to_owned(), account("W", 3_000));
+
+        let a = super::compute_validators_from_accounts(&accounts);
+        let b = super::compute_validators_from_accounts(&accounts);
+        assert_eq!(a, b);
+        assert_eq!(a[0], "W"); // highest sessions
     }
 }
