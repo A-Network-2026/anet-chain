@@ -79,21 +79,31 @@ We are **not** looking for:
 
 ## 4. Compensation (Phase 2)
 
-The A-Network L1 has no built-in validator reward today. Phase 2
-validators receive:
+**There is no Phase 2 compensation.** Phase 2 validators run the
+network as believers in the project. A-Network is a zero-budget
+project: it has no cash treasury, and the founder wANET allocation
+is reserved for its published economic functions and will **not** be
+issued as discretionary validator grants. We will not promise what
+we cannot honestly deliver.
 
-- **A one-time grant of 50,000 ANET** (wANET on BSC, vested 12
-  months, cliff 3 months), per operator, payable from the founder
-  allocation already held in `AnetBridgeVault`. Released via the
-  standard 2-of-3 vault signature path, not via a side channel.
-- **Reimbursement of infrastructure costs** up to USD 250/month per
-  operator, on submitted invoice, for the first 12 months.
+What Phase 2 validators receive:
+
 - **Public attribution** as a Phase 2 validator on the
-  Decentralization Status Tracker, the validator dashboard
-  (`/validators.html`, planned), and the project README.
+  Decentralization Status Tracker, on a validator dashboard
+  (`/validators.html`, planned), in the project README, and in the
+  whitepaper's contributors section.
+- **A signed letter of acknowledgement** on project letterhead if
+  needed for a portfolio, conference CV, or employment.
+- **Priority eligibility** for the Phase 3+ protocol-level block
+  reward when it ships. Phase 2 operators who are still in the
+  active set at the time of the Phase 3 launch will be the first
+  three validators to receive protocol rewards by default.
+- **Governance seat** on protocol upgrade decisions during Phase 2
+  (each active validator has equal voice; founding operator does
+  not have a casting vote).
 
-Phase 3 onward will introduce a protocol-level block reward; Phase 2
-grants vest cleanly through that transition.
+If protocol-reward compensation in Phase 3+ is a hard requirement
+for you, Phase 2 is not the right entry point. Wait for Phase 3.
 
 ---
 
@@ -233,10 +243,11 @@ milestone after #8."
 
 ## 9. Open questions (community input welcome)
 
-- Should Phase 2 grants vest in wANET (BEP-20) or in L1 ANET? wANET
-  is currently more liquid; L1 ANET is more aligned but locks the
-  operator into mining/swap economics for liquidation. Default:
-  wANET, vested through `AnetBridgeVault`.
+- Should the Phase 3 protocol-level block reward be paid in L1 ANET
+  (newly minted under the 21M cap) or in wANET (from existing
+  founder allocation, requires a separate vault release)? Default:
+  L1 ANET so it is genuinely protocol-native and does not draw from
+  the founder allocation.
 - Should validator-set changes require a 48h timelock at the L1
   level analogous to the vault contract? Default: yes for Phase 3,
   not enforced at Phase 2 because the founder still operates the
