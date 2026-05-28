@@ -1386,6 +1386,30 @@ pub async fn insert_wallet_migration_commit(
     Ok(row_to_wallet_migration(&row))
 }
 
+/// Admin-only: delete a `wallet_migrations` row outright.
+///
+/// Used to recover from a stuck commit (the off-chain nonce was lost so
+/// reveal can never complete). Only safe to call when status='committed'
+/// — never delete a 'revealed' row.
+pub async fn delete_wallet_migration_committed(
+    client: &Client,
+    legacy_address: &str,
+) -> Result<Option<WalletMigrationRow>> {
+    let row = client
+        .query_opt(
+            r#"
+            DELETE FROM wallet_migrations
+             WHERE legacy_address = $1 AND status = 'committed'
+            RETURNING legacy_address, secp_address, commit_hash, status,
+                      ants_migrated, sessions_migrated, committed_at, revealed_at
+            "#,
+            &[&legacy_address],
+        )
+        .await
+        .context("failed to delete wallet_migrations committed row")?;
+    Ok(row.as_ref().map(row_to_wallet_migration))
+}
+
 pub async fn complete_wallet_migration(
     client: &Client,
     legacy_address: &str,

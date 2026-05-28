@@ -741,6 +741,10 @@ pub async fn run_server(state: SharedState, bind_addr: SocketAddr) -> Result<()>
             get(get_wallet_migrate_status),
         )
         .route(
+            "/admin/wallet/migrate-legacy/cancel",
+            post(post_admin_wallet_migrate_cancel),
+        )
+        .route(
             "/admin/dex/pools/add-liquidity",
             post(post_admin_dex_add_liquidity),
         )
@@ -2912,6 +2916,104 @@ async fn get_wallet_migrate_status(
         .map_err(service_unavailable)?
         .ok_or_else(|| not_found("no migration record for this address".to_owned()))?;
     Ok(Json(row))
+}
+
+// Admin-only: cancel a stuck (committed-but-not-revealed) migration.
+//
+// Required when an off-chain commit nonce is lost — without the nonce the
+// reveal can never reproduce the commit_hash and the legacy balance is
+// stranded forever. Deleting the row simply lets the user retry the full
+// commit → reveal flow with a fresh nonce. Never operates on 'revealed'
+// rows. Gated by env var ANET_MIGRATION_ADMIN_KEY (falls back to the
+// DEX admin key for operational simplicity if unset).
+#[derive(Debug, Deserialize)]
+struct AdminWalletMigrateCancelRequest {
+    legacy_address: String,
+    admin_key: String,
+    #[serde(default)]
+    reason: Option<String>,
+}
+
+#[derive(Debug, Serialize)]
+struct AdminWalletMigrateCancelResponse {
+    legacy_address: String,
+    secp_address: String,
+    commit_hash: String,
+    committed_at: String,
+    cancelled: bool,
+}
+
+fn migration_admin_key_required() -> Result<String, (StatusCode, Json<ApiError>)> {
+    let key = std::env::var("ANET_MIGRATION_ADMIN_KEY")
+        .ok()
+        .or_else(|| std::env::var("ANET_DEX_ADMIN_KEY").ok())
+        .unwrap_or_default();
+    let trimmed = key.trim().to_owned();
+    if trimmed.is_empty() {
+        return Err((
+            StatusCode::SERVICE_UNAVAILABLE,
+            Json(ApiError {
+                error: "migration admin key not configured".to_owned(),
+            }),
+        ));
+    }
+    Ok(trimmed)
+}
+
+async fn post_admin_wallet_migrate_cancel(
+    headers: HeaderMap,
+    AxumState(context): AxumState<RpcContext>,
+    Json(request): Json<AdminWalletMigrateCancelRequest>,
+) -> Result<(StatusCode, Json<AdminWalletMigrateCancelResponse>), (StatusCode, Json<ApiError>)> {
+    migration_enabled()?;
+    if request_prefers_html(&headers) {
+        return Err(bad_request(
+            "HTML requests are not supported for this endpoint",
+        ));
+    }
+
+    let expected_key = migration_admin_key_required()?;
+    if !constant_time_key_eq(request.admin_key.trim(), &expected_key) {
+        return Err(unauthorized("invalid admin key".to_owned()));
+    }
+
+    let legacy = normalize_anet_addr(&request.legacy_address);
+    if !crate::transaction::is_valid_anet_wallet(&legacy) {
+        return Err(bad_request("invalid legacy ANET address format".to_owned()));
+    }
+
+    let chain_db = {
+        let state = context.state.read().await;
+        state.chain_db.clone()
+    };
+
+    let row = db::delete_wallet_migration_committed(chain_db.as_ref(), &legacy)
+        .await
+        .map_err(service_unavailable)?
+        .ok_or_else(|| {
+            not_found(
+                "no cancellable (status=committed) migration row for this address".to_owned(),
+            )
+        })?;
+
+    tracing::warn!(
+        legacy = %legacy,
+        secp = %row.secp_address,
+        commit_hash = %row.commit_hash,
+        reason = %request.reason.clone().unwrap_or_default(),
+        "admin cancelled stuck wallet migration"
+    );
+
+    Ok((
+        StatusCode::OK,
+        Json(AdminWalletMigrateCancelResponse {
+            legacy_address: row.legacy_address,
+            secp_address: row.secp_address,
+            commit_hash: row.commit_hash,
+            committed_at: row.committed_at,
+            cancelled: true,
+        }),
+    ))
 }
 
 async fn post_admin_dex_add_liquidity(
