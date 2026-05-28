@@ -4,7 +4,10 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::collections::HashMap;
 
-use crate::{dex::DexPool, events::ChainEvent, token::Anrc20Token, transaction::Transaction};
+use crate::{
+    dex::DexPool, events::ChainEvent, token::Anrc20Token,
+    transaction::{canonical_json_string, Transaction},
+};
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Block {
@@ -145,7 +148,42 @@ impl Block {
         Ok(block)
     }
 
+    /// v3 (canonical): sorted-key, recursive JSON. New blocks use this format.
     pub fn compute_hash(&self) -> Result<String> {
+        let payload = BlockHashPayload {
+            block_height: self.block_height,
+            epoch_start: self.epoch_start,
+            epoch_end: self.epoch_end,
+            previous_hash: &self.previous_hash,
+            transactions: &self.transactions,
+            activated_supply_ants: self.activated_supply_ants,
+            total_fees_ants: self.total_fees_ants,
+            miners: &self.miners,
+            fee_per_miner: self.fee_per_miner,
+            events: &self.events,
+            dex_pools: &self.dex_pools,
+            token_registry: &self.token_registry,
+        };
+        // S1-1: canonical (sorted-key, recursive) JSON encoding. The previous
+        // `serde_json::to_vec(&payload)` produced struct-declaration-ordered
+        // keys, which is *not* a stable interchange canonicalization — two
+        // nodes running different serde patch versions, or two structs with
+        // different field declaration order across a rename, could disagree on
+        // the hash of byte-identical block contents. Using the same
+        // canonicalization the transaction signing layer uses guarantees that
+        // every node hashes the same preimage forever.
+        let value = serde_json::to_value(&payload)?;
+        let preimage = canonical_json_string(&value)?;
+        let mut hasher = Sha256::new();
+        hasher.update(preimage.as_bytes());
+        Ok(hex::encode(hasher.finalize()))
+    }
+
+    /// v2 (pre-S1-1): `serde_json::to_vec` on the full payload with events,
+    /// dex_pools, token_registry. Kept ONLY for validating blocks that were
+    /// produced by previous node versions before canonical hashing landed.
+    /// New blocks are never produced with this format.
+    fn compute_hash_v2_noncanonical(&self) -> Result<String> {
         let payload = BlockHashPayload {
             block_height: self.block_height,
             epoch_start: self.epoch_start,
@@ -222,6 +260,27 @@ impl Block {
             return Ok(true);
         }
 
+        // S1-5: operators bringing up a fresh deployment can opt out of the
+        // legacy hash-format fallbacks by setting ANET_REJECT_LEGACY_HASHES=true.
+        // Existing chains keep the relaxed behavior (default) so historical
+        // blocks continue to validate; new chains can lock down their preimage
+        // surface from day one.
+        if reject_legacy_hashes() {
+            return Ok(false);
+        }
+
+        // v2 non-canonical: blocks produced before S1-1 used the same payload
+        // shape but `serde_json::to_vec` (declaration-ordered keys). Accept
+        // these so existing chains keep replaying.
+        let v2_hash = self.compute_hash_v2_noncanonical()?;
+        if self.hash == v2_hash {
+            tracing::warn!(
+                "block {} validated using pre-canonical v2 hash; new blocks use canonical v3",
+                self.block_height
+            );
+            return Ok(true);
+        }
+
         // Try legacy hash computation for backward compatibility with pre-events blocks
         let legacy_hash = self.compute_hash_legacy()?;
         if self.hash == legacy_hash {
@@ -259,4 +318,17 @@ impl Block {
 
         Ok(())
     }
+}
+
+fn reject_legacy_hashes() -> bool {
+    std::env::var("ANET_REJECT_LEGACY_HASHES")
+        .ok()
+        .map(|value| {
+            let normalized = value.trim().to_ascii_lowercase();
+            matches!(
+                normalized.as_str(),
+                "1" | "true" | "yes" | "on"
+            )
+        })
+        .unwrap_or(false)
 }

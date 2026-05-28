@@ -187,6 +187,18 @@ impl Transaction {
             return Err(anyhow!("transaction chain_id does not match this node"));
         }
 
+        // S2-4: mempool admission strictly requires nonce >= 1, regardless of
+        // chain_id. The looser check inside `validate_signed_fields` exists
+        // only so historical blocks (which may contain genesis-era signed txs
+        // with nonce=0 from the chain's earliest deploy on `anet-mainnet`)
+        // continue to re-validate during state replay. Fresh inbound traffic
+        // never gets that exemption.
+        if self.nonce < 1 {
+            return Err(anyhow!(
+                "transaction nonce must be greater than zero for mempool admission"
+            ));
+        }
+
         self.validate_signed_fields()
     }
 
@@ -548,7 +560,7 @@ pub fn verify_signed_action_authorization(
     Ok(normalized_wallet)
 }
 
-fn canonical_json_string(value: &Value) -> Result<String> {
+pub(crate) fn canonical_json_string(value: &Value) -> Result<String> {
     match value {
         Value::Null => Ok("null".to_owned()),
         Value::Bool(boolean) => Ok(if *boolean {
@@ -590,6 +602,23 @@ fn canonical_json_string(value: &Value) -> Result<String> {
     }
 }
 
+/// secp256k1 group order divided by 2, big-endian. Signatures whose `s`
+/// component exceeds this value are the malleated twin of an equally valid
+/// low-s signature and are rejected per EIP-2 / BIP-62. Matching the BSC
+/// vault's behavior keeps cross-chain attestations consistent.
+const SECP256K1_HALF_N_BE: [u8; 32] = [
+    0x7F, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF,
+    0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFE,
+    0xBA, 0xAE, 0xDC, 0xE6, 0xAF, 0x48, 0xA0, 0x3B,
+    0xBF, 0xD2, 0x5E, 0x8C, 0xD0, 0x36, 0x41, 0x40,
+];
+
+fn is_low_s(s_be: &[u8]) -> bool {
+    // Lexicographic big-endian comparison is the correct numeric comparison
+    // for fixed-width unsigned ints.
+    s_be <= &SECP256K1_HALF_N_BE[..]
+}
+
 pub fn recover_address_from_signature(hash_hex: &str, signature_hex: &str) -> Result<String> {
     let hash = hex::decode(hash_hex.trim())?;
     if hash.len() != 32 {
@@ -600,6 +629,16 @@ pub fn recover_address_from_signature(hash_hex: &str, signature_hex: &str) -> Re
     if signature.len() != 65 {
         return Err(anyhow!(
             "signature must be 65 bytes (r||s||recovery_id) encoded as hex"
+        ));
+    }
+
+    // S1-4: reject high-s (signature malleability). Without this, every valid
+    // signature has a malleated twin that recovers the same address but has a
+    // different (r||s||v) byte layout, so `tx_hash` no longer uniquely
+    // identifies a signed transaction.
+    if !is_low_s(&signature[32..64]) {
+        return Err(anyhow!(
+            "signature has high-s; only low-s (EIP-2) signatures are accepted"
         ));
     }
 
