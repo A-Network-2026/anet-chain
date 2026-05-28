@@ -282,6 +282,16 @@ fn validate_epoch_seconds(epoch_seconds: u64) -> Result<u64> {
     if epoch_seconds == 0 {
         anyhow::bail!("epoch seconds must be greater than zero")
     }
+    // Defensive upper bound: prevents i64 cast overflow inside the consensus
+    // loop and guarantees the validator never schedules epochs longer than a
+    // day (any operator who wants longer should be forced to justify it via a
+    // code change, not an env var typo).
+    const MAX_EPOCH_SECONDS: u64 = 86_400; // 1 day
+    if epoch_seconds > MAX_EPOCH_SECONDS {
+        anyhow::bail!(
+            "epoch seconds {epoch_seconds} exceeds maximum {MAX_EPOCH_SECONDS} (1 day)"
+        )
+    }
 
     Ok(epoch_seconds)
 }

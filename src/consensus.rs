@@ -12,18 +12,22 @@ pub fn current_epoch_window(
     now: DateTime<Utc>,
     epoch_seconds: u64,
 ) -> (DateTime<Utc>, DateTime<Utc>) {
-    let epoch_seconds = epoch_seconds as i64;
-    let epoch_start_ts = now.timestamp() - now.timestamp().rem_euclid(epoch_seconds);
-    let epoch_end_ts = epoch_start_ts + epoch_seconds;
+    // Defensive lower bound: a 0-second epoch would divide-by-zero in
+    // rem_euclid. The startup validator (main.rs::validate_epoch_seconds)
+    // already rejects this, but consensus.rs is a library boundary — never
+    // trust the caller.
+    let epoch_seconds = epoch_seconds.max(1) as i64;
+    let now_ts = now.timestamp();
+    let epoch_start_ts = now_ts - now_ts.rem_euclid(epoch_seconds);
+    let epoch_end_ts = epoch_start_ts.saturating_add(epoch_seconds);
 
-    (
-        Utc.timestamp_opt(epoch_start_ts, 0)
-            .single()
-            .expect("valid epoch start"),
-        Utc.timestamp_opt(epoch_end_ts, 0)
-            .single()
-            .expect("valid epoch end"),
-    )
+    // Fall back to `now` if the chrono conversion ever fails (e.g. a wildly
+    // out-of-range timestamp on a misconfigured host). The block builder will
+    // then close an empty window and try again on the next tick, instead of
+    // panicking the consensus task and taking the whole node down.
+    let start = Utc.timestamp_opt(epoch_start_ts, 0).single().unwrap_or(now);
+    let end   = Utc.timestamp_opt(epoch_end_ts,   0).single().unwrap_or(now);
+    (start, end)
 }
 
 pub async fn run_consensus(state: SharedState, epoch_seconds: u64) -> Result<()> {
