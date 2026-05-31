@@ -23,6 +23,17 @@ pub const SYSTEM_FEE_RESERVE_ADDRESS: &str = "__tpow_fee_reserve__";
 pub const WANET_SYMBOL: &str = "WANET";
 const MAX_MEMPOOL_TRANSACTIONS: usize = 10_000;
 
+/// Synthetic, valid-format ANET address used as the sender for durable EVM
+/// bridge credits. It never holds real value: it is pre-funded in memory just
+/// before a credit block seals, and auto-funded on replay by
+/// `reconcile_replay_sender_balances`, so every treasury→recipient credit
+/// transaction reconstructs deterministically and nets the treasury to zero.
+pub const BRIDGE_TREASURY_ADDRESS: &str = "ANET000000000000000000000000000000000000";
+
+/// Memo prefix that marks a block transaction as an EVM bridge credit. Used to
+/// rebuild the idempotency dedup set from durable block history on startup.
+pub const BRIDGE_CREDIT_MEMO_PREFIX: &str = "bridge:evm:";
+
 pub type SharedState = Arc<RwLock<NodeState>>;
 
 /// Derive the active validator set from on-chain account state alone.
@@ -193,6 +204,9 @@ impl NodeState {
         let account_nonces = rebuild_account_nonces(&blocks)?;
         let dex_pools = rebuild_dex_pools_from_blocks(&blocks);
         let token_registry = rebuild_token_registry_from_blocks(&blocks);
+        // Reconstruct the EVM bridge dedup set from durable block history so a
+        // restart cannot allow the same BSC tx hash to be credited twice.
+        let processed_evm_bridge_hashes = collect_processed_bridge_hashes(&blocks);
 
         Ok(Self {
             chain_id: genesis.chain_id,
@@ -215,7 +229,7 @@ impl NodeState {
             last_web2_sync_error: None,
             validator_heartbeats: HashMap::new(),
             pending_mining_proofs: Vec::new(),
-            processed_evm_bridge_hashes: HashSet::new(),
+            processed_evm_bridge_hashes,
             processed_evm_activity_hashes: HashSet::new(),
         })
     }
@@ -778,6 +792,94 @@ impl NodeState {
         self.pending_block_event = Some("Admin: Credit ANET Test".to_string());
         self.pending_state_commit = true;
         Ok(new_balance)
+    }
+
+    /// Durably credit a bridged EVM swap to `recipient` by encoding it as a
+    /// real block transaction (a treasury → recipient transfer) rather than a
+    /// bare in-memory balance bump.
+    ///
+    /// The legacy `admin_credit_anet_test` path only mutated `accounts` in RAM
+    /// and stamped a cosmetic block-event label; because the credit was never a
+    /// block transaction, `replay_blocks` could not reconstruct it and the
+    /// balance evaporated on every node restart/redeploy. This path instead
+    /// appends a transaction to the block, which is persisted to Postgres and
+    /// re-applied on replay, so the credit is permanent.
+    ///
+    /// The synthetic sender (`BRIDGE_TREASURY_ADDRESS`) is pre-funded in memory
+    /// here so the next live `apply_block` debit cannot underflow; on replay the
+    /// identical top-up is reproduced by `reconcile_replay_sender_balances`,
+    /// keeping live and replay state byte-identical and netting the treasury to
+    /// zero. Returns the recipient's projected ANTS balance once the next block
+    /// seals.
+    pub fn queue_bridge_credit(
+        &mut self,
+        recipient: &str,
+        amount_ants: u64,
+        evm_tx_hash: &str,
+    ) -> Result<u64> {
+        if amount_ants == 0 {
+            return Err(anyhow!("bridge credit amount must be greater than zero"));
+        }
+
+        let recipient_norm = recipient.trim().to_uppercase();
+        if !crate::transaction::is_valid_anet_wallet(&recipient_norm) {
+            return Err(anyhow!("bridge credit recipient must be a valid ANET wallet"));
+        }
+        if recipient_norm == BRIDGE_TREASURY_ADDRESS {
+            return Err(anyhow!("bridge credit recipient must not be the treasury"));
+        }
+
+        let fee_ants = crate::transaction::MIN_FEE_ANTS;
+        let total_debit = amount_ants
+            .checked_add(fee_ants)
+            .ok_or_else(|| anyhow!("bridge credit total overflowed"))?;
+
+        // Pre-fund the in-memory treasury so the next live `apply_block` can
+        // debit it without underflowing. On replay this top-up is reproduced by
+        // `reconcile_replay_sender_balances`, so live and replay stay identical.
+        let treasury = self
+            .accounts
+            .entry(BRIDGE_TREASURY_ADDRESS.to_owned())
+            .or_insert_with(|| empty_account_state(BRIDGE_TREASURY_ADDRESS.to_owned()));
+        treasury.ants_balance = treasury
+            .ants_balance
+            .checked_add(total_debit)
+            .ok_or_else(|| anyhow!("bridge treasury balance overflowed"))?;
+
+        let memo = format!("{BRIDGE_CREDIT_MEMO_PREFIX}{}", evm_tx_hash.trim().to_lowercase());
+
+        // A legacy (unsigned) transaction: `Transaction::validate` accepts it on
+        // the strength of `validate_basic` alone, and `rebuild_account_nonces`
+        // skips `nonce == 0`, so repeated treasury credits never break nonce
+        // ordering for any real wallet.
+        let mint_tx = Transaction {
+            tx_type: "transfer".to_owned(),
+            from: BRIDGE_TREASURY_ADDRESS.to_owned(),
+            to: recipient_norm.clone(),
+            amount_ants,
+            fee_ants,
+            nonce: 0,
+            memo,
+            timestamp: Utc::now(),
+            chain_id: self.chain_id.clone(),
+            payload: serde_json::Value::Object(serde_json::Map::new()),
+            signature: String::new(),
+            tx_hash: String::new(),
+        };
+        self.mempool.push(mint_tx);
+
+        self.pending_block_event = Some(format!(
+            "EVM Bridge Credit: {amount_ants} ANTS → {recipient_norm}"
+        ));
+        self.pending_state_commit = true;
+
+        let projected = self
+            .accounts
+            .get(&recipient_norm)
+            .map(|account| account.ants_balance)
+            .unwrap_or(0)
+            .saturating_add(amount_ants);
+        Ok(projected)
     }
 
     /// Permanently burn `amount_ants` from `address` for an L1 → BSC
@@ -1981,6 +2083,25 @@ fn replay_blocks(accounts: &mut HashMap<String, AccountState>, blocks: &[Block])
     }
 
     Ok(())
+}
+
+/// Rebuild the EVM bridge idempotency set from durable block history. Each
+/// bridge credit is recorded as a transaction whose memo is
+/// `bridge:evm:<lowercase tx hash>`; scanning those once on startup restores
+/// the dedup guard that previously lived only in RAM.
+fn collect_processed_bridge_hashes(blocks: &[Block]) -> HashSet<String> {
+    let mut hashes = HashSet::new();
+    for block in blocks {
+        for transaction in &block.transactions {
+            if let Some(rest) = transaction.memo.strip_prefix(BRIDGE_CREDIT_MEMO_PREFIX) {
+                let hash = rest.trim().to_lowercase();
+                if !hash.is_empty() {
+                    hashes.insert(hash);
+                }
+            }
+        }
+    }
+    hashes
 }
 
 fn rebuild_account_nonces(blocks: &[Block]) -> Result<HashMap<String, u64>> {

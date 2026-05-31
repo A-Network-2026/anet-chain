@@ -1839,22 +1839,14 @@ async fn post_admin_bridge_evm_credit(
         ));
     }
 
-    // Credit the balance
+    // Credit the balance durably: queue_bridge_credit records the credit as a
+    // real block transaction (persisted to Postgres and re-applied on replay),
+    // so it survives node restarts/redeploys. The old admin_credit_anet_test
+    // path mutated only in-memory state + a cosmetic block label and was lost
+    // on every restart.
     let ants_balance = state
-        .admin_credit_anet_test(&recipient, request.amount_ants)
+        .queue_bridge_credit(&recipient, request.amount_ants, &evm_tx_hash_normalized)
         .map_err(bad_request)?;
-
-    // Record a descriptive block event so the explorer shows the bridge credit
-    let chain_id = state.chain_id.clone();
-    let event_label = format!(
-        "EVM Bridge Credit: {} ANTS → {} (BSC chain {} tx {})",
-        request.amount_ants,
-        recipient,
-        request.evm_chain_id.unwrap_or(56),
-        &request.evm_tx_hash[..std::cmp::min(18, request.evm_tx_hash.len())]
-    );
-    state.pending_block_event = Some(event_label.clone());
-    state.pending_state_commit = true;
 
     // Mark this tx hash as processed to prevent double-credits within this session
     state
@@ -1866,8 +1858,6 @@ async fn post_admin_bridge_evm_credit(
         Some(&recipient),
         Some("/admin/bridge/evm/credit"),
     );
-
-    let _ = chain_id; // suppress unused warning
 
     Ok((
         StatusCode::OK,
