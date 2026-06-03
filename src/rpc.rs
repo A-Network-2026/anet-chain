@@ -776,6 +776,7 @@ pub async fn run_server(state: SharedState, bind_addr: SocketAddr) -> Result<()>
         .route("/network/discovery", get(get_network_discovery))
         .route("/validators/heartbeats", get(get_validator_heartbeats))
         .route("/validators/heartbeat", post(post_validator_heartbeat))
+        .route("/validators", get(get_validators))
         .route("/mining/submit-proof", post(post_mining_proof))
         .route(
             "/explorer/login",
@@ -925,6 +926,14 @@ async fn get_network_discovery(AxumState(context): AxumState<RpcContext>) -> imp
 async fn get_validator_heartbeats(AxumState(context): AxumState<RpcContext>) -> impl IntoResponse {
     let state = context.state.read().await;
     Json(state.validator_heartbeat_views(120))
+}
+
+/// Read-only rich validator directory for the public explorer / scan page.
+/// Surfaces the real eligible set with sessions, session-weight voting power,
+/// bootstrap-vs-organic labels and live online status from heartbeats.
+async fn get_validators(AxumState(context): AxumState<RpcContext>) -> impl IntoResponse {
+    let state = context.state.read().await;
+    Json(state.validator_directory(120))
 }
 
 async fn post_validator_heartbeat(

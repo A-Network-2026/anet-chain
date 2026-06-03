@@ -120,6 +120,37 @@ pub struct ValidatorHeartbeatView {
     pub is_eligible: bool,
 }
 
+/// One seat in the read-only validator directory served to the explorer.
+#[derive(Debug, Clone, Serialize)]
+pub struct ValidatorView {
+    pub rank: usize,
+    pub address: String,
+    pub sessions: u64,
+    pub anet_balance: String,
+    pub ants_balance: u64,
+    pub eligible: bool,
+    pub is_bootstrap: bool,
+    /// Share of total eligible session weight, in basis points (0–10000).
+    pub voting_power_bps: u32,
+    pub online: bool,
+    pub last_seen_at: Option<DateTime<Utc>>,
+    pub endpoint: Option<String>,
+    pub client_version: Option<String>,
+}
+
+/// Aggregate view of the active validator set for the public explorer.
+#[derive(Debug, Clone, Serialize)]
+pub struct ValidatorDirectory {
+    pub threshold_sessions: u64,
+    pub max_validators: usize,
+    pub total_eligible: usize,
+    pub bootstrap_count: usize,
+    pub organic_count: usize,
+    pub online_count: usize,
+    pub total_session_weight: u64,
+    pub validators: Vec<ValidatorView>,
+}
+
 #[derive(Debug, Clone)]
 pub struct ValidatorHeartbeatState {
     pub endpoint: Option<String>,
@@ -156,6 +187,11 @@ pub struct NodeState {
     pub last_web2_sync_at: Option<DateTime<Utc>>,
     pub last_web2_sync_error: Option<String>,
     pub validator_heartbeats: HashMap<String, ValidatorHeartbeatState>,
+    /// Operator-seeded bootstrap (Satoshi-mode) validator addresses. Tracked
+    /// only so the read-only explorer can label seats as bootstrap vs organic.
+    /// Has no effect on consensus or validator selection (which is derived
+    /// purely from on-chain session counts).
+    pub bootstrap_validators: Vec<String>,
     pub pending_mining_proofs: Vec<PendingMiningProof>,
     /// In-memory dedup set for EVM bridge credits — prevents double-crediting the
     /// same BSC tx hash within a server session. Populated in post_admin_bridge_evm_credit.
@@ -228,6 +264,7 @@ impl NodeState {
             last_web2_sync_at: None,
             last_web2_sync_error: None,
             validator_heartbeats: HashMap::new(),
+            bootstrap_validators: Vec::new(),
             pending_mining_proofs: Vec::new(),
             processed_evm_bridge_hashes,
             processed_evm_activity_hashes: HashSet::new(),
@@ -301,6 +338,11 @@ impl NodeState {
             if normalized.is_empty() {
                 continue;
             }
+            // Remember the seat as bootstrap so the explorer can label it.
+            // This is display-only metadata; it never alters selection.
+            if !self.bootstrap_validators.contains(&normalized) {
+                self.bootstrap_validators.push(normalized.clone());
+            }
             let entry = self
                 .accounts
                 .entry(normalized.clone())
@@ -365,6 +407,73 @@ impl NodeState {
 
         entries.sort_by(|left, right| right.last_seen_at.cmp(&left.last_seen_at));
         entries
+    }
+
+    /// Build a rich, read-only directory of the active validator set for the
+    /// public explorer. Combines the deterministically-derived eligible set
+    /// (sessions DESC) with live heartbeat status and a session-weight voting
+    /// power share. Pure read — never mutates state or touches consensus.
+    pub fn validator_directory(&self, online_window_seconds: i64) -> ValidatorDirectory {
+        let cutoff = Utc::now() - chrono::Duration::seconds(online_window_seconds.max(1));
+        let total_session_weight: u64 = self
+            .eligible_miners
+            .iter()
+            .filter_map(|addr| self.accounts.get(addr))
+            .map(|account| account.sessions)
+            .sum();
+
+        let mut validators = Vec::with_capacity(self.eligible_miners.len());
+        let mut bootstrap_count = 0_usize;
+        let mut online_count = 0_usize;
+
+        for (idx, addr) in self.eligible_miners.iter().enumerate() {
+            let account = self.accounts.get(addr);
+            let sessions = account.map(|a| a.sessions).unwrap_or(0);
+            let ants_balance = account.map(|a| a.ants_balance).unwrap_or(0);
+            let is_bootstrap = self.bootstrap_validators.iter().any(|b| b == addr);
+            if is_bootstrap {
+                bootstrap_count += 1;
+            }
+            let heartbeat = self.validator_heartbeats.get(addr);
+            let online = heartbeat
+                .map(|h| h.last_seen_at >= cutoff)
+                .unwrap_or(false);
+            if online {
+                online_count += 1;
+            }
+            let voting_power_bps = if total_session_weight > 0 {
+                ((sessions as u128 * 10_000u128) / total_session_weight as u128) as u32
+            } else {
+                0
+            };
+
+            validators.push(ValidatorView {
+                rank: idx + 1,
+                address: addr.clone(),
+                sessions,
+                anet_balance: format_anet_fixed(ants_balance),
+                ants_balance,
+                eligible: true,
+                is_bootstrap,
+                voting_power_bps,
+                online,
+                last_seen_at: heartbeat.map(|h| h.last_seen_at),
+                endpoint: heartbeat.and_then(|h| h.endpoint.clone()),
+                client_version: heartbeat.and_then(|h| h.client_version.clone()),
+            });
+        }
+
+        let total_eligible = validators.len();
+        ValidatorDirectory {
+            threshold_sessions: crate::activation::MIN_SESSIONS_FOR_ANET,
+            max_validators: crate::activation::MAX_VALIDATORS,
+            total_eligible,
+            bootstrap_count,
+            organic_count: total_eligible.saturating_sub(bootstrap_count),
+            online_count,
+            total_session_weight,
+            validators,
+        }
     }
 
     pub fn record_mining_proof(&mut self, miner: String, proof_hash: String, difficulty: u32) {
