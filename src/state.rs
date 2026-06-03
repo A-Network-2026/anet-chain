@@ -66,6 +66,100 @@ pub fn compute_validators_from_accounts(
         .collect()
 }
 
+/// Minimum number of independent *organic* validators that must exist before
+/// every operator-seeded bootstrap seat is automatically retired.
+///
+/// An organic validator is any account with `sessions >= MIN_SESSIONS_FOR_ANET`
+/// that was **not** placed there by `seed_bootstrap_validators`. Until this many
+/// organic validators are eligible, bootstrap seats are used only to *backfill*
+/// the active set so block production never halts. The instant organic
+/// validators reach this quorum, all bootstrap seats drop out of the active set
+/// — no operator action, no governance vote. This mirrors Bitcoin's earliest
+/// era ending automatically as independent miners came online (the `21` is a
+/// deliberate nod to Bitcoin's recurring 21 motif and a sane decentralization
+/// floor).
+pub const BOOTSTRAP_SUNSET_ORGANIC_QUORUM: usize = 21;
+
+/// Compute the active validator set with automatic, Bitcoin-style bootstrap
+/// sunset.
+///
+/// This is the bootstrap-aware superset of [`compute_validators_from_accounts`]
+/// and is the function the running node uses to seat validators. It is still
+/// fully deterministic and referentially transparent: given the same accounts
+/// map and the same bootstrap address list, every node computes the identical
+/// vector without consulting any external service.
+///
+/// Rules:
+///   1. Organic validators (eligible accounts that are *not* bootstrap seats)
+///      always take seats first, ranked by sessions DESC then address ASC.
+///   2. If at least [`BOOTSTRAP_SUNSET_ORGANIC_QUORUM`] organic validators are
+///      eligible, bootstrap seats are retired entirely — the set is 100%
+///      organic.
+///   3. Otherwise, bootstrap seats backfill the remaining capacity (also ranked
+///      deterministically) only up to `MAX_VALIDATORS`, keeping the chain live
+///      during the earliest phase. As organic validators join, the number of
+///      backfilled bootstrap seats shrinks automatically.
+pub fn compute_active_validator_set(
+    accounts: &HashMap<String, AccountState>,
+    bootstrap: &[String],
+) -> Vec<String> {
+    let bootstrap_set: HashSet<&str> = bootstrap.iter().map(|s| s.as_str()).collect();
+
+    let mut organic: Vec<&AccountState> = accounts
+        .values()
+        .filter(|a| {
+            a.sessions >= crate::activation::MIN_SESSIONS_FOR_ANET
+                && !bootstrap_set.contains(a.address.as_str())
+        })
+        .collect();
+    organic.sort_by(|a, b| {
+        b.sessions
+            .cmp(&a.sessions)
+            .then_with(|| a.address.cmp(&b.address))
+    });
+
+    // Auto-sunset: enough independent organic validators exist — retire all
+    // bootstrap seats and run a fully organic set.
+    if organic.len() >= BOOTSTRAP_SUNSET_ORGANIC_QUORUM {
+        return organic
+            .into_iter()
+            .take(crate::activation::MAX_VALIDATORS)
+            .map(|a| a.address.clone())
+            .collect();
+    }
+
+    // Below quorum: organic first, then backfill remaining seats with bootstrap
+    // so block production never halts during the bootstrap phase.
+    let mut result: Vec<String> = organic
+        .iter()
+        .take(crate::activation::MAX_VALIDATORS)
+        .map(|a| a.address.clone())
+        .collect();
+
+    if result.len() < crate::activation::MAX_VALIDATORS {
+        let mut boot: Vec<&AccountState> = accounts
+            .values()
+            .filter(|a| {
+                a.sessions >= crate::activation::MIN_SESSIONS_FOR_ANET
+                    && bootstrap_set.contains(a.address.as_str())
+            })
+            .collect();
+        boot.sort_by(|a, b| {
+            b.sessions
+                .cmp(&a.sessions)
+                .then_with(|| a.address.cmp(&b.address))
+        });
+        for a in boot {
+            if result.len() >= crate::activation::MAX_VALIDATORS {
+                break;
+            }
+            result.push(a.address.clone());
+        }
+    }
+
+    result
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct AccountState {
     pub address: String,
@@ -148,6 +242,12 @@ pub struct ValidatorDirectory {
     pub organic_count: usize,
     pub online_count: usize,
     pub total_session_weight: u64,
+    /// Number of independent organic validators required before all bootstrap
+    /// seats are automatically retired.
+    pub sunset_quorum: usize,
+    /// True once the network is running fully organic — every operator-seeded
+    /// bootstrap validator has been auto-retired from the active set.
+    pub bootstrap_retired: bool,
     pub validators: Vec<ValidatorView>,
 }
 
@@ -307,7 +407,8 @@ impl NodeState {
                 });
         }
         // On-chain truth wins. The `validators` argument is informational.
-        self.eligible_miners = compute_validators_from_accounts(&self.accounts);
+        self.eligible_miners =
+            compute_active_validator_set(&self.accounts, &self.bootstrap_validators);
     }
 
     /// Seed bootstrap validators (Satoshi-mode).
@@ -319,15 +420,15 @@ impl NodeState {
     /// To mirror Bitcoin's earliest era (Satoshi mining the first ~14k blocks
     /// largely alone, with no governance vote to enable him), this method
     /// admits a small operator-controlled set of addresses into the on-chain
-    /// accounts map at exactly `MIN_SESSIONS_FOR_ANET` sessions. They then
-    /// qualify under the same deterministic rule everyone else does — no
-    /// override, no privileged code path, no separate registry.
+    /// accounts map at exactly `MIN_SESSIONS_FOR_ANET` sessions and records
+    /// them as bootstrap seats. They keep the chain producing blocks during the
+    /// earliest phase via the backfill rule in [`compute_active_validator_set`].
     ///
-    /// Sunset is automatic: as soon as any organic account exceeds the
-    /// bootstrap session count, the sort in `compute_validators_from_accounts`
-    /// (sessions DESC, address ASC) demotes the bootstrap seat. When 2,100
-    /// organic validators surpass `MIN_SESSIONS_FOR_ANET`, the bootstrap seats
-    /// fall out of the top-N entirely and stop signing.
+    /// Sunset is fully automatic and requires no operator action: organic
+    /// validators always outrank bootstrap seats, so the number of seated
+    /// bootstrap validators shrinks as the network grows, and once
+    /// [`BOOTSTRAP_SUNSET_ORGANIC_QUORUM`] independent organic validators are
+    /// eligible, every bootstrap seat is retired from the active set at once.
     ///
     /// This call is idempotent and never decreases an existing session count,
     /// so re-running it on every periodic Web2 sync is safe.
@@ -360,7 +461,8 @@ impl NodeState {
             }
         }
         if seeded > 0 {
-            self.eligible_miners = compute_validators_from_accounts(&self.accounts);
+            self.eligible_miners =
+                compute_active_validator_set(&self.accounts, &self.bootstrap_validators);
         }
         seeded
     }
@@ -464,14 +566,18 @@ impl NodeState {
         }
 
         let total_eligible = validators.len();
+        let organic_count = total_eligible.saturating_sub(bootstrap_count);
         ValidatorDirectory {
             threshold_sessions: crate::activation::MIN_SESSIONS_FOR_ANET,
             max_validators: crate::activation::MAX_VALIDATORS,
             total_eligible,
             bootstrap_count,
-            organic_count: total_eligible.saturating_sub(bootstrap_count),
+            organic_count,
             online_count,
             total_session_weight,
+            sunset_quorum: BOOTSTRAP_SUNSET_ORGANIC_QUORUM,
+            bootstrap_retired: bootstrap_count == 0
+                && !self.bootstrap_validators.is_empty(),
             validators,
         }
     }
@@ -596,7 +702,9 @@ impl NodeState {
         // function of on-chain state; any account that just crossed
         // `MIN_SESSIONS_FOR_ANET` becomes a validator on the next block, and
         // any account that fell below (e.g. via clawback above) drops out.
-        self.eligible_miners = compute_validators_from_accounts(&self.accounts);
+        // Bootstrap seats auto-sunset once enough organic validators exist.
+        self.eligible_miners =
+            compute_active_validator_set(&self.accounts, &self.bootstrap_validators);
 
         if removed_ants > 0 {
             tracing::info!(
@@ -2761,5 +2869,52 @@ mod tests {
         let b = super::compute_validators_from_accounts(&accounts);
         assert_eq!(a, b);
         assert_eq!(a[0], "W"); // highest sessions
+    }
+
+    #[test]
+    fn bootstrap_backfills_when_no_organic_validators() {
+        // Only bootstrap seats are eligible — they must keep the chain live.
+        let mut accounts = std::collections::HashMap::new();
+        accounts.insert("BOOT1".to_owned(), account("BOOT1", 1_000));
+        accounts.insert("BOOT2".to_owned(), account("BOOT2", 1_000));
+        let bootstrap = vec!["BOOT1".to_owned(), "BOOT2".to_owned()];
+
+        let validators = super::compute_active_validator_set(&accounts, &bootstrap);
+        assert_eq!(validators.len(), 2);
+        assert!(validators.contains(&"BOOT1".to_owned()));
+        assert!(validators.contains(&"BOOT2".to_owned()));
+    }
+
+    #[test]
+    fn organic_validators_outrank_bootstrap_below_quorum() {
+        // One organic validator + bootstrap seats, still below the sunset
+        // quorum: organic is seated first, bootstrap backfills the rest.
+        let mut accounts = std::collections::HashMap::new();
+        accounts.insert("ORGANIC".to_owned(), account("ORGANIC", 5_000));
+        accounts.insert("BOOT1".to_owned(), account("BOOT1", 1_000));
+        let bootstrap = vec!["BOOT1".to_owned()];
+
+        let validators = super::compute_active_validator_set(&accounts, &bootstrap);
+        assert_eq!(validators[0], "ORGANIC"); // organic ranked first
+        assert!(validators.contains(&"BOOT1".to_owned())); // bootstrap backfills
+    }
+
+    #[test]
+    fn bootstrap_fully_retires_at_organic_quorum() {
+        // Exactly the quorum of organic validators exists — every bootstrap
+        // seat must drop out of the active set automatically.
+        let mut accounts = std::collections::HashMap::new();
+        for i in 0..super::BOOTSTRAP_SUNSET_ORGANIC_QUORUM {
+            let addr = format!("ORG{:040}", i);
+            accounts.insert(addr.clone(), account(&addr, 2_000));
+        }
+        accounts.insert("BOOT1".to_owned(), account("BOOT1", 1_000));
+        accounts.insert("BOOT2".to_owned(), account("BOOT2", 1_000));
+        let bootstrap = vec!["BOOT1".to_owned(), "BOOT2".to_owned()];
+
+        let validators = super::compute_active_validator_set(&accounts, &bootstrap);
+        assert_eq!(validators.len(), super::BOOTSTRAP_SUNSET_ORGANIC_QUORUM);
+        assert!(!validators.contains(&"BOOT1".to_owned()));
+        assert!(!validators.contains(&"BOOT2".to_owned()));
     }
 }
