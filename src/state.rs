@@ -301,6 +301,13 @@ pub struct NodeState {
     /// In-memory dedup set for EVM wallet activity events (send/swap) — prevents
     /// duplicate block events for the same BSC tx hash within a server session.
     pub processed_evm_activity_hashes: HashSet<String>,
+    /// Addresses that have received at least one EVM bridge credit. These
+    /// holders paid real value (USDC/BNB) for their ANET, so — unlike mined
+    /// ANTS — their balance is NOT subject to the `MIN_SESSIONS_FOR_ANET`
+    /// activation gate that guards spending/transfer/DEX. Rebuilt durably on
+    /// startup from block memos (`bridge:evm:<hash>`) via
+    /// `collect_bridge_funded_accounts`, so the exemption survives restarts.
+    pub bridge_funded_accounts: HashSet<String>,
 }
 
 impl NodeState {
@@ -343,6 +350,9 @@ impl NodeState {
         // Reconstruct the EVM bridge dedup set from durable block history so a
         // restart cannot allow the same BSC tx hash to be credited twice.
         let processed_evm_bridge_hashes = collect_processed_bridge_hashes(&blocks);
+        // Reconstruct the set of bridge-funded recipients so the
+        // session-gate exemption for real (paid-for) ANET survives restarts.
+        let bridge_funded_accounts = collect_bridge_funded_accounts(&blocks);
 
         Ok(Self {
             chain_id: genesis.chain_id,
@@ -368,6 +378,7 @@ impl NodeState {
             pending_mining_proofs: Vec::new(),
             processed_evm_bridge_hashes,
             processed_evm_activity_hashes: HashSet::new(),
+            bridge_funded_accounts,
         })
     }
 
@@ -817,12 +828,19 @@ impl NodeState {
             return Err(anyhow!("mempool is full"));
         }
 
+        // Bridge-funded holders paid real value for their ANET, so their
+        // balance is exempt from the mined-ANTS activation gate on both the
+        // send and receive side.
+        let sender_bridge_funded = self.bridge_funded_accounts.contains(&transaction.from);
+        let recipient_bridge_funded = self.bridge_funded_accounts.contains(&transaction.to);
+
         let sender = self
             .accounts
             .get(&transaction.from)
             .ok_or_else(|| anyhow!("sender account not found in state"))?;
 
         if !Self::allow_ineligible_wallet_test_mode()
+            && !sender_bridge_funded
             && sender.sessions < crate::activation::MIN_SESSIONS_FOR_ANET
         {
             return Err(anyhow!(
@@ -836,6 +854,7 @@ impl NodeState {
         })?;
 
         if !Self::allow_ineligible_wallet_test_mode()
+            && !recipient_bridge_funded
             && recipient.sessions < crate::activation::MIN_SESSIONS_FOR_ANET
         {
             return Err(anyhow!(
@@ -1089,6 +1108,11 @@ impl NodeState {
             "EVM Bridge Credit: {amount_ants} ANTS → {recipient_norm}"
         ));
         self.pending_state_commit = true;
+
+        // Mark the recipient as bridge-funded so their paid-for ANET is exempt
+        // from the mined-ANTS activation gate (they can swap/transfer it even
+        // with fewer than MIN_SESSIONS_FOR_ANET sessions).
+        self.bridge_funded_accounts.insert(recipient_norm.clone());
 
         let projected = self
             .accounts
@@ -2108,11 +2132,16 @@ impl NodeState {
     }
 
     fn ensure_eligible_account_mut(&mut self, address: &str) -> Result<&mut AccountState> {
+        // Bridge-funded holders bought their ANET with real value; exempt them
+        // from the mined-ANTS activation gate on the native DEX. Checked before
+        // the mutable borrow of `self.accounts`.
+        let bridge_funded = self.bridge_funded_accounts.contains(address);
         let account = self
             .accounts
             .get_mut(address)
             .ok_or_else(|| anyhow!("account not found"))?;
         if !Self::allow_ineligible_wallet_test_mode()
+            && !bridge_funded
             && account.sessions < crate::activation::MIN_SESSIONS_FOR_ANET
         {
             return Err(anyhow!(
@@ -2319,6 +2348,27 @@ fn collect_processed_bridge_hashes(blocks: &[Block]) -> HashSet<String> {
         }
     }
     hashes
+}
+
+/// Rebuild the set of bridge-funded recipient addresses from durable block
+/// history. Each bridge credit is a `BRIDGE_TREASURY_ADDRESS` → recipient
+/// transfer whose memo is `bridge:evm:<hash>`; the recipient (`to`) of any such
+/// transaction holds paid-for ANET and is therefore exempt from the
+/// `MIN_SESSIONS_FOR_ANET` spend gate. Scanning once on startup restores the
+/// exemption that would otherwise live only in RAM.
+fn collect_bridge_funded_accounts(blocks: &[Block]) -> HashSet<String> {
+    let mut funded = HashSet::new();
+    for block in blocks {
+        for transaction in &block.transactions {
+            if transaction.memo.starts_with(BRIDGE_CREDIT_MEMO_PREFIX) {
+                let recipient = transaction.to.trim().to_uppercase();
+                if !recipient.is_empty() {
+                    funded.insert(recipient);
+                }
+            }
+        }
+    }
+    funded
 }
 
 fn rebuild_account_nonces(blocks: &[Block]) -> Result<HashMap<String, u64>> {
