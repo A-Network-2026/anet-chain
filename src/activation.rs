@@ -11,6 +11,20 @@ pub const ANTS_PER_SESSION: u64 = 4_882_812;
 pub const ANTS_PER_ANET: u64 = 100_000_000;
 pub const MIN_SESSIONS_FOR_ANET: u64 = 1_000;
 
+/// THE single source-of-truth eligibility predicate.
+///
+/// "A wallet is eligible once it has completed at least
+/// `MIN_SESSIONS_FOR_ANET` sessions." This rule is referenced by the chain's
+/// validator selection (`state::compute_validators_from_accounts`) AND must be
+/// mirrored *byte-for-byte* by the Web2 backend's `is_eligible` computation and
+/// by the signed session-oracle (`oracle::SignedSessionSnapshot`). Defining it
+/// in one place is what keeps Web2 logic and on-chain consensus consistent:
+/// neither side may invent its own threshold.
+#[inline]
+pub fn is_session_eligible(sessions: u64) -> bool {
+    sessions >= MIN_SESSIONS_FOR_ANET
+}
+
 /// Hard cap on the size of the active validator set.
 ///
 /// Bitcoin-aligned design choice: small, deterministic, ungovernable.

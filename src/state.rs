@@ -52,7 +52,7 @@ pub fn compute_validators_from_accounts(
 ) -> Vec<String> {
     let mut eligible: Vec<&AccountState> = accounts
         .values()
-        .filter(|a| a.sessions >= crate::activation::MIN_SESSIONS_FOR_ANET)
+        .filter(|a| crate::activation::is_session_eligible(a.sessions))
         .collect();
     eligible.sort_by(|a, b| {
         b.sessions
@@ -108,7 +108,7 @@ pub fn compute_active_validator_set(
     let mut organic: Vec<&AccountState> = accounts
         .values()
         .filter(|a| {
-            a.sessions >= crate::activation::MIN_SESSIONS_FOR_ANET
+            crate::activation::is_session_eligible(a.sessions)
                 && !bootstrap_set.contains(a.address.as_str())
         })
         .collect();
@@ -140,7 +140,7 @@ pub fn compute_active_validator_set(
         let mut boot: Vec<&AccountState> = accounts
             .values()
             .filter(|a| {
-                a.sessions >= crate::activation::MIN_SESSIONS_FOR_ANET
+                crate::activation::is_session_eligible(a.sessions)
                     && bootstrap_set.contains(a.address.as_str())
             })
             .collect();
@@ -197,6 +197,18 @@ pub struct NetworkSummary {
     pub has_pending_block_work: bool,
     pub last_web2_sync_at: Option<DateTime<Utc>>,
     pub last_web2_sync_error: Option<String>,
+}
+
+/// Phase 0 (decentralization): minimal chain-tip descriptor served at
+/// `/sync/head` and consumed by follower nodes. `Deserialize` is derived so a
+/// follower can parse a peer's head directly into this type.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SyncHead {
+    pub chain_id: String,
+    pub genesis_hash: String,
+    pub tip_height: Option<u64>,
+    pub tip_hash: String,
+    pub block_count: u64,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -420,6 +432,50 @@ impl NodeState {
         // On-chain truth wins. The `validators` argument is informational.
         self.eligible_miners =
             compute_active_validator_set(&self.accounts, &self.bootstrap_validators);
+    }
+
+    /// Apply a *verified* signed session-oracle snapshot.
+    ///
+    /// This is the consistent, auditable replacement for trusting raw
+    /// PostgreSQL session counts: the caller MUST have already verified the
+    /// snapshot signature against the configured oracle address
+    /// (`oracle::verify_session_snapshot`) before calling this. Session counts
+    /// are applied **monotonically** — a wallet's session count is never
+    /// lowered by a snapshot — so a replayed or out-of-order snapshot can only
+    /// ever be a no-op, never a demotion. After applying, the validator set is
+    /// re-derived from on-chain account state by the same deterministic rule
+    /// used everywhere else, so Web2 supplies the input and the chain alone
+    /// decides eligibility.
+    ///
+    /// Returns the number of accounts whose session count increased.
+    pub fn apply_session_oracle(&mut self, entries: &[(String, u64)]) -> usize {
+        let mut updated = 0_usize;
+        for (raw_wallet, sessions) in entries {
+            let wallet = raw_wallet.trim().to_uppercase();
+            if wallet.is_empty() {
+                continue;
+            }
+            let entry = self
+                .accounts
+                .entry(wallet.clone())
+                .or_insert(AccountState {
+                    address: wallet.clone(),
+                    ants_balance: 0,
+                    activated_ants: 0,
+                    total_activated_ants: 0,
+                    sessions: 0,
+                    asset_balances: HashMap::new(),
+                });
+            if *sessions > entry.sessions {
+                entry.sessions = *sessions;
+                updated += 1;
+            }
+        }
+        if updated > 0 {
+            self.eligible_miners =
+                compute_active_validator_set(&self.accounts, &self.bootstrap_validators);
+        }
+        updated
     }
 
     /// Seed bootstrap validators (Satoshi-mode).
@@ -751,6 +807,49 @@ impl NodeState {
         }
 
         self.blocks.iter().find(|block| block.hash == id).cloned()
+    }
+
+    /// Phase 0 (decentralization): contiguous range of blocks by height for
+    /// observer/follower nodes to catch up incrementally. Returns blocks with
+    /// `from <= block_height <= to`, ascending by height, capped at `max` items
+    /// so a single sync request can never pull the entire chain into memory.
+    /// Heights are matched by value (not slice index) so this stays correct
+    /// even if the in-memory `blocks` vec is ever pruned or snapshot-based.
+    pub fn blocks_in_range(&self, from: u64, to: u64, max: usize) -> Vec<Block> {
+        if to < from || max == 0 {
+            return Vec::new();
+        }
+        self.blocks
+            .iter()
+            .filter(|block| block.block_height >= from && block.block_height <= to)
+            .take(max)
+            .cloned()
+            .collect()
+    }
+
+    /// Phase 0 (decentralization): the minimal chain-tip descriptor a follower
+    /// needs to (a) confirm it is talking to the same chain (chain_id +
+    /// genesis_hash) and (b) know how far it must sync (tip height + hash).
+    /// `genesis_hash` is the hash of block 0; if the chain has no blocks yet
+    /// both hashes are empty strings.
+    pub fn sync_head(&self) -> SyncHead {
+        let genesis_hash = self
+            .blocks
+            .first()
+            .map(|block| block.hash.clone())
+            .unwrap_or_default();
+        let (tip_height, tip_hash) = self
+            .blocks
+            .last()
+            .map(|block| (Some(block.block_height), block.hash.clone()))
+            .unwrap_or((None, String::new()));
+        SyncHead {
+            chain_id: self.chain_id.clone(),
+            genesis_hash,
+            tip_height,
+            tip_hash,
+            block_count: self.blocks.len() as u64,
+        }
     }
 
     pub fn account_view(&self, address: &str) -> Option<AccountView> {

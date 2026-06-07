@@ -5,8 +5,10 @@ mod consensus;
 mod db;
 mod dex;
 mod events;
+mod oracle;
 mod rpc;
 mod state;
+mod sync;
 mod token;
 mod transaction;
 
@@ -44,6 +46,21 @@ struct Cli {
 
     #[arg(long)]
     epoch_seconds: Option<u64>,
+
+    /// Phase 0 (decentralization): run as a standalone read-only chain
+    /// verifier against the given peer node base URL (e.g.
+    /// `https://explorer.a-network.net`). Independently re-verifies the full
+    /// hash chain and every transaction signature; never touches a database.
+    #[arg(long)]
+    verify_peer: Option<String>,
+
+    /// With `--verify-peer`, assert the peer reports exactly this chain id.
+    #[arg(long)]
+    expect_chain_id: Option<String>,
+
+    /// With `--verify-peer`, run a single pass and exit instead of polling.
+    #[arg(long)]
+    verify_once: bool,
 }
 
 #[tokio::main]
@@ -53,6 +70,20 @@ async fn main() -> Result<()> {
     validate_production_safety_flags()?;
 
     let cli = Cli::parse();
+
+    // Phase 0: standalone chain verifier. Handled before the node-mode check so
+    // it needs none of init_genesis/start_node/bootstrap and no database.
+    if let Some(peer) = cli.verify_peer.clone() {
+        let interval = Duration::from_secs(verify_interval_seconds());
+        return sync::run_verifier(
+            peer,
+            cli.expect_chain_id.clone(),
+            interval,
+            cli.verify_once,
+        )
+        .await;
+    }
+
     if !cli.init_genesis && !cli.start_node && !cli.bootstrap {
         Cli::command().print_help()?;
         println!();
@@ -249,6 +280,14 @@ fn resolve_bind_addr(bind: Option<String>) -> Result<SocketAddr> {
     let bind = bind.unwrap_or_else(|| format!("0.0.0.0:{default_port}"));
     bind.parse()
         .with_context(|| format!("failed to parse bind address {bind}"))
+}
+
+fn verify_interval_seconds() -> u64 {
+    std::env::var("ANET_VERIFY_INTERVAL_SECONDS")
+        .ok()
+        .and_then(|value| value.trim().parse::<u64>().ok())
+        .filter(|seconds| *seconds > 0)
+        .unwrap_or(60)
 }
 
 fn resolve_epoch_seconds(epoch_seconds: Option<u64>) -> Result<u64> {

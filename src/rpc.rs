@@ -220,6 +220,13 @@ struct ExplorerLoginForm {
 #[derive(Debug, Deserialize, Default)]
 struct BlocksQuery {
     limit: Option<usize>,
+    /// Phase 0 sync: inclusive lower height bound. When `from` is set the
+    /// endpoint returns a contiguous ascending range instead of the latest tail,
+    /// so follower nodes can catch up incrementally.
+    from: Option<u64>,
+    /// Phase 0 sync: inclusive upper height bound. Defaults to the chain tip
+    /// when omitted. Ignored unless `from` is also set.
+    to: Option<u64>,
 }
 
 // ── Genesis Admin structs ──────────────────────────────────────────────────
@@ -411,6 +418,11 @@ struct BridgeBurnByIdQuery {
 
 const BRIDGE_BURN_LONGPOLL_MAX_MS: u64 = 25_000;
 const BRIDGE_BURN_LONGPOLL_TICK_MS: u64 = 400;
+
+/// Phase 0 sync: maximum number of blocks returned by a single
+/// `GET /blocks?from=&to=` range request. Followers paginate by advancing
+/// `from` to `last_returned_height + 1` until they reach the peer's tip.
+const BLOCK_SYNC_PAGE_MAX: usize = 256;
 
 fn is_terminal_burn_status(status: &str) -> bool {
     matches!(status, "released" | "failed" | "skipped")
@@ -697,6 +709,7 @@ pub async fn run_server(state: SharedState, bind_addr: SocketAddr) -> Result<()>
         .route("/blocks", get(get_blocks))
         .route("/blocks/:id", get(get_block))
         .route("/blocks/height/:height", get(get_block_by_height))
+        .route("/sync/head", get(get_sync_head))
         .route("/accounts/:address", get(get_account))
         .route("/transactions", post(post_transaction))
         .route("/transaction", post(post_transaction))
@@ -777,6 +790,7 @@ pub async fn run_server(state: SharedState, bind_addr: SocketAddr) -> Result<()>
         .route("/validators/heartbeats", get(get_validator_heartbeats))
         .route("/validators/heartbeat", post(post_validator_heartbeat))
         .route("/validators", get(get_validators))
+        .route("/oracle/session-snapshot", post(post_session_oracle_snapshot))
         .route("/mining/submit-proof", post(post_mining_proof))
         .route(
             "/explorer/login",
@@ -1025,6 +1039,107 @@ async fn post_validator_heartbeat(
         status: "ok",
         wallet: auth_wallet,
         active_validator_heartbeats: active,
+    })
+    .into_response()
+}
+
+/// Configured Web2 session-oracle address. When unset, the chain has no oracle
+/// authority and the signed-snapshot endpoint is disabled (returns 503), so
+/// operators must opt in explicitly by publishing their oracle address.
+fn resolved_oracle_address() -> Option<String> {
+    std::env::var("ANET_WEB2_ORACLE_ADDRESS")
+        .ok()
+        .map(|value| value.trim().to_uppercase())
+        .filter(|value| !value.is_empty())
+}
+
+/// Maximum accepted age of a signed session snapshot, in seconds. Guards
+/// against replay of an old validator set. Default 900s (15 min); set 0 to
+/// disable the freshness check entirely.
+fn oracle_max_age_seconds() -> i64 {
+    std::env::var("ANET_ORACLE_MAX_AGE_SECONDS")
+        .ok()
+        .and_then(|value| value.trim().parse::<i64>().ok())
+        .filter(|seconds| *seconds >= 0)
+        .unwrap_or(900)
+}
+
+#[derive(Debug, Serialize)]
+struct SessionOracleResponse {
+    status: &'static str,
+    accounts_updated: usize,
+    eligible_validators: usize,
+}
+
+/// Ingest a signed Web2 session-oracle snapshot.
+///
+/// The signature on the snapshot IS the authorization — no admin key required.
+/// The chain verifies the snapshot recovers to the configured
+/// `ANET_WEB2_ORACLE_ADDRESS`, then applies the session counts monotonically
+/// and re-derives the validator set from on-chain state. This is the auditable
+/// Web2→consensus boundary: any third party can replay the same verification.
+async fn post_session_oracle_snapshot(
+    AxumState(context): AxumState<RpcContext>,
+    Json(snapshot): Json<crate::oracle::SignedSessionSnapshot>,
+) -> impl IntoResponse {
+    let oracle_address = match resolved_oracle_address() {
+        Some(address) => address,
+        None => {
+            return (
+                StatusCode::SERVICE_UNAVAILABLE,
+                Json(ApiError {
+                    error: "session oracle is not configured on this node".to_owned(),
+                }),
+            )
+                .into_response();
+        }
+    };
+
+    let chain_id = {
+        let state = context.state.read().await;
+        state.chain_id.clone()
+    };
+
+    let verified = match crate::oracle::verify_session_snapshot(
+        &snapshot,
+        &oracle_address,
+        &chain_id,
+        oracle_max_age_seconds(),
+    ) {
+        Ok(verified) => verified,
+        Err(error) => {
+            return (
+                StatusCode::BAD_REQUEST,
+                Json(ApiError {
+                    error: error.to_string(),
+                }),
+            )
+                .into_response();
+        }
+    };
+
+    let entries: Vec<(String, u64)> = verified
+        .entries
+        .into_iter()
+        .map(|entry| (entry.wallet, entry.sessions))
+        .collect();
+
+    let mut state = context.state.write().await;
+    let accounts_updated = state.apply_session_oracle(&entries);
+    let eligible_validators = state.eligible_miners.len();
+    drop(state);
+
+    tracing::info!(
+        accounts_updated,
+        eligible_validators,
+        oracle = %oracle_address,
+        "applied signed session-oracle snapshot"
+    );
+
+    Json(SessionOracleResponse {
+        status: "ok",
+        accounts_updated,
+        eligible_validators,
     })
     .into_response()
 }
@@ -1325,6 +1440,25 @@ async fn get_blocks(
     }
 
     let state = context.state.read().await;
+
+    // Phase 0 sync: `from` switches the endpoint into contiguous ascending
+    // range mode for follower catch-up. A single request is capped at
+    // BLOCK_SYNC_PAGE_MAX so an observer paginates instead of pulling the whole
+    // chain at once.
+    if let Some(from) = query.from {
+        let tip = state
+            .sync_head()
+            .tip_height
+            .unwrap_or(0);
+        let to = query.to.unwrap_or(tip).min(tip);
+        let blocks = state.blocks_in_range(from, to, BLOCK_SYNC_PAGE_MAX);
+        return (
+            cache_control_header("public, max-age=2, stale-while-revalidate=8"),
+            Json(blocks),
+        )
+            .into_response();
+    }
+
     let blocks = match query.limit.filter(|limit| *limit > 0) {
         Some(limit) => {
             let mut blocks = state.latest_blocks(limit.min(128));
@@ -1384,6 +1518,21 @@ async fn get_block_by_height(
         .map(Json)
         .map(IntoResponse::into_response)
         .ok_or_else(|| not_found(format!("block {height} not found")))
+}
+
+/// Phase 0 (decentralization): chain-tip descriptor for follower nodes. A
+/// follower polls this to learn (a) whether it is on the same chain
+/// (`chain_id` + `genesis_hash`) and (b) how far it must sync (`tip_height`).
+async fn get_sync_head(
+    AxumState(context): AxumState<RpcContext>,
+) -> impl IntoResponse {
+    let state = context.state.read().await;
+    let head = state.sync_head();
+    (
+        cache_control_header("public, max-age=1, stale-while-revalidate=4"),
+        Json(head),
+    )
+        .into_response()
 }
 
 async fn get_account(
