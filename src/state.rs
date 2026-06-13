@@ -1156,6 +1156,14 @@ impl NodeState {
     /// real block transaction (a treasury → recipient transfer) rather than a
     /// bare in-memory balance bump.
     ///
+    /// ⚠️  LEGACY L1 PATH — NOT an L2 canonical mint. This credit mirrors a real
+    /// off-chain BSC/USDC deposit onto the *custom L1* using a synthetic bridge
+    /// treasury. Per the June 11, 2026 Architecture Decision (BSC ANET = the
+    /// designated L2 native gas asset; the L1 remains separate until a future
+    /// migration), this is **not** part of the mining-only supply guarantee and
+    /// must **not** be treated as a canonical L2 supply source. It exists solely
+    /// to keep legacy L1 bridge balances consistent across restarts/replays.
+    ///
     /// The legacy `admin_credit_anet_test` path only mutated `accounts` in RAM
     /// and stamped a cosmetic block-event label; because the credit was never a
     /// block transaction, `replay_blocks` could not reconstruct it and the
