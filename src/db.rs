@@ -2,7 +2,7 @@ use std::{env, sync::Arc};
 
 use anyhow::{anyhow, Context, Result};
 use chrono::{DateTime, Duration as ChronoDuration, Utc};
-use native_tls::TlsConnector;
+use native_tls::{Certificate, TlsConnector};
 use postgres_native_tls::MakeTlsConnector;
 use serde::Serialize;
 use serde_json::Value;
@@ -142,13 +142,62 @@ pub async fn connect() -> Result<Arc<Client>> {
     Ok(Arc::clone(client))
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum PgSslMode {
+    Disable,
+    Require,
+    VerifyCa,
+    VerifyFull,
+}
+
+/// Resolve the PostgreSQL `sslmode` from `PGSSLMODE`, following libpq
+/// semantics. Unknown or empty values default to `require` (encrypt without
+/// certificate verification), matching libpq's behavior when TLS is available.
+fn pg_ssl_mode() -> PgSslMode {
+    match env::var("PGSSLMODE")
+        .unwrap_or_default()
+        .trim()
+        .to_ascii_lowercase()
+        .as_str()
+    {
+        "disable" => PgSslMode::Disable,
+        "verify-ca" => PgSslMode::VerifyCa,
+        "verify-full" => PgSslMode::VerifyFull,
+        // "require" | "prefer" | "allow" | "" | unknown
+        _ => PgSslMode::Require,
+    }
+}
+
+/// Load a pinned CA certificate (PEM) for verifying a private PostgreSQL TLS
+/// endpoint such as Render's managed Postgres. `PGSSLROOTCERT_PEM` carries the
+/// PEM inline (newlines may be escaped as `\n`); `PGSSLROOTCERT` is a path to a
+/// PEM file. Returns `None` when neither is configured.
+fn load_pg_root_cert_pem() -> Result<Option<String>> {
+    if let Ok(pem) = env::var("PGSSLROOTCERT_PEM") {
+        let trimmed = pem.trim();
+        if !trimmed.is_empty() {
+            return Ok(Some(trimmed.replace("\\n", "\n")));
+        }
+    }
+
+    if let Ok(path) = env::var("PGSSLROOTCERT") {
+        let path = path.trim();
+        if !path.is_empty() {
+            let pem = std::fs::read_to_string(path).with_context(|| {
+                format!("failed to read PostgreSQL root certificate file at {path}")
+            })?;
+            return Ok(Some(pem));
+        }
+    }
+
+    Ok(None)
+}
+
 async fn connect_fresh() -> Result<Client> {
     let connection_string = database_connection_string()?;
-    let disable_ssl = env::var("PGSSLMODE")
-        .unwrap_or_default()
-        .eq_ignore_ascii_case("disable");
+    let ssl_mode = pg_ssl_mode();
 
-    if disable_ssl {
+    if ssl_mode == PgSslMode::Disable {
         let (client, connection) = tokio_postgres::connect(&connection_string, NoTls)
             .await
             .context("failed to connect to PostgreSQL without TLS")?;
@@ -162,6 +211,9 @@ async fn connect_fresh() -> Result<Client> {
         return Ok(client);
     }
 
+    // `PGSSL_ACCEPT_INVALID_CERTS` is a development-only escape hatch. The
+    // production guard in `main.rs` refuses to boot when it is set, so it can
+    // never silently disable verification in production.
     let accept_invalid_certs = env::var("PGSSL_ACCEPT_INVALID_CERTS")
         .ok()
         .map(|value| {
@@ -176,8 +228,38 @@ async fn connect_fresh() -> Result<Client> {
             "PGSSL_ACCEPT_INVALID_CERTS is enabled; PostgreSQL TLS certificates will not be verified"
         );
     }
+
     let mut tls_builder = TlsConnector::builder();
-    tls_builder.danger_accept_invalid_certs(accept_invalid_certs);
+
+    // Pin a private CA (e.g. Render's managed-Postgres CA) so `verify-full`
+    // and `verify-ca` can succeed against a certificate that is not in the
+    // container's system trust store. `PGSSLROOTCERT_PEM` carries the PEM
+    // inline (handy for secret env vars); `PGSSLROOTCERT` is a file path.
+    if let Some(ca_pem) = load_pg_root_cert_pem()? {
+        let cert = Certificate::from_pem(ca_pem.as_bytes())
+            .context("failed to parse PostgreSQL root certificate (PGSSLROOTCERT/_PEM)")?;
+        tls_builder.add_root_certificate(cert);
+    }
+
+    match ssl_mode {
+        // `disable` is handled above.
+        PgSslMode::Disable => unreachable!(),
+        // libpq semantics: `require`/`prefer`/`allow` encrypt but do not
+        // verify the server certificate or hostname.
+        PgSslMode::Require => {
+            tls_builder.danger_accept_invalid_certs(true);
+        }
+        // `verify-ca` validates the certificate chain but not the hostname.
+        PgSslMode::VerifyCa => {
+            tls_builder.danger_accept_invalid_certs(accept_invalid_certs);
+            tls_builder.danger_accept_invalid_hostnames(true);
+        }
+        // `verify-full` validates both the chain and the hostname.
+        PgSslMode::VerifyFull => {
+            tls_builder.danger_accept_invalid_certs(accept_invalid_certs);
+        }
+    }
+
     let tls = tls_builder
         .build()
         .context("failed to create TLS connector")?;

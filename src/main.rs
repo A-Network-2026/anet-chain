@@ -434,13 +434,24 @@ fn validate_production_safety_flags() -> Result<()> {
                 "unsafe production config: legacy wallet migration reveals private key material and must remain disabled"
             );
         }
-        if is_truthy_env("PGSSL_ACCEPT_INVALID_CERTS")
-            || std::env::var("PGSSLMODE")
-                .map(|value| value.trim().eq_ignore_ascii_case("disable"))
-                .unwrap_or(false)
-        {
+        if is_truthy_env("PGSSL_ACCEPT_INVALID_CERTS") {
             anyhow::bail!(
-                "unsafe production config: PostgreSQL TLS verification must remain enabled"
+                "unsafe production config: PGSSL_ACCEPT_INVALID_CERTS must be false in production"
+            );
+        }
+        // Production must verify the PostgreSQL server certificate. Only
+        // `verify-ca` and `verify-full` actually verify it; `disable`,
+        // `require`, `prefer`, and `allow` either skip TLS or skip
+        // certificate verification entirely.
+        let ssl_mode = std::env::var("PGSSLMODE")
+            .unwrap_or_default()
+            .trim()
+            .to_ascii_lowercase();
+        if !matches!(ssl_mode.as_str(), "verify-ca" | "verify-full") {
+            anyhow::bail!(
+                "unsafe production config: PGSSLMODE must be 'verify-ca' or 'verify-full' so the \
+                 PostgreSQL server certificate is verified (got '{ssl_mode}'). Provide the CA via \
+                 PGSSLROOTCERT_PEM or PGSSLROOTCERT."
             );
         }
 

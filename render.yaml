@@ -15,7 +15,7 @@ services:
       - key: RUST_LOG
         value: info
       - key: PGSSLMODE
-        value: require
+        value: verify-full
       - key: ANET_EPOCH_SECONDS
         value: 2
       - key: ANET_WEB2_SYNC_SECONDS
@@ -41,6 +41,11 @@ services:
       - key: ANET_CHAIN_PATH
         value: /var/data/anet/data/chain.json
       - key: DATABASE_URL
+        sync: false
+      # CA certificate (PEM) for the managed Postgres TLS endpoint. Copy from
+      # the Render dashboard: your Postgres instance -> "Cert" / CA certificate.
+      # Required because PGSSLMODE=verify-full verifies the server certificate.
+      - key: PGSSLROOTCERT_PEM
         sync: false
       - key: ANET_SEED_NODES
         sync: false
@@ -63,7 +68,7 @@ services:
       - key: RUST_LOG
         value: info
       - key: PGSSLMODE
-        value: require
+        value: verify-full
       - key: ANET_EPOCH_SECONDS
         value: 2
       - key: ANET_WEB2_SYNC_SECONDS
@@ -89,6 +94,11 @@ services:
       - key: ANET_CHAIN_PATH
         value: /var/data/anet/data/chain.json
       - key: DATABASE_URL
+        sync: false
+      # CA certificate (PEM) for the managed Postgres TLS endpoint. Copy from
+      # the Render dashboard: your Postgres instance -> "Cert" / CA certificate.
+      # Required because PGSSLMODE=verify-full verifies the server certificate.
+      - key: PGSSLROOTCERT_PEM
         sync: false
       - key: ANET_SEED_NODES
         sync: false
