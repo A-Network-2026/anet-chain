@@ -43,6 +43,7 @@ pub struct VerifyReport {
     pub tip_height: u64,
     pub blocks_verified: u64,
     pub transactions_verified: u64,
+    pub legacy_unsigned_transactions: u64,
 }
 
 fn http_client() -> Result<reqwest::Client> {
@@ -62,7 +63,10 @@ async fn fetch_head(client: &reqwest::Client, peer: &str) -> Result<SyncHead> {
         .await
         .with_context(|| format!("failed to GET {url}"))?;
     if !response.status().is_success() {
-        return Err(anyhow!("peer /sync/head returned HTTP {}", response.status()));
+        return Err(anyhow!(
+            "peer /sync/head returned HTTP {}",
+            response.status()
+        ));
     }
     response
         .json::<SyncHead>()
@@ -78,7 +82,7 @@ async fn fetch_range(
     to: u64,
 ) -> Result<Vec<Block>> {
     let url = format!(
-        "{}/blocks?from={}&to={}",
+        "{}/blocks?from={}&to={}&position=true",
         peer.trim_end_matches('/'),
         from,
         to
@@ -122,31 +126,47 @@ pub async fn verify_against_peer(
         }
     }
 
-    let tip = head
+    let tip_height = head
         .tip_height
         .ok_or_else(|| anyhow!("peer reports an empty chain (no tip height)"))?;
+    if head.block_count == 0 {
+        return Err(anyhow!("peer reports a tip but block_count is zero"));
+    }
+    if head.genesis_hash.is_empty() || head.tip_hash.is_empty() {
+        return Err(anyhow!("peer head is missing genesis_hash or tip_hash"));
+    }
 
     let mut previous_hash = "GENESIS".to_owned();
     let mut previous_epoch_end: Option<chrono::DateTime<chrono::Utc>> = None;
-    let mut next_height = 0_u64;
+    let mut next_position = 0_u64;
     let mut blocks_verified = 0_u64;
     let mut transactions_verified = 0_u64;
+    let mut legacy_unsigned_transactions = 0_u64;
     let mut genesis_hash: Option<String> = None;
+    let mut final_height: Option<u64> = None;
 
-    while next_height <= tip {
-        let to = next_height.saturating_add(VERIFY_PAGE - 1).min(tip);
-        let blocks = fetch_range(&client, peer, next_height, to).await?;
+    while next_position < head.block_count {
+        let to = next_position
+            .saturating_add(VERIFY_PAGE - 1)
+            .min(head.block_count - 1);
+        let blocks = fetch_range(&client, peer, next_position, to).await?;
         if blocks.is_empty() {
             return Err(anyhow!(
-                "peer returned no blocks for range {next_height}..={to}; chain has a gap"
+                "peer returned no blocks for positions {next_position}..={to}; chain has a gap"
+            ));
+        }
+        let max_page_len = to.saturating_sub(next_position).saturating_add(1);
+        if blocks.len() as u64 > max_page_len {
+            return Err(anyhow!(
+                "peer returned too many blocks for positions {next_position}..={to}"
             ));
         }
 
         for block in &blocks {
             // Structural sanity (epoch window, transaction shape).
-            block
-                .validate_structure()
-                .with_context(|| format!("block {} failed structural validation", block.block_height))?;
+            block.validate_structure().with_context(|| {
+                format!("block {} failed structural validation", block.block_height)
+            })?;
 
             // The stored hash must equal the hash recomputed from contents.
             if !block
@@ -177,16 +197,23 @@ pub async fn verify_against_peer(
                 }
             }
 
-            // Every transaction must be validly signed for THIS chain.
+            // Signed transactions must recover to their sender on this chain.
+            // Historical/system records predate signed payloads; validate their
+            // shape and report them separately instead of falsely claiming they
+            // carry signatures.
             for transaction in &block.transactions {
-                transaction
-                    .validate_signed_for_chain(&head.chain_id)
-                    .with_context(|| {
-                        format!(
-                            "block {} contains a transaction with an invalid signature",
-                            block.block_height
-                        )
-                    })?;
+                if transaction.is_legacy_unsigned() {
+                    legacy_unsigned_transactions = legacy_unsigned_transactions.saturating_add(1);
+                } else {
+                    transaction
+                        .validate_signed_for_chain(&head.chain_id)
+                        .with_context(|| {
+                            format!(
+                                "block {} contains a transaction with an invalid signature",
+                                block.block_height
+                            )
+                        })?;
+                }
                 transactions_verified = transactions_verified.saturating_add(1);
             }
 
@@ -196,8 +223,9 @@ pub async fn verify_against_peer(
 
             previous_hash = block.hash.clone();
             previous_epoch_end = Some(block.epoch_end);
+            final_height = Some(block.block_height);
             blocks_verified = blocks_verified.saturating_add(1);
-            next_height = block.block_height.saturating_add(1);
+            next_position = next_position.saturating_add(1);
         }
     }
 
@@ -206,20 +234,42 @@ pub async fn verify_against_peer(
     // The genesis hash the peer advertised must equal the hash of block 0 we
     // just verified — otherwise the peer's head descriptor is inconsistent with
     // the history it served.
-    if !head.genesis_hash.is_empty() && head.genesis_hash != genesis_hash {
+    if head.genesis_hash != genesis_hash {
         return Err(anyhow!(
             "peer advertised genesis hash {} but block 0 hashes to {}",
             head.genesis_hash,
             genesis_hash
         ));
     }
+    if previous_hash != head.tip_hash {
+        return Err(anyhow!(
+            "peer advertised tip hash {} but verified history ends at {}",
+            head.tip_hash,
+            previous_hash
+        ));
+    }
+    if final_height != Some(tip_height) {
+        return Err(anyhow!(
+            "peer advertised tip height {} but verified history ends at {:?}",
+            tip_height,
+            final_height
+        ));
+    }
+    if blocks_verified != head.block_count {
+        return Err(anyhow!(
+            "peer advertised {} blocks but verifier received {}",
+            head.block_count,
+            blocks_verified
+        ));
+    }
 
     Ok(VerifyReport {
         chain_id: head.chain_id,
         genesis_hash,
-        tip_height: tip,
+        tip_height,
         blocks_verified,
         transactions_verified,
+        legacy_unsigned_transactions,
     })
 }
 
@@ -241,7 +291,8 @@ pub async fn run_verifier(
                     tip_height = report.tip_height,
                     blocks_verified = report.blocks_verified,
                     transactions_verified = report.transactions_verified,
-                    "chain verification PASSED: full hash chain + all transaction signatures are valid"
+                    legacy_unsigned_transactions = report.legacy_unsigned_transactions,
+                    "chain verification PASSED: full hash chain and signed transactions are valid"
                 );
             }
             Err(error) => {

@@ -162,8 +162,23 @@ async fn connect_fresh() -> Result<Client> {
         return Ok(client);
     }
 
-    let tls = TlsConnector::builder()
-        .danger_accept_invalid_certs(true)
+    let accept_invalid_certs = env::var("PGSSL_ACCEPT_INVALID_CERTS")
+        .ok()
+        .map(|value| {
+            matches!(
+                value.trim().to_ascii_lowercase().as_str(),
+                "1" | "true" | "yes" | "on"
+            )
+        })
+        .unwrap_or(false);
+    if accept_invalid_certs {
+        tracing::warn!(
+            "PGSSL_ACCEPT_INVALID_CERTS is enabled; PostgreSQL TLS certificates will not be verified"
+        );
+    }
+    let mut tls_builder = TlsConnector::builder();
+    tls_builder.danger_accept_invalid_certs(accept_invalid_certs);
+    let tls = tls_builder
         .build()
         .context("failed to create TLS connector")?;
     let tls = MakeTlsConnector::new(tls);
@@ -1001,6 +1016,15 @@ pub async fn ensure_blockchain_tables(client: &Client) -> Result<()> {
                 PRIMARY KEY (chain_id, wallet)
             );
 
+            CREATE TABLE IF NOT EXISTS action_authorization_nonces (
+                chain_id TEXT NOT NULL,
+                wallet TEXT NOT NULL,
+                action_type TEXT NOT NULL,
+                last_nonce BIGINT NOT NULL,
+                updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+                PRIMARY KEY (chain_id, wallet, action_type)
+            );
+
             -- L1 → BSC bridge: irreversible burns of ANET on the L1
             -- chain that the relayer mirrors with a release of wANET
             -- (or USDC/USDT) on BSC. Each row represents one outbound
@@ -1491,6 +1515,34 @@ pub async fn record_mining_proof_nonce(
     Ok(rows_affected > 0)
 }
 
+pub async fn record_action_authorization_nonce(
+    client: &Client,
+    chain_id: &str,
+    wallet: &str,
+    action_type: &str,
+    nonce: u64,
+) -> Result<bool> {
+    let nonce_i64 = i64::try_from(nonce).context("action nonce exceeds BIGINT range")?;
+    let rows_affected = client
+        .execute(
+            r#"
+            INSERT INTO action_authorization_nonces
+                (chain_id, wallet, action_type, last_nonce, updated_at)
+            VALUES ($1, $2, $3, $4, NOW())
+            ON CONFLICT (chain_id, wallet, action_type) DO UPDATE
+            SET
+                last_nonce = EXCLUDED.last_nonce,
+                updated_at = NOW()
+            WHERE action_authorization_nonces.last_nonce < EXCLUDED.last_nonce
+            "#,
+            &[&chain_id, &wallet, &action_type, &nonce_i64],
+        )
+        .await
+        .context("failed to persist signed action nonce")?;
+
+    Ok(rows_affected > 0)
+}
+
 pub async fn get_last_hash(client: &Client) -> Result<Option<String>> {
     let row = client
         .query_opt(
@@ -1505,12 +1557,18 @@ pub async fn get_last_hash(client: &Client) -> Result<Option<String>> {
 
 pub async fn load_chain_blocks(client: &Client) -> Result<Vec<Block>> {
     let mut blocks = Vec::new();
+    let mut visited_hashes = std::collections::HashSet::new();
     let mut current_hash = match get_last_hash(client).await? {
         Some(hash) => hash,
         None => return Ok(blocks),
     };
 
     loop {
+        if !visited_hashes.insert(current_hash.clone()) {
+            return Err(anyhow!(
+                "cycle detected while loading chain at hash {current_hash}"
+            ));
+        }
         let row = client
             .query_opt(
                 "SELECT data FROM blocks WHERE hash = $1 LIMIT 1",
@@ -1523,6 +1581,12 @@ pub async fn load_chain_blocks(client: &Client) -> Result<Vec<Block>> {
         let payload = row.get::<_, Value>(0);
         let block: Block = serde_json::from_value(payload)
             .with_context(|| format!("failed to decode block JSON for hash {current_hash}"))?;
+        if block.hash != current_hash {
+            return Err(anyhow!(
+                "block row key {current_hash} does not match embedded hash {}",
+                block.hash
+            ));
+        }
 
         blocks.push(block.clone());
         if block.previous_hash == "GENESIS" {
@@ -1543,21 +1607,55 @@ pub async fn store_block_and_update_tip(client: &Client, block: &Block) -> Resul
     let height = i64::try_from(block.block_height)
         .with_context(|| format!("block height {} does not fit BIGINT", block.block_height))?;
 
-    client
+    let rows_affected = client
         .execute(
-            "INSERT INTO blocks (hash, previous_hash, height, data, timestamp) VALUES ($1, $2, $3, $4, $5)",
-            &[&block.hash, &block.previous_hash, &height, &data, &timestamp],
+            r#"
+            WITH tip_lock AS MATERIALIZED (
+                SELECT pg_advisory_xact_lock(hashtext($6))
+            ),
+            current_tip AS (
+                SELECT value
+                FROM meta, tip_lock
+                WHERE key = $6
+                FOR UPDATE
+            ),
+            inserted AS (
+                INSERT INTO blocks (hash, previous_hash, height, data, timestamp)
+                SELECT $1, $2, $3, $4, $5
+                WHERE
+                    EXISTS (SELECT 1 FROM tip_lock)
+                    AND (
+                        (SELECT value FROM current_tip) = $2
+                        OR ($2 = 'GENESIS' AND NOT EXISTS (SELECT 1 FROM current_tip))
+                    )
+                RETURNING hash
+            )
+            INSERT INTO meta (key, value)
+            SELECT $6, hash FROM inserted
+            ON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value
+            "#,
+            &[
+                &block.hash,
+                &block.previous_hash,
+                &height,
+                &data,
+                &timestamp,
+                &LAST_HASH_META_KEY,
+            ],
         )
         .await
-        .with_context(|| format!("failed to store block {}", block.block_height))?;
-
-    client
-        .execute(
-            "INSERT INTO meta (key, value) VALUES ($1, $2) ON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value",
-            &[&LAST_HASH_META_KEY, &block.hash],
-        )
-        .await
-        .context("failed to update LAST_HASH in meta table")?;
+        .with_context(|| {
+            format!(
+                "failed to atomically store block {} and advance LAST_HASH",
+                block.block_height
+            )
+        })?;
+    if rows_affected != 1 {
+        return Err(anyhow!(
+            "chain tip changed before block {} could be stored",
+            block.block_height
+        ));
+    }
 
     Ok(())
 }
@@ -1602,6 +1700,7 @@ pub async fn ensure_chain_initialized(
         Vec::new(),
         None,
         Vec::new(),
+        std::collections::HashMap::new(),
         std::collections::HashMap::new(),
         std::collections::HashMap::new(),
         Vec::new(),

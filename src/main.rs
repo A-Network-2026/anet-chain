@@ -424,6 +424,25 @@ fn validate_production_safety_flags() -> Result<()> {
                 "unsafe production config: ANET_ALLOW_ADMIN_NATIVE_MINT must be false in production"
             );
         }
+        if is_truthy_env("ANET_ALLOW_INELIGIBLE_WALLET_TEST") {
+            anyhow::bail!(
+                "unsafe production config: ANET_ALLOW_INELIGIBLE_WALLET_TEST must be false in production"
+            );
+        }
+        if is_truthy_env("ANET_WALLET_MIGRATION_ENABLED") {
+            anyhow::bail!(
+                "unsafe production config: legacy wallet migration reveals private key material and must remain disabled"
+            );
+        }
+        if is_truthy_env("PGSSL_ACCEPT_INVALID_CERTS")
+            || std::env::var("PGSSLMODE")
+                .map(|value| value.trim().eq_ignore_ascii_case("disable"))
+                .unwrap_or(false)
+        {
+            anyhow::bail!(
+                "unsafe production config: PostgreSQL TLS verification must remain enabled"
+            );
+        }
 
         if is_truthy_env("ADMIN_ENDPOINTS_ENABLED") {
             tracing::warn!(

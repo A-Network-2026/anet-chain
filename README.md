@@ -127,6 +127,10 @@ Signed action authorization envelope (used by DEX and ANRC-20 mutation routes):
 }
 ```
 
+For every mutation route, `auth.payload` must exactly match the normalized
+request fields documented by that route. The node rejects route-only
+signatures, altered amounts/recipients, and stale or replayed action nonces.
+
 Wrap payload example (`POST /dex/wrap`):
 
 ```json
@@ -138,7 +142,9 @@ Wrap payload example (`POST /dex/wrap`):
     "timestamp": "2026-05-10T08:02:00Z",
     "chain_id": "anet-mainnet",
     "payload": {
-      "route": "dex_wrap"
+      "route": "dex_wrap",
+      "wallet": "ANET1234567890ABCDEF1234567890ABCDEF1234",
+      "amount_ants": 500000000
     },
     "signature": "<65-byte-recoverable-signature-hex>",
     "action_hash": "<sha256-canonical-action-hash-hex>"
@@ -158,7 +164,9 @@ Unwrap payload example (`POST /dex/unwrap`):
     "timestamp": "2026-05-10T08:03:00Z",
     "chain_id": "anet-mainnet",
     "payload": {
-      "route": "dex_unwrap"
+      "route": "dex_unwrap",
+      "wallet": "ANET1234567890ABCDEF1234567890ABCDEF1234",
+      "amount_units": 500000000
     },
     "signature": "<65-byte-recoverable-signature-hex>",
     "action_hash": "<sha256-canonical-action-hash-hex>"
@@ -178,7 +186,12 @@ Create pool payload example (`POST /dex/pools/create`):
     "timestamp": "2026-05-10T08:04:00Z",
     "chain_id": "anet-mainnet",
     "payload": {
-      "route": "dex_create_pool"
+      "route": "dex_create_pool",
+      "provider": "ANET1234567890ABCDEF1234567890ABCDEF1234",
+      "token_symbol": "WANET",
+      "anet_amount_ants": 500000000,
+      "token_amount_units": 500000000,
+      "fee_bps": 5
     },
     "signature": "<65-byte-recoverable-signature-hex>",
     "action_hash": "<sha256-canonical-action-hash-hex>"
@@ -201,7 +214,12 @@ Stable pool bootstrap example (`POST /dex/pools/create`):
     "timestamp": "2026-05-10T08:05:00Z",
     "chain_id": "anet-mainnet",
     "payload": {
-      "route": "dex_create_pool"
+      "route": "dex_create_pool",
+      "provider": "ANET1234567890ABCDEF1234567890ABCDEF1234",
+      "token_symbol": "USDT",
+      "anet_amount_ants": 500000000,
+      "token_amount_units": 500000000,
+      "fee_bps": 30
     },
     "signature": "<65-byte-recoverable-signature-hex>",
     "action_hash": "<sha256-canonical-action-hash-hex>"

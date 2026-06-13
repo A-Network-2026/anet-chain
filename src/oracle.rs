@@ -11,7 +11,7 @@
 //!
 //! This is the "make Web2 logic and consensus consistent" layer:
 //!   * the eligibility rule is defined exactly once
-//!     (`activation::is_session_eligible`) and both sides MUST apply it, and
+//!     (`activation::is_session_eligible`) and chain callers apply it, and
 //!   * the session data crossing the Web2→chain boundary is signed, so the
 //!     boundary is auditable rather than blindly trusted.
 //!
@@ -27,11 +27,6 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
 use crate::transaction::{is_valid_anet_wallet, recover_address_from_signature};
-
-/// Re-export of the single source-of-truth eligibility predicate so callers
-/// working with oracle snapshots apply the identical rule the chain uses for
-/// validator selection. There is intentionally no second definition here.
-pub use crate::activation::is_session_eligible;
 
 /// One wallet's session count inside a signed oracle snapshot.
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -136,6 +131,9 @@ pub fn verify_session_snapshot(
     if snapshot.entries.is_empty() {
         return Err(anyhow!("snapshot has no entries"));
     }
+    if snapshot.entries.len() > 100_000 {
+        return Err(anyhow!("snapshot contains too many entries"));
+    }
 
     let as_of = Utc
         .timestamp_millis_opt(snapshot.as_of_ms)
@@ -153,11 +151,17 @@ pub fn verify_session_snapshot(
         }
     }
 
+    let mut seen_wallets = std::collections::HashSet::new();
     for entry in &snapshot.entries {
         let wallet = entry.wallet.trim().to_uppercase();
         if !is_valid_anet_wallet(&wallet) {
             return Err(anyhow!(
                 "snapshot contains an invalid wallet address: {wallet}"
+            ));
+        }
+        if !seen_wallets.insert(wallet.clone()) {
+            return Err(anyhow!(
+                "snapshot contains duplicate wallet address: {wallet}"
             ));
         }
     }
@@ -185,6 +189,7 @@ pub fn verify_session_snapshot(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::activation::is_session_eligible;
     use crate::transaction::derive_address_from_public_key;
     use secp256k1::{Message, PublicKey, Secp256k1, SecretKey};
 
@@ -323,5 +328,23 @@ mod tests {
         let error = verify_session_snapshot(&snapshot, &oracle, CHAIN_ID, 60)
             .expect_err("a stale snapshot must be rejected");
         assert!(error.to_string().contains("stale"));
+    }
+
+    #[test]
+    fn rejects_duplicate_wallet_entries() {
+        let oracle = address_for(ORACLE_SECRET_HEX);
+        let duplicate = OracleSessionEntry {
+            wallet: WALLET_A.to_owned(),
+            sessions: 2_000,
+        };
+        let snapshot = signed_snapshot(
+            vec![duplicate.clone(), duplicate],
+            Utc::now().timestamp_millis(),
+            CHAIN_ID,
+            ORACLE_SECRET_HEX,
+        );
+        let error = verify_session_snapshot(&snapshot, &oracle, CHAIN_ID, 600)
+            .expect_err("duplicate wallets must be rejected");
+        assert!(error.to_string().contains("duplicate"));
     }
 }

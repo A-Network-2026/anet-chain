@@ -32,9 +32,9 @@ use crate::{
     state::{self, AccountView, SharedState},
     token::Anrc20TokenView,
     transaction::{
-        derive_address_from_seed, verify_signed_action_authorization, verify_tpow_proof_submission,
-        wallet_seed_matches, SignedActionAuthorization, SignedTransactionRequest,
-        TPoWProofSubmission,
+        derive_address_from_seed, verify_signed_action_authorization_for_payload,
+        verify_tpow_proof_submission, wallet_seed_matches, SignedActionAuthorization,
+        SignedTransactionRequest, TPoWProofSubmission,
     },
 };
 
@@ -202,7 +202,6 @@ struct ExplorerSearchQuery {
 #[derive(Debug, Deserialize, Default)]
 struct ExplorerDashboardQuery {
     view: Option<String>,
-    from: Option<String>,
 }
 
 #[derive(Debug, Deserialize, Default)]
@@ -220,13 +219,13 @@ struct ExplorerLoginForm {
 #[derive(Debug, Deserialize, Default)]
 struct BlocksQuery {
     limit: Option<usize>,
-    /// Phase 0 sync: inclusive lower height bound. When `from` is set the
-    /// endpoint returns a contiguous ascending range instead of the latest tail,
-    /// so follower nodes can catch up incrementally.
+    /// Inclusive lower block height, or linked-chain position when
+    /// `position=true`.
     from: Option<u64>,
-    /// Phase 0 sync: inclusive upper height bound. Defaults to the chain tip
-    /// when omitted. Ignored unless `from` is also set.
+    /// Inclusive upper block height/position. Ignored unless `from` is set.
     to: Option<u64>,
+    #[serde(default)]
+    position: bool,
 }
 
 // ── Genesis Admin structs ──────────────────────────────────────────────────
@@ -323,8 +322,6 @@ struct AdminEvmActivityRequest {
     token_symbol: Option<String>,
     /// Human-readable amount string (e.g. "1.5").
     amount_str: Option<String>,
-    /// BSC sender address.
-    evm_address: Option<String>,
     /// ANET L1 address of the user (optional, for display only).
     anet_address: Option<String>,
     /// BSC chain ID (56 = mainnet).
@@ -790,7 +787,10 @@ pub async fn run_server(state: SharedState, bind_addr: SocketAddr) -> Result<()>
         .route("/validators/heartbeats", get(get_validator_heartbeats))
         .route("/validators/heartbeat", post(post_validator_heartbeat))
         .route("/validators", get(get_validators))
-        .route("/oracle/session-snapshot", post(post_session_oracle_snapshot))
+        .route(
+            "/oracle/session-snapshot",
+            post(post_session_oracle_snapshot),
+        )
         .route("/mining/submit-proof", post(post_mining_proof))
         .route(
             "/explorer/login",
@@ -959,19 +959,29 @@ async fn post_validator_heartbeat(
         (state.chain_id.clone(), state.chain_db.clone())
     };
 
-    let auth_wallet =
-        match verify_signed_action_authorization("validator_heartbeat", &request.auth, &chain_id) {
-            Ok(wallet) => wallet,
-            Err(error) => {
-                return (
-                    StatusCode::UNAUTHORIZED,
-                    Json(ApiError {
-                        error: error.to_string(),
-                    }),
-                )
-                    .into_response();
-            }
-        };
+    let heartbeat_payload = serde_json::json!({
+        "route": "validator_heartbeat",
+        "wallet": request.wallet.trim().to_uppercase(),
+        "node_endpoint": request.node_endpoint.as_deref().map(str::trim),
+        "client_version": request.client_version.as_deref().map(str::trim),
+    });
+    let auth_wallet = match verify_signed_action_authorization_for_payload(
+        "validator_heartbeat",
+        &request.auth,
+        &chain_id,
+        &heartbeat_payload,
+    ) {
+        Ok(wallet) => wallet,
+        Err(error) => {
+            return (
+                StatusCode::UNAUTHORIZED,
+                Json(ApiError {
+                    error: error.to_string(),
+                }),
+            )
+                .into_response();
+        }
+    };
 
     if auth_wallet != request.wallet.trim().to_uppercase() {
         return (
@@ -989,6 +999,22 @@ async fn post_validator_heartbeat(
                 StatusCode::FORBIDDEN,
                 Json(ApiError {
                     error: "validator wallet is not in ANET_VALIDATOR_ALLOWLIST".to_owned(),
+                }),
+            )
+                .into_response();
+        }
+    }
+    {
+        let state = context.state.read().await;
+        if !state
+            .eligible_miners
+            .iter()
+            .any(|wallet| wallet == &auth_wallet)
+        {
+            return (
+                StatusCode::FORBIDDEN,
+                Json(ApiError {
+                    error: "wallet is not an active validator".to_owned(),
                 }),
             )
                 .into_response();
@@ -1118,6 +1144,7 @@ async fn post_session_oracle_snapshot(
         }
     };
 
+    let snapshot_as_of = verified.as_of;
     let entries: Vec<(String, u64)> = verified
         .entries
         .into_iter()
@@ -1133,6 +1160,7 @@ async fn post_session_oracle_snapshot(
         accounts_updated,
         eligible_validators,
         oracle = %oracle_address,
+        snapshot_as_of = %snapshot_as_of,
         "applied signed session-oracle snapshot"
     );
 
@@ -1165,6 +1193,31 @@ async fn post_mining_proof(
                 .into_response();
         }
     };
+    {
+        let state = context.state.read().await;
+        if !state
+            .eligible_miners
+            .iter()
+            .any(|wallet| wallet == &miner_wallet)
+        {
+            return (
+                StatusCode::FORBIDDEN,
+                Json(ApiError {
+                    error: "mining proof wallet is not an active validator".to_owned(),
+                }),
+            )
+                .into_response();
+        }
+        if state.pending_mining_proofs.len() >= 10_000 {
+            return (
+                StatusCode::SERVICE_UNAVAILABLE,
+                Json(ApiError {
+                    error: "pending mining proof queue is full".to_owned(),
+                }),
+            )
+                .into_response();
+        }
+    }
 
     let replay_recorded = match db::record_mining_proof_nonce(
         chain_db.as_ref(),
@@ -1198,11 +1251,19 @@ async fn post_mining_proof(
     }
 
     let mut state = context.state.write().await;
-    state.record_mining_proof(
+    if let Err(error) = state.record_mining_proof(
         miner_wallet.clone(),
         proof.proof_hash.clone(),
         proof.difficulty,
-    );
+    ) {
+        return (
+            StatusCode::SERVICE_UNAVAILABLE,
+            Json(ApiError {
+                error: error.to_string(),
+            }),
+        )
+            .into_response();
+    }
 
     Json(MiningProofResponse {
         status: "ok",
@@ -1441,17 +1502,21 @@ async fn get_blocks(
 
     let state = context.state.read().await;
 
-    // Phase 0 sync: `from` switches the endpoint into contiguous ascending
-    // range mode for follower catch-up. A single request is capped at
+    // `from` switches the endpoint into range mode. Existing callers keep
+    // height-label semantics; the verifier opts into linked-chain positions.
+    // A single request is capped at
     // BLOCK_SYNC_PAGE_MAX so an observer paginates instead of pulling the whole
     // chain at once.
     if let Some(from) = query.from {
-        let tip = state
-            .sync_head()
-            .tip_height
-            .unwrap_or(0);
-        let to = query.to.unwrap_or(tip).min(tip);
-        let blocks = state.blocks_in_range(from, to, BLOCK_SYNC_PAGE_MAX);
+        let blocks = if query.position {
+            let tip_position = state.blocks.len().saturating_sub(1) as u64;
+            let to = query.to.unwrap_or(tip_position).min(tip_position);
+            state.blocks_in_position_range(from, to, BLOCK_SYNC_PAGE_MAX)
+        } else {
+            let tip_height = state.sync_head().tip_height.unwrap_or(0);
+            let to = query.to.unwrap_or(tip_height).min(tip_height);
+            state.blocks_in_range(from, to, BLOCK_SYNC_PAGE_MAX)
+        };
         return (
             cache_control_header("public, max-age=2, stale-while-revalidate=8"),
             Json(blocks),
@@ -1523,9 +1588,7 @@ async fn get_block_by_height(
 /// Phase 0 (decentralization): chain-tip descriptor for follower nodes. A
 /// follower polls this to learn (a) whether it is on the same chain
 /// (`chain_id` + `genesis_hash`) and (b) how far it must sync (`tip_height`).
-async fn get_sync_head(
-    AxumState(context): AxumState<RpcContext>,
-) -> impl IntoResponse {
+async fn get_sync_head(AxumState(context): AxumState<RpcContext>) -> impl IntoResponse {
     let state = context.state.read().await;
     let head = state.sync_head();
     (
@@ -1601,12 +1664,22 @@ async fn post_app_activity(
 
     if let Some(wallet) = wallet.as_deref() {
         if let Some(auth) = request.auth.as_ref() {
-            let chain_id = {
-                let state = context.state.read().await;
-                state.chain_id.clone()
-            };
-            let auth_wallet = verify_signed_action_authorization("app_activity", auth, &chain_id)
-                .map_err(|error| unauthorized(error.to_string()))?;
+            let auth_wallet = verify_bound_action(
+                &context,
+                "app_activity",
+                auth,
+                serde_json::json!({
+                    "route": "app_activity",
+                    "source": source,
+                    "action": action.clone(),
+                    "wallet": wallet,
+                    "screen": request.screen.as_deref().map(str::trim),
+                    "status": request.status.as_deref().map(str::trim),
+                    "client_version": request.client_version.as_deref().map(str::trim),
+                    "detail": request.detail.as_deref().map(str::trim),
+                }),
+            )
+            .await?;
             if auth_wallet != wallet {
                 return Err(unauthorized(
                     "action wallet must match app activity wallet".to_owned(),
@@ -1964,12 +2037,25 @@ async fn post_admin_bridge_evm_credit(
     if request.amount_ants == 0 {
         return Err(bad_request(anyhow::anyhow!("amount_ants must be > 0")));
     }
-    if request.evm_tx_hash.len() < 10 {
-        return Err(bad_request(anyhow::anyhow!("evm_tx_hash is required")));
+    let evm_chain_id = request.evm_chain_id.unwrap_or(56);
+    if evm_chain_id != 56 {
+        return Err(bad_request(anyhow::anyhow!(
+            "evm_chain_id must be 56 for BSC mainnet credits"
+        )));
     }
 
     let recipient = request.recipient.trim().to_uppercase();
-    let evm_tx_hash_normalized = request.evm_tx_hash.to_lowercase();
+    let evm_tx_hash_normalized = request.evm_tx_hash.trim().to_lowercase();
+    if evm_tx_hash_normalized.len() != 66
+        || !evm_tx_hash_normalized.starts_with("0x")
+        || !evm_tx_hash_normalized[2..]
+            .chars()
+            .all(|ch| ch.is_ascii_hexdigit())
+    {
+        return Err(bad_request(anyhow::anyhow!(
+            "evm_tx_hash must be 0x + 64 hex characters"
+        )));
+    }
     let tx_id = format!("bridge:evm:{}", evm_tx_hash_normalized);
 
     let mut state = context.state.write().await;
@@ -1980,6 +2066,31 @@ async fn post_admin_bridge_evm_credit(
         .processed_evm_bridge_hashes
         .contains(&evm_tx_hash_normalized)
     {
+        let memo = format!(
+            "{}{}",
+            state::BRIDGE_CREDIT_MEMO_PREFIX,
+            evm_tx_hash_normalized
+        );
+        let original = state
+            .mempool
+            .iter()
+            .chain(
+                state
+                    .blocks
+                    .iter()
+                    .flat_map(|block| block.transactions.iter()),
+            )
+            .find(|transaction| transaction.memo == memo);
+        if original.is_some_and(|transaction| {
+            transaction.to != recipient || transaction.amount_ants != request.amount_ants
+        }) {
+            return Err((
+                StatusCode::CONFLICT,
+                Json(ApiError {
+                    error: "evm_tx_hash was already credited with different parameters".to_owned(),
+                }),
+            ));
+        }
         let ants_balance = state
             .accounts
             .get(&recipient)
@@ -2034,11 +2145,8 @@ async fn post_admin_bridge_evm_credit(
 /// in the current chain session. Used by pi-backend to answer mobile-app
 /// "is my bridge swap done?" polls without granting any admin-key access.
 ///
-/// Note: backed by an in-memory HashSet (`processed_evm_bridge_hashes`) that is
-/// rebuilt on chain restart. Once the chain restarts, this will report
-/// `processed=false` even for historically-credited txs until a fresh credit
-/// call re-populates the set. That is acceptable for status-polling purposes:
-/// the underlying balance change on the recipient account is the durable truth.
+/// Backed by an in-memory HashSet (`processed_evm_bridge_hashes`) rebuilt from
+/// finalized bridge-credit transaction memos on startup.
 async fn get_bridge_evm_credit_lookup(
     AxumState(context): AxumState<RpcContext>,
     axum::extract::Path(evm_tx_hash): axum::extract::Path<String>,
@@ -2236,19 +2344,12 @@ async fn post_bridge_burn(
         ));
     }
 
-    // ── Auth: verify ECDSA action signature ──────────────────────────────
-    let (chain_id, chain_db) = {
+    let chain_db = {
         let state = context.state.read().await;
-        (state.chain_id.clone(), state.chain_db.clone())
+        state.chain_db.clone()
     };
-    let auth_wallet = verify_signed_action_authorization("bridge_burn", &request.auth, &chain_id)
-        .map_err(|error| unauthorized(error.to_string()))?;
 
     let sender_claim = request.sender.trim().to_uppercase();
-    if auth_wallet != sender_claim {
-        return Err(unauthorized("auth wallet does not match sender".to_owned()));
-    }
-
     let bsc_recipient = request.bsc_recipient.trim().to_lowercase();
     if !is_valid_bsc_address(&bsc_recipient) {
         return Err(bad_request(
@@ -2261,8 +2362,10 @@ async fn post_bridge_burn(
     }
 
     let token_symbol = request.token_symbol.trim().to_uppercase();
-    if token_symbol.is_empty() {
-        return Err(bad_request("token_symbol is required (e.g. \"ANET\")"));
+    if token_symbol != "ANET" {
+        return Err(bad_request(
+            "token_symbol must be ANET for the current bridge vault",
+        ));
     }
 
     // Per-tx safety cap (in ANET) — mirrors the BSC-side relayer cap so a
@@ -2278,12 +2381,38 @@ async fn post_bridge_burn(
         )));
     }
 
+    let auth_wallet = verify_bound_action(
+        &context,
+        "bridge_burn",
+        &request.auth,
+        serde_json::json!({
+            "route": "bridge_burn",
+            "sender": sender_claim.clone(),
+            "bsc_recipient": bsc_recipient.clone(),
+            "amount_ants": request.amount_ants,
+            "token_symbol": token_symbol.clone(),
+        }),
+    )
+    .await?;
+    if auth_wallet != sender_claim {
+        return Err(unauthorized("auth wallet does not match sender".to_owned()));
+    }
+
     // ── 1. Debit L1 balance (atomic, in-memory) ──────────────────────────
-    let new_balance = {
+    let (new_balance, accounts_before, block_event_before, state_commit_before) = {
         let mut state = context.state.write().await;
-        state
+        let accounts_before = state.accounts.clone();
+        let block_event_before = state.pending_block_event.clone();
+        let state_commit_before = state.pending_state_commit;
+        let new_balance = state
             .bridge_burn_anet(&sender_claim, request.amount_ants)
-            .map_err(bad_request)?
+            .map_err(bad_request)?;
+        (
+            new_balance,
+            accounts_before,
+            block_event_before,
+            state_commit_before,
+        )
     };
 
     // ── 2. Persist the burn intent to Postgres ───────────────────────────
@@ -2311,9 +2440,10 @@ async fn post_bridge_burn(
     {
         Ok(r) => r,
         Err(e) => {
-            // Re-credit the caller before bailing out.
             let mut state = context.state.write().await;
-            let _ = state.admin_credit_anet_test(&sender_claim, request.amount_ants);
+            state.accounts = accounts_before;
+            state.pending_block_event = block_event_before;
+            state.pending_state_commit = state_commit_before;
             return Err(service_unavailable(format!(
                 "bridge burn could not be recorded: {e}"
             )));
@@ -2812,10 +2942,10 @@ fn migration_enabled() -> Result<(), (StatusCode, Json<ApiError>)> {
     let enabled = std::env::var("ANET_WALLET_MIGRATION_ENABLED")
         .ok()
         .map(|v| v.trim().eq_ignore_ascii_case("true") || v.trim() == "1")
-        .unwrap_or(true);
+        .unwrap_or(false);
     if !enabled {
         return Err(not_found(
-            "wallet migration endpoint is disabled on this node".to_owned(),
+            "wallet migration endpoint is disabled; the legacy reveal flow exposes private key material and requires explicit operator opt-in".to_owned(),
         ));
     }
     Ok(())
@@ -2853,12 +2983,22 @@ async fn post_wallet_migrate_commit(
         ));
     }
 
-    let (chain_id, chain_db) = {
+    let chain_db = {
         let state = context.state.read().await;
-        (state.chain_id.clone(), state.chain_db.clone())
+        state.chain_db.clone()
     };
-    let auth_wallet = verify_signed_action_authorization("migrate_commit", &request.auth, &chain_id)
-        .map_err(|e| unauthorized(e.to_string()))?;
+    let auth_wallet = verify_bound_action(
+        &context,
+        "migrate_commit",
+        &request.auth,
+        serde_json::json!({
+            "route": "migrate_commit",
+            "legacy_address": legacy.clone(),
+            "secp_address": secp.clone(),
+            "commit_hash": commit_hash.clone(),
+        }),
+    )
+    .await?;
     if auth_wallet != secp {
         return Err(unauthorized(
             "auth wallet does not match secp_address".to_owned(),
@@ -2936,14 +3076,24 @@ async fn post_wallet_migrate_reveal(
         .try_into()
         .map_err(|_| bad_request("privkey_hex must be exactly 32 bytes".to_owned()))?;
 
-    let (chain_id, chain_db) = {
+    let chain_db = {
         let state = context.state.read().await;
-        (state.chain_id.clone(), state.chain_db.clone())
+        state.chain_db.clone()
     };
 
     // Auth: must be signed by the secp key being claimed.
-    let auth_wallet = verify_signed_action_authorization("migrate_reveal", &request.auth, &chain_id)
-        .map_err(|e| unauthorized(e.to_string()))?;
+    let auth_wallet = verify_bound_action(
+        &context,
+        "migrate_reveal",
+        &request.auth,
+        serde_json::json!({
+            "route": "migrate_reveal",
+            "legacy_address": legacy.clone(),
+            "secp_address": secp.clone(),
+            "nonce": nonce,
+        }),
+    )
+    .await?;
     if auth_wallet != secp {
         return Err(unauthorized(
             "auth wallet does not match secp_address".to_owned(),
@@ -2954,9 +3104,7 @@ async fn post_wallet_migrate_reveal(
     let migration_row = db::get_wallet_migration(chain_db.as_ref(), &legacy)
         .await
         .map_err(service_unavailable)?
-        .ok_or_else(|| {
-            bad_request("no prior commit found for this legacy_address".to_owned())
-        })?;
+        .ok_or_else(|| bad_request("no prior commit found for this legacy_address".to_owned()))?;
     if migration_row.status != "committed" {
         return Err(bad_request(format!(
             "migration already in status {}",
@@ -2983,7 +3131,8 @@ async fn post_wallet_migrate_reveal(
     }
 
     // Verify legacy derivation from privkey.
-    let derived_legacy = crate::transaction::derive_legacy_address_from_privkey_bytes(&privkey_bytes);
+    let derived_legacy =
+        crate::transaction::derive_legacy_address_from_privkey_bytes(&privkey_bytes);
     if derived_legacy != legacy {
         return Err(unauthorized(format!(
             "privkey does not control legacy_address (derived={derived_legacy})"
@@ -3011,14 +3160,10 @@ async fn post_wallet_migrate_reveal(
     };
 
     // Persist completion record.
-    let _completed = db::complete_wallet_migration(
-        chain_db.as_ref(),
-        &legacy,
-        ants_moved,
-        sessions_moved,
-    )
-    .await
-    .map_err(service_unavailable)?;
+    let _completed =
+        db::complete_wallet_migration(chain_db.as_ref(), &legacy, ants_moved, sessions_moved)
+            .await
+            .map_err(service_unavailable)?;
 
     let new_secp_balance = {
         let state = context.state.read().await;
@@ -3139,9 +3284,7 @@ async fn post_admin_wallet_migrate_cancel(
         .await
         .map_err(service_unavailable)?
         .ok_or_else(|| {
-            not_found(
-                "no cancellable (status=committed) migration row for this address".to_owned(),
-            )
+            not_found("no cancellable (status=committed) migration row for this address".to_owned())
         })?;
 
     tracing::warn!(
@@ -3233,13 +3376,23 @@ async fn post_admin_dex_swap_execute(
         return Err(unauthorized("invalid admin key".to_owned()));
     }
 
-    let chain_id = {
-        let state = context.state.read().await;
-        state.chain_id.clone()
-    };
-    let auth_wallet =
-        verify_signed_action_authorization("dex_swap_admin", &request.auth, &chain_id)
-            .map_err(|error| unauthorized(error.to_string()))?;
+    let token_symbol =
+        crate::dex::normalize_token_symbol(&request.token_symbol).map_err(bad_request)?;
+    let auth_wallet = verify_bound_action(
+        &context,
+        "dex_swap_admin",
+        &request.auth,
+        serde_json::json!({
+            "route": "dex_swap_admin",
+            "trader": request.trader.trim().to_uppercase(),
+            "token_symbol": token_symbol.clone(),
+            "amount_in": request.amount_in,
+            "anet_to_token": request.anet_to_token,
+            "min_amount_out": request.min_amount_out,
+            "deadline_block": request.deadline_block,
+        }),
+    )
+    .await?;
     if request.trader.trim().to_uppercase() != auth_wallet {
         return Err(unauthorized("action wallet must match trader".to_owned()));
     }
@@ -3248,7 +3401,7 @@ async fn post_admin_dex_swap_execute(
     let result = state
         .dex_swap(
             &request.trader,
-            &request.token_symbol,
+            &token_symbol,
             request.amount_in,
             request.anet_to_token,
             request.min_amount_out,
@@ -3338,13 +3491,22 @@ async fn post_dex_create_pool(
         }
     }
 
-    let chain_id = {
-        let state = context.state.read().await;
-        state.chain_id.clone()
-    };
-    let auth_wallet =
-        verify_signed_action_authorization("dex_create_pool", &request.auth, &chain_id)
-            .map_err(|error| unauthorized(error.to_string()))?;
+    let token_symbol =
+        crate::dex::normalize_token_symbol(&request.token_symbol).map_err(bad_request)?;
+    let auth_wallet = verify_bound_action(
+        &context,
+        "dex_create_pool",
+        &request.auth,
+        serde_json::json!({
+            "route": "dex_create_pool",
+            "provider": request.provider.trim().to_uppercase(),
+            "token_symbol": token_symbol.clone(),
+            "anet_amount_ants": request.anet_amount_ants,
+            "token_amount_units": request.token_amount_units,
+            "fee_bps": request.fee_bps,
+        }),
+    )
+    .await?;
     if request.provider.trim().to_uppercase() != auth_wallet {
         return Err(unauthorized(
             "action wallet must match provider wallet".to_owned(),
@@ -3355,7 +3517,7 @@ async fn post_dex_create_pool(
     let result = state
         .dex_create_pool(
             &request.provider,
-            &request.token_symbol,
+            &token_symbol,
             request.anet_amount_ants,
             request.token_amount_units,
             request.fee_bps,
@@ -3380,19 +3542,24 @@ async fn post_dex_wrap(
         }
     }
 
-    let chain_id = {
-        let state = context.state.read().await;
-        state.chain_id.clone()
-    };
-    let auth_wallet = verify_signed_action_authorization("dex_wrap", &request.auth, &chain_id)
-        .map_err(|error| unauthorized(error.to_string()))?;
+    let wallet = request.wallet.trim().to_uppercase();
+    let auth_wallet = verify_bound_action(
+        &context,
+        "dex_wrap",
+        &request.auth,
+        serde_json::json!({
+            "route": "dex_wrap",
+            "wallet": wallet.clone(),
+            "amount_ants": request.amount_ants,
+        }),
+    )
+    .await?;
     if request.wallet.trim().to_uppercase() != auth_wallet {
         return Err(unauthorized(
             "action wallet must match request wallet".to_owned(),
         ));
     }
 
-    let wallet = request.wallet.trim().to_uppercase();
     let mut state = context.state.write().await;
     let wanet_balance = state
         .dex_wrap_anet(&wallet, request.amount_ants)
@@ -3430,19 +3597,24 @@ async fn post_dex_unwrap(
         }
     }
 
-    let chain_id = {
-        let state = context.state.read().await;
-        state.chain_id.clone()
-    };
-    let auth_wallet = verify_signed_action_authorization("dex_unwrap", &request.auth, &chain_id)
-        .map_err(|error| unauthorized(error.to_string()))?;
+    let wallet = request.wallet.trim().to_uppercase();
+    let auth_wallet = verify_bound_action(
+        &context,
+        "dex_unwrap",
+        &request.auth,
+        serde_json::json!({
+            "route": "dex_unwrap",
+            "wallet": wallet.clone(),
+            "amount_units": request.amount_units,
+        }),
+    )
+    .await?;
     if request.wallet.trim().to_uppercase() != auth_wallet {
         return Err(unauthorized(
             "action wallet must match request wallet".to_owned(),
         ));
     }
 
-    let wallet = request.wallet.trim().to_uppercase();
     let mut state = context.state.write().await;
     let anet_raw_balance = state
         .dex_unwrap_wanet(&wallet, request.amount_units)
@@ -3481,13 +3653,21 @@ async fn post_dex_add_liquidity(
         }
     }
 
-    let chain_id = {
-        let state = context.state.read().await;
-        state.chain_id.clone()
-    };
-    let auth_wallet =
-        verify_signed_action_authorization("dex_add_liquidity", &request.auth, &chain_id)
-            .map_err(|error| unauthorized(error.to_string()))?;
+    let token_symbol =
+        crate::dex::normalize_token_symbol(&request.token_symbol).map_err(bad_request)?;
+    let auth_wallet = verify_bound_action(
+        &context,
+        "dex_add_liquidity",
+        &request.auth,
+        serde_json::json!({
+            "route": "dex_add_liquidity",
+            "provider": request.provider.trim().to_uppercase(),
+            "token_symbol": token_symbol.clone(),
+            "anet_amount_ants": request.anet_amount_ants,
+            "token_amount_units": request.token_amount_units,
+        }),
+    )
+    .await?;
     if request.provider.trim().to_uppercase() != auth_wallet {
         return Err(unauthorized(
             "action wallet must match provider wallet".to_owned(),
@@ -3498,7 +3678,7 @@ async fn post_dex_add_liquidity(
     let result = state
         .dex_add_liquidity(
             &request.provider,
-            &request.token_symbol,
+            &token_symbol,
             request.anet_amount_ants,
             request.token_amount_units,
         )
@@ -3538,12 +3718,23 @@ async fn post_dex_swap_execute(
         }
     }
 
-    let chain_id = {
-        let state = context.state.read().await;
-        state.chain_id.clone()
-    };
-    let auth_wallet = verify_signed_action_authorization("dex_swap", &request.auth, &chain_id)
-        .map_err(|error| unauthorized(error.to_string()))?;
+    let token_symbol =
+        crate::dex::normalize_token_symbol(&request.token_symbol).map_err(bad_request)?;
+    let auth_wallet = verify_bound_action(
+        &context,
+        "dex_swap",
+        &request.auth,
+        serde_json::json!({
+            "route": "dex_swap",
+            "trader": request.trader.trim().to_uppercase(),
+            "token_symbol": token_symbol.clone(),
+            "amount_in": request.amount_in,
+            "anet_to_token": request.anet_to_token,
+            "min_amount_out": request.min_amount_out,
+            "deadline_block": request.deadline_block,
+        }),
+    )
+    .await?;
     if request.trader.trim().to_uppercase() != auth_wallet {
         return Err(unauthorized(
             "action wallet must match trader wallet".to_owned(),
@@ -3554,7 +3745,7 @@ async fn post_dex_swap_execute(
     let result = state
         .dex_swap(
             &request.trader,
-            &request.token_symbol,
+            &token_symbol,
             request.amount_in,
             request.anet_to_token,
             request.min_amount_out,
@@ -3598,18 +3789,27 @@ async fn post_anrc20_create(
     AxumState(context): AxumState<RpcContext>,
     Json(request): Json<Anrc20CreateRequest>,
 ) -> Result<(StatusCode, Json<Anrc20TokenView>), (StatusCode, Json<ApiError>)> {
-    let chain_id = {
-        let state = context.state.read().await;
-        state.chain_id.clone()
-    };
-    let owner = verify_signed_action_authorization("anrc20_create", &request.auth, &chain_id)
-        .map_err(|error| unauthorized(error.to_string()))?;
+    let symbol = crate::dex::normalize_token_symbol(&request.symbol).map_err(bad_request)?;
+    let owner = verify_bound_action(
+        &context,
+        "anrc20_create",
+        &request.auth,
+        serde_json::json!({
+            "route": "anrc20_create",
+            "symbol": symbol.clone(),
+            "name": request.name.trim(),
+            "decimals": request.decimals,
+            "initial_supply": request.initial_supply.unwrap_or(0),
+            "mintable": request.mintable.unwrap_or(false),
+        }),
+    )
+    .await?;
 
     let mut state = context.state.write().await;
     let token = state
         .anrc20_create_token(
             &owner,
-            &request.symbol,
+            &symbol,
             &request.name,
             request.decimals,
             request.initial_supply.unwrap_or(0),
@@ -3624,16 +3824,24 @@ async fn post_anrc20_mint(
     AxumState(context): AxumState<RpcContext>,
     Json(request): Json<Anrc20MintRequest>,
 ) -> Result<(StatusCode, Json<Anrc20TokenView>), (StatusCode, Json<ApiError>)> {
-    let chain_id = {
-        let state = context.state.read().await;
-        state.chain_id.clone()
-    };
-    let caller = verify_signed_action_authorization("anrc20_mint", &request.auth, &chain_id)
-        .map_err(|error| unauthorized(error.to_string()))?;
+    let symbol = crate::dex::normalize_token_symbol(&request.symbol).map_err(bad_request)?;
+    let to = request.to.trim().to_uppercase();
+    let caller = verify_bound_action(
+        &context,
+        "anrc20_mint",
+        &request.auth,
+        serde_json::json!({
+            "route": "anrc20_mint",
+            "to": to.clone(),
+            "symbol": symbol.clone(),
+            "amount": request.amount,
+        }),
+    )
+    .await?;
 
     let mut state = context.state.write().await;
     let token = state
-        .anrc20_mint(&caller, &request.to, &request.symbol, request.amount)
+        .anrc20_mint(&caller, &to, &symbol, request.amount)
         .map_err(bad_request)?;
 
     Ok((StatusCode::OK, Json(token)))
@@ -3643,25 +3851,33 @@ async fn post_anrc20_transfer(
     AxumState(context): AxumState<RpcContext>,
     Json(request): Json<Anrc20TransferRequest>,
 ) -> Result<(StatusCode, Json<Anrc20TransferResponse>), (StatusCode, Json<ApiError>)> {
-    let chain_id = {
-        let state = context.state.read().await;
-        state.chain_id.clone()
-    };
-    let from = verify_signed_action_authorization("anrc20_transfer", &request.auth, &chain_id)
-        .map_err(|error| unauthorized(error.to_string()))?;
+    let symbol = crate::dex::normalize_token_symbol(&request.symbol).map_err(bad_request)?;
+    let to = request.to.trim().to_uppercase();
+    let from = verify_bound_action(
+        &context,
+        "anrc20_transfer",
+        &request.auth,
+        serde_json::json!({
+            "route": "anrc20_transfer",
+            "to": to.clone(),
+            "symbol": symbol.clone(),
+            "amount": request.amount,
+        }),
+    )
+    .await?;
 
     let mut state = context.state.write().await;
     state
-        .anrc20_transfer(&from, &request.to, &request.symbol, request.amount)
+        .anrc20_transfer(&from, &to, &symbol, request.amount)
         .map_err(bad_request)?;
 
     Ok((
         StatusCode::OK,
         Json(Anrc20TransferResponse {
             status: "ok",
-            symbol: request.symbol.trim().to_ascii_uppercase(),
+            symbol,
             from,
-            to: request.to.trim().to_uppercase(),
+            to,
             amount: request.amount,
         }),
     ))
@@ -3678,25 +3894,18 @@ async fn post_pi_settlement(
         )));
     }
 
-    // Require PI_SETTLEMENT_KEY header if the key is configured.
     let settlement_key = std::env::var("PI_SETTLEMENT_KEY").unwrap_or_default();
-    if !settlement_key.is_empty() {
-        let provided = headers
-            .get("x-pi-settlement-key")
-            .and_then(|v| v.to_str().ok())
-            .unwrap_or("");
-        // Constant-time comparison: accumulate XOR differences.
-        let expected_bytes = settlement_key.trim().as_bytes();
-        let provided_bytes = provided.trim().as_bytes();
-        let key_valid = expected_bytes.len() == provided_bytes.len()
-            && expected_bytes
-                .iter()
-                .zip(provided_bytes.iter())
-                .fold(0u8, |acc, (a, b)| acc | (a ^ b))
-                == 0;
-        if !key_valid {
-            return Err(unauthorized("invalid settlement key".to_owned()));
-        }
+    if settlement_key.trim().is_empty() {
+        return Err(service_unavailable(
+            "PI_SETTLEMENT_KEY is not configured".to_owned(),
+        ));
+    }
+    let provided = headers
+        .get("x-pi-settlement-key")
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("");
+    if !constant_time_key_eq(provided.trim(), settlement_key.trim()) {
+        return Err(unauthorized("invalid settlement key".to_owned()));
     }
 
     // Validate request fields
@@ -3709,11 +3918,34 @@ async fn post_pi_settlement(
     if pi_payment_id.is_empty() {
         return Err(bad_request(anyhow::anyhow!("pi_payment_id is required")));
     }
+    if pi_payment_id.len() > 32
+        || !pi_payment_id
+            .chars()
+            .all(|ch| ch.is_ascii_alphanumeric() || matches!(ch, '-' | '_' | '.'))
+    {
+        return Err(bad_request(anyhow::anyhow!(
+            "pi_payment_id must be at most 32 characters using A-Z, a-z, 0-9, -, _ or ."
+        )));
+    }
     if pi_txid.is_empty() {
         return Err(bad_request(anyhow::anyhow!("pi_txid is required")));
     }
+    if pi_txid.len() > 32
+        || !pi_txid
+            .chars()
+            .all(|ch| ch.is_ascii_alphanumeric() || matches!(ch, '-' | '_' | '.'))
+    {
+        return Err(bad_request(anyhow::anyhow!(
+            "pi_txid must be at most 32 characters using A-Z, a-z, 0-9, -, _ or ."
+        )));
+    }
     if pi_amount.is_empty() {
         return Err(bad_request(anyhow::anyhow!("pi_amount is required")));
+    }
+    if pi_amount.len() > 32 {
+        return Err(bad_request(anyhow::anyhow!(
+            "pi_amount must be 32 characters or fewer"
+        )));
     }
     // Validate pi_amount is a finite positive number to prevent injection of
     // non-numeric strings (e.g. "999999999999999999999" overflow, NaN, Inf).
@@ -5959,6 +6191,45 @@ fn bad_request(error: impl ToString) -> (StatusCode, Json<ApiError>) {
             error: error.to_string(),
         }),
     )
+}
+
+async fn verify_bound_action(
+    context: &RpcContext,
+    action_type: &str,
+    auth: &SignedActionAuthorization,
+    expected_payload: serde_json::Value,
+) -> Result<String, (StatusCode, Json<ApiError>)> {
+    let (chain_id, chain_db) = {
+        let state = context.state.read().await;
+        (state.chain_id.clone(), state.chain_db.clone())
+    };
+    let wallet = verify_signed_action_authorization_for_payload(
+        action_type,
+        auth,
+        &chain_id,
+        &expected_payload,
+    )
+    .map_err(|error| unauthorized(error.to_string()))?;
+
+    let recorded = db::record_action_authorization_nonce(
+        chain_db.as_ref(),
+        &chain_id,
+        &wallet,
+        action_type,
+        auth.nonce,
+    )
+    .await
+    .map_err(service_unavailable)?;
+    if !recorded {
+        return Err((
+            StatusCode::CONFLICT,
+            Json(ApiError {
+                error: "replayed or stale signed action nonce".to_owned(),
+            }),
+        ));
+    }
+
+    Ok(wallet)
 }
 
 fn normalize_app_activity_source(source: &str) -> Option<&'static str> {

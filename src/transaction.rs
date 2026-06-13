@@ -80,28 +80,6 @@ pub struct TPoWProofSubmission {
     pub signature: String,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct TransactionRequest {
-    pub from: String,
-    pub to: String,
-    pub amount_ants: u64,
-    pub fee_ants: u64,
-    #[serde(default)]
-    pub memo: String,
-    #[serde(default)]
-    pub nonce: u64,
-    #[serde(default)]
-    pub chain_id: String,
-    #[serde(default = "default_payload")]
-    pub payload: Value,
-    #[serde(default)]
-    pub signature: String,
-    #[serde(default)]
-    pub tx_hash: String,
-    #[serde(default)]
-    pub sender_seed: String,
-}
-
 impl SignedTransactionRequest {
     pub fn into_transaction(self) -> Result<Transaction> {
         let memo = extract_memo_from_payload(&self.payload)?;
@@ -126,48 +104,10 @@ impl SignedTransactionRequest {
     }
 }
 
-impl TransactionRequest {
-    pub fn into_transaction(self) -> Result<Transaction> {
-        if !self.sender_seed.trim().is_empty() {
-            return Err(anyhow!(
-                "sender_seed transport is permanently disabled; submit signed transaction payload"
-            ));
-        }
-
-        SignedTransactionRequest {
-            tx_type: default_tx_type(),
-            from: self.from,
-            to: self.to,
-            amount_ants: self.amount_ants,
-            fee_ants: self.fee_ants,
-            nonce: self.nonce,
-            timestamp: Utc::now(),
-            chain_id: self.chain_id,
-            payload: if self.payload.is_null() {
-                if self.memo.trim().is_empty() {
-                    Value::Object(serde_json::Map::new())
-                } else {
-                    let mut object = serde_json::Map::new();
-                    object.insert(
-                        "memo".to_owned(),
-                        Value::String(self.memo.trim().to_owned()),
-                    );
-                    Value::Object(object)
-                }
-            } else {
-                self.payload
-            },
-            signature: self.signature,
-            tx_hash: self.tx_hash,
-        }
-        .into_transaction()
-    }
-}
-
 impl Transaction {
     pub fn validate(&self) -> Result<()> {
         self.validate_basic()?;
-        if self.is_legacy() {
+        if self.is_legacy_unsigned() {
             return Ok(());
         }
 
@@ -177,7 +117,7 @@ impl Transaction {
 
     pub fn validate_signed_for_chain(&self, expected_chain_id: &str) -> Result<()> {
         self.validate_basic()?;
-        if self.is_legacy() {
+        if self.is_legacy_unsigned() {
             return Err(anyhow!(
                 "legacy unsigned transaction is not accepted in mempool"
             ));
@@ -288,7 +228,7 @@ impl Transaction {
         Ok(())
     }
 
-    fn is_legacy(&self) -> bool {
+    pub fn is_legacy_unsigned(&self) -> bool {
         // Legacy transactions have no signature and no tx_hash (pre-signed-payload era)
         self.tx_hash.trim().is_empty() && self.signature.trim().is_empty()
     }
@@ -344,6 +284,7 @@ fn extract_memo_from_payload(payload: &Value) -> Result<String> {
     Ok(memo)
 }
 
+#[allow(clippy::too_many_arguments)]
 fn canonical_signing_bytes(
     tx_type: &str,
     from: &str,
@@ -437,6 +378,15 @@ pub fn verify_tpow_proof_submission(
     }
     if proof.difficulty < 1 || proof.difficulty > 32 {
         return Err(anyhow!("proof difficulty must be between 1 and 32"));
+    }
+    let age_seconds = Utc::now()
+        .signed_duration_since(proof.timestamp)
+        .num_seconds();
+    if age_seconds > 600 {
+        return Err(anyhow!("proof timestamp is stale"));
+    }
+    if age_seconds < -60 {
+        return Err(anyhow!("proof timestamp is too far in the future"));
     }
 
     let normalized_proof_hash = proof.proof_hash.trim().to_ascii_lowercase();
@@ -560,6 +510,23 @@ pub fn verify_signed_action_authorization(
     Ok(normalized_wallet)
 }
 
+pub fn verify_signed_action_authorization_for_payload(
+    action_type: &str,
+    auth: &SignedActionAuthorization,
+    expected_chain_id: &str,
+    expected_payload: &Value,
+) -> Result<String> {
+    let actual = canonical_json_string(&auth.payload)?;
+    let expected = canonical_json_string(expected_payload)?;
+    if actual != expected {
+        return Err(anyhow!(
+            "signed action payload does not match the requested operation"
+        ));
+    }
+
+    verify_signed_action_authorization(action_type, auth, expected_chain_id)
+}
+
 pub(crate) fn canonical_json_string(value: &Value) -> Result<String> {
     match value {
         Value::Null => Ok("null".to_owned()),
@@ -607,10 +574,8 @@ pub(crate) fn canonical_json_string(value: &Value) -> Result<String> {
 /// low-s signature and are rejected per EIP-2 / BIP-62. Matching the BSC
 /// vault's behavior keeps cross-chain attestations consistent.
 const SECP256K1_HALF_N_BE: [u8; 32] = [
-    0x7F, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF,
-    0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFE,
-    0xBA, 0xAE, 0xDC, 0xE6, 0xAF, 0x48, 0xA0, 0x3B,
-    0xBF, 0xD2, 0x5E, 0x8C, 0xD0, 0x36, 0x41, 0x40,
+    0x7F, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFE,
+    0xBA, 0xAE, 0xDC, 0xE6, 0xAF, 0x48, 0xA0, 0x3B, 0xBF, 0xD2, 0x5E, 0x8C, 0xD0, 0x36, 0x41, 0x40,
 ];
 
 fn is_low_s(s_be: &[u8]) -> bool {
@@ -732,7 +697,9 @@ pub fn wallet_seed_matches(address: &str, seed: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::{
-        canonical_signing_bytes, derive_address_from_public_key, SignedTransactionRequest,
+        canonical_action_signing_bytes, canonical_signing_bytes, derive_address_from_public_key,
+        verify_signed_action_authorization_for_payload, SignedActionAuthorization,
+        SignedTransactionRequest,
     };
     use chrono::Utc;
     use secp256k1::{Message, Secp256k1, SecretKey};
@@ -802,5 +769,64 @@ mod tests {
         assert_eq!(transaction.amount_ants, 100);
         assert_eq!(transaction.nonce, 1);
         assert_eq!(transaction.memo, "Payroll settlement");
+    }
+
+    #[test]
+    fn signed_action_is_bound_to_the_exact_request_payload() {
+        let private_key = "4f3edf983ac636a65a842ce7c78d9aa706d3b113bce036f7a4f6f7d6f7f6f7f6";
+        let secp = Secp256k1::new();
+        let secret_key =
+            SecretKey::from_slice(&hex::decode(private_key).expect("secret")).expect("secret key");
+        let wallet = derive_address_from_public_key(&secp256k1::PublicKey::from_secret_key(
+            &secp,
+            &secret_key,
+        ));
+        let timestamp = Utc::now();
+        let payload = json!({
+            "route": "dex_swap",
+            "token_symbol": "USDC",
+            "amount_in": 1000,
+            "anet_to_token": true,
+            "min_amount_out": 900,
+            "deadline_block": 100
+        });
+        let signing = canonical_action_signing_bytes(
+            "dex_swap",
+            &wallet,
+            1,
+            timestamp,
+            "anet-mainnet",
+            &payload,
+        )
+        .expect("action preimage");
+        let action_hash = hex::encode(Sha256::digest(signing));
+        let auth = SignedActionAuthorization {
+            wallet,
+            nonce: 1,
+            timestamp,
+            chain_id: "anet-mainnet".to_owned(),
+            payload: payload.clone(),
+            signature: sign(&action_hash, private_key),
+            action_hash,
+        };
+
+        verify_signed_action_authorization_for_payload("dex_swap", &auth, "anet-mainnet", &payload)
+            .expect("matching payload should verify");
+
+        let tampered = json!({
+            "route": "dex_swap",
+            "token_symbol": "USDC",
+            "amount_in": 2000,
+            "anet_to_token": true,
+            "min_amount_out": 900,
+            "deadline_block": 100
+        });
+        assert!(verify_signed_action_authorization_for_payload(
+            "dex_swap",
+            &auth,
+            "anet-mainnet",
+            &tampered,
+        )
+        .is_err());
     }
 }
