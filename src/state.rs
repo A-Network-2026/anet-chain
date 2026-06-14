@@ -13,7 +13,10 @@ use crate::{
     activation::{GenesisConfig, ANTS_PER_ANET},
     block::Block,
     db,
-    dex::{self, DexLiquidityResult, DexPool, DexPoolView, DexQuoteView, DexSwapResult},
+    dex::{
+        self, DexLiquidityResult, DexPool, DexPoolAuditView, DexPoolRetirementResult, DexPoolView,
+        DexQuoteView, DexSwapResult,
+    },
     events::ChainEvent,
     token::{Anrc20Token, Anrc20TokenView},
     transaction::Transaction,
@@ -1081,6 +1084,18 @@ impl NodeState {
         Ok(self.dex_pools.get(&key).map(DexPool::view))
     }
 
+    pub fn dex_pool_audit_view(&self, token_symbol: &str) -> Result<Option<DexPoolAuditView>> {
+        let key = dex::pool_key(token_symbol)?;
+        let Some(pool) = self.dex_pools.get(&key) else {
+            return Ok(None);
+        };
+        Ok(Some(build_dex_pool_audit(
+            pool,
+            self.token_registry.get(&pool.token_symbol),
+            &self.blocks,
+        )))
+    }
+
     pub fn dex_mint_test_asset(
         &mut self,
         address: &str,
@@ -1775,6 +1790,73 @@ impl NodeState {
             self.pending_state_commit = state_commit_before;
         }
         result
+    }
+
+    pub fn retire_unchanged_bootstrap_pool(
+        &mut self,
+        token_symbol: &str,
+        expected_anet_reserve_ants: u64,
+        expected_token_reserve_units: u64,
+        expected_total_lp_units: u128,
+    ) -> Result<DexPoolRetirementResult> {
+        let pair_id = dex::pool_key(token_symbol)?;
+        let pool = self
+            .dex_pools
+            .get(&pair_id)
+            .cloned()
+            .ok_or_else(|| anyhow!("pool not found"))?;
+        let audit = build_dex_pool_audit(
+            &pool,
+            self.token_registry.get(&pool.token_symbol),
+            &self.blocks,
+        );
+
+        if audit.creation_source != "bootstrap_admin_generated" {
+            return Err(anyhow!(
+                "only an admin-generated bootstrap pool may be retired without returning reserves"
+            ));
+        }
+        if audit.admin_top_up_detected || audit.post_creation_swap_detected {
+            return Err(anyhow!(
+                "bootstrap pool has post-creation activity and cannot be retired by this endpoint"
+            ));
+        }
+        if !audit.reserves_unchanged_since_creation {
+            return Err(anyhow!(
+                "bootstrap pool reserves changed after creation and cannot be retired"
+            ));
+        }
+        if pool.anet_reserve_ants != u128::from(expected_anet_reserve_ants)
+            || pool.token_reserve_units != u128::from(expected_token_reserve_units)
+            || pool.total_lp_units != expected_total_lp_units
+        {
+            return Err(anyhow!(
+                "pool reserves or LP supply do not match the caller's expected values"
+            ));
+        }
+
+        self.dex_pools.remove(&pair_id);
+        self.pending_block_event = Some("DEX: Retire Bootstrap Pool".to_owned());
+        self.emit_event(
+            ChainEvent::new("BootstrapPoolRetired")
+                .attr("pair_id", &pair_id)
+                .attr("token_symbol", &pool.token_symbol)
+                .attr("discarded_anet_reserve_ants", pool.anet_reserve_ants)
+                .attr("discarded_token_reserve_units", pool.token_reserve_units)
+                .attr("discarded_lp_units", pool.total_lp_units),
+        );
+        self.pending_state_commit = true;
+
+        Ok(DexPoolRetirementResult {
+            pair_id,
+            token_symbol: pool.token_symbol,
+            discarded_anet_reserve_ants: pool.anet_reserve_ants.to_string(),
+            discarded_token_reserve_units: pool.token_reserve_units.to_string(),
+            discarded_lp_units: pool.total_lp_units.to_string(),
+            reason:
+                "unchanged admin-generated bootstrap reserves removed without crediting any wallet"
+                    .to_owned(),
+        })
     }
 
     pub fn dex_quote(
@@ -2604,6 +2686,121 @@ fn rebuild_token_registry_from_blocks(blocks: &[Block]) -> HashMap<String, Anrc2
         .unwrap_or_default()
 }
 
+fn build_dex_pool_audit(
+    current_pool: &DexPool,
+    token: Option<&Anrc20Token>,
+    blocks: &[Block],
+) -> DexPoolAuditView {
+    let mut creation_index = None;
+    let mut was_present = false;
+    for (index, block) in blocks.iter().enumerate() {
+        let is_present = block.dex_pools.contains_key(&current_pool.pair_id);
+        if is_present && !was_present {
+            creation_index = Some(index);
+        }
+        was_present = is_present;
+    }
+    let creation = creation_index.and_then(|index| blocks.get(index));
+    let initial_pool = creation
+        .and_then(|block| block.dex_pools.get(&current_pool.pair_id))
+        .unwrap_or(current_pool);
+    let creation_event = creation.and_then(|block| block.block_event.clone());
+    let creation_source = match creation_event.as_deref() {
+        Some("Genesis: Bootstrap DEX Pool") => "bootstrap_admin_generated",
+        Some("DEX: Create Pool") => "wallet_debited",
+        _ => "unknown",
+    }
+    .to_owned();
+
+    let mut admin_top_up_detected = false;
+    let mut post_creation_swap_detected = false;
+    if let Some(index) = creation_index {
+        for block in blocks.iter().skip(index.saturating_add(1)) {
+            if !block.dex_pools.contains_key(&current_pool.pair_id) {
+                continue;
+            }
+            match block.block_event.as_deref() {
+                Some("Admin: Top Up Liquidity") => admin_top_up_detected = true,
+                Some("DEX: Swap") => post_creation_swap_detected = true,
+                _ => {}
+            }
+        }
+    }
+
+    let reserves_unchanged_since_creation = current_pool.anet_reserve_ants
+        == initial_pool.anet_reserve_ants
+        && current_pool.token_reserve_units == initial_pool.token_reserve_units
+        && current_pool.total_lp_units == initial_pool.total_lp_units;
+    let onchain_funding_auditable = creation_source == "wallet_debited" && !admin_top_up_detected;
+    let external_backing_auditable = false;
+    let suitable_for_external_price_discovery =
+        onchain_funding_auditable && external_backing_auditable;
+
+    let mut lp_providers = current_pool
+        .lp_positions
+        .keys()
+        .cloned()
+        .collect::<Vec<_>>();
+    lp_providers.sort();
+
+    let mut warnings = Vec::new();
+    if creation_source == "bootstrap_admin_generated" {
+        warnings.push(
+            "pool reserves were generated directly by an admin bootstrap and were not debited from a provider wallet"
+                .to_owned(),
+        );
+    } else if creation_source == "unknown" {
+        warnings.push("pool creation source could not be proven from block history".to_owned());
+    }
+    if admin_top_up_detected {
+        warnings.push("an admin-generated liquidity top-up exists in pool history".to_owned());
+    }
+    if token.is_none() {
+        warnings.push(
+            "paired asset is absent from the ANRC-20 registry, so supply and ownership are not tracked"
+                .to_owned(),
+        );
+    }
+    warnings.push(
+        "the current protocol does not record dedicated external reserve attestations for paired assets"
+            .to_owned(),
+    );
+
+    let status = if creation_source == "bootstrap_admin_generated" {
+        "bootstrap_not_real"
+    } else if token.is_none() {
+        "wallet_funded_asset_unregistered"
+    } else {
+        "external_backing_unverified"
+    }
+    .to_owned();
+
+    DexPoolAuditView {
+        pair_id: current_pool.pair_id.clone(),
+        token_symbol: current_pool.token_symbol.clone(),
+        creation_block_height: creation.map(|block| block.block_height),
+        creation_block_hash: creation.map(|block| block.hash.clone()),
+        creation_event,
+        creation_source,
+        initial_anet_reserve_ants: initial_pool.anet_reserve_ants.to_string(),
+        initial_token_reserve_units: initial_pool.token_reserve_units.to_string(),
+        current_anet_reserve_ants: current_pool.anet_reserve_ants.to_string(),
+        current_token_reserve_units: current_pool.token_reserve_units.to_string(),
+        current_total_lp_units: current_pool.total_lp_units.to_string(),
+        lp_providers,
+        token_registered: token.is_some(),
+        token_total_supply_units: token.map(|item| item.total_supply),
+        admin_top_up_detected,
+        post_creation_swap_detected,
+        reserves_unchanged_since_creation,
+        onchain_funding_auditable,
+        external_backing_auditable,
+        suitable_for_external_price_discovery,
+        status,
+        warnings,
+    }
+}
+
 fn sort_transactions_for_block(transactions: &mut [Transaction]) {
     transactions.sort_by(|left, right| {
         left.timestamp
@@ -2899,8 +3096,11 @@ mod tests {
     use chrono::{TimeZone, Utc};
     use serde_json::Value;
 
-    use super::{rebuild_account_nonces, replay_blocks, sort_transactions_for_block};
+    use super::{
+        build_dex_pool_audit, rebuild_account_nonces, replay_blocks, sort_transactions_for_block,
+    };
     use crate::block::Block;
+    use crate::dex::DexPool;
     use crate::transaction::Transaction;
 
     fn tx(from: &str, nonce: u64, ts_seconds: i64, tx_hash: &str) -> Transaction {
@@ -3048,6 +3248,42 @@ mod tests {
         assert!(error
             .to_string()
             .contains("invalid nonce sequence for ANETAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"));
+    }
+
+    #[test]
+    fn pool_audit_identifies_unchanged_admin_bootstrap() {
+        let provider = "ANETAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA";
+        let pool = DexPool {
+            pair_id: "ANET-USDC".to_owned(),
+            token_symbol: "USDC".to_owned(),
+            anet_reserve_ants: 1_000_000_000,
+            token_reserve_units: 10_000_000_000,
+            total_lp_units: 3_162_277_660,
+            fee_bps: 30,
+            lp_positions: HashMap::from([(provider.to_owned(), 3_162_277_660)]),
+            updated_at: Utc.timestamp_opt(100, 0).single().expect("timestamp"),
+        };
+        let mut old_pool_block = historical_block(0, "GENESIS", Vec::new());
+        old_pool_block.block_event = Some("DEX: Create Pool".to_owned());
+        old_pool_block
+            .dex_pools
+            .insert(pool.pair_id.clone(), pool.clone());
+        let absent = historical_block(1, "block-hash-0", Vec::new());
+        let mut genesis = historical_block(2, "block-hash-1", Vec::new());
+        genesis.block_event = Some("Genesis: Bootstrap DEX Pool".to_owned());
+        genesis.dex_pools.insert(pool.pair_id.clone(), pool.clone());
+        let mut later = historical_block(3, "block-hash-2", Vec::new());
+        later.dex_pools.insert(pool.pair_id.clone(), pool.clone());
+
+        let audit = build_dex_pool_audit(&pool, None, &[old_pool_block, absent, genesis, later]);
+
+        assert_eq!(audit.creation_source, "bootstrap_admin_generated");
+        assert_eq!(audit.creation_block_height, Some(2));
+        assert!(audit.reserves_unchanged_since_creation);
+        assert!(!audit.onchain_funding_auditable);
+        assert!(!audit.suitable_for_external_price_discovery);
+        assert_eq!(audit.status, "bootstrap_not_real");
+        assert_eq!(audit.lp_providers, vec![provider.to_owned()]);
     }
 
     #[test]

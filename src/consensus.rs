@@ -26,7 +26,7 @@ pub fn current_epoch_window(
     // then close an empty window and try again on the next tick, instead of
     // panicking the consensus task and taking the whole node down.
     let start = Utc.timestamp_opt(epoch_start_ts, 0).single().unwrap_or(now);
-    let end   = Utc.timestamp_opt(epoch_end_ts,   0).single().unwrap_or(now);
+    let end = Utc.timestamp_opt(epoch_end_ts, 0).single().unwrap_or(now);
     (start, end)
 }
 

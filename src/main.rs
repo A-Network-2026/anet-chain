@@ -20,11 +20,7 @@ use tokio::sync::RwLock;
 use tokio::time::{self, Duration};
 
 #[derive(Debug, Parser)]
-#[command(
-    author,
-    version,
-    about = "ANTS Mainnet node with Genesis Activation"
-)]
+#[command(author, version, about = "ANTS Mainnet node with Genesis Activation")]
 struct Cli {
     #[arg(long)]
     init_genesis: bool,
@@ -75,13 +71,8 @@ async fn main() -> Result<()> {
     // it needs none of init_genesis/start_node/bootstrap and no database.
     if let Some(peer) = cli.verify_peer.clone() {
         let interval = Duration::from_secs(verify_interval_seconds());
-        return sync::run_verifier(
-            peer,
-            cli.expect_chain_id.clone(),
-            interval,
-            cli.verify_once,
-        )
-        .await;
+        return sync::run_verifier(peer, cli.expect_chain_id.clone(), interval, cli.verify_once)
+            .await;
     }
 
     if !cli.init_genesis && !cli.start_node && !cli.bootstrap {
@@ -327,9 +318,7 @@ fn validate_epoch_seconds(epoch_seconds: u64) -> Result<u64> {
     // code change, not an env var typo).
     const MAX_EPOCH_SECONDS: u64 = 86_400; // 1 day
     if epoch_seconds > MAX_EPOCH_SECONDS {
-        anyhow::bail!(
-            "epoch seconds {epoch_seconds} exceeds maximum {MAX_EPOCH_SECONDS} (1 day)"
-        )
+        anyhow::bail!("epoch seconds {epoch_seconds} exceeds maximum {MAX_EPOCH_SECONDS} (1 day)")
     }
 
     Ok(epoch_seconds)
@@ -412,6 +401,14 @@ fn resolve_path(path: Option<PathBuf>, env_key: &str, default: &str) -> PathBuf 
 }
 
 fn validate_production_safety_flags() -> Result<()> {
+    if is_truthy_env("ANET_GENERAL_CONTRACTS_ENABLED") {
+        anyhow::bail!(
+            "ANET_GENERAL_CONTRACTS_ENABLED cannot activate smart contracts: the current \
+             protocol has no general-purpose contract runtime. Activation requires an audited, \
+             versioned consensus upgrade at a published block height."
+        );
+    }
+
     let environment = std::env::var("ANET_ENV")
         .ok()
         .or_else(|| std::env::var("APP_ENV").ok())

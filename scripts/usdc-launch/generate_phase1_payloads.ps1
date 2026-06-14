@@ -7,6 +7,7 @@ param(
 
     [string]$ChainId = "anet-private-mainnet-1",
     [string]$OutDir = ".",
+    [switch]$BootstrapTestOnly,
     [ValidateSet("custom", "pilot100", "phase1")]
     [string]$Preset = "custom",
 
@@ -19,6 +20,10 @@ param(
 )
 
 $ErrorActionPreference = "Stop"
+
+if (-not $BootstrapTestOnly) {
+    throw "This generator creates unbacked test-token payloads. It is disabled for production; see LIQUIDITY_LAUNCH.md."
+}
 
 function New-Timestamp {
     return (Get-Date).ToUniversalTime().ToString("yyyy-MM-ddTHH:mm:ssZ")
@@ -148,7 +153,7 @@ foreach ($entry in $files) {
 
 Write-Host "\nNext steps:"
 Write-Host "1) Fill signature and action_hash in each file"
-Write-Host "2) Run: .\\run_usdc_launch.ps1 -PayloadDir $OutDir"
+Write-Host "2) Run locally: .\\run_usdc_launch.ps1 -BaseUrl http://127.0.0.1:8080 -PayloadDir $OutDir -BootstrapTestOnly"
 Write-Host "3) Run: .\\quick_check.ps1"
 Write-Host "\nApplied profile: $Preset"
 Write-Host "USDC mint units: $UsdcMintUnits"

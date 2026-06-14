@@ -52,6 +52,42 @@ pub struct DexLiquidityResult {
 }
 
 #[derive(Debug, Clone, Serialize)]
+pub struct DexPoolAuditView {
+    pub pair_id: String,
+    pub token_symbol: String,
+    pub creation_block_height: Option<u64>,
+    pub creation_block_hash: Option<String>,
+    pub creation_event: Option<String>,
+    pub creation_source: String,
+    pub initial_anet_reserve_ants: String,
+    pub initial_token_reserve_units: String,
+    pub current_anet_reserve_ants: String,
+    pub current_token_reserve_units: String,
+    pub current_total_lp_units: String,
+    pub lp_providers: Vec<String>,
+    pub token_registered: bool,
+    pub token_total_supply_units: Option<u64>,
+    pub admin_top_up_detected: bool,
+    pub post_creation_swap_detected: bool,
+    pub reserves_unchanged_since_creation: bool,
+    pub onchain_funding_auditable: bool,
+    pub external_backing_auditable: bool,
+    pub suitable_for_external_price_discovery: bool,
+    pub status: String,
+    pub warnings: Vec<String>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct DexPoolRetirementResult {
+    pub pair_id: String,
+    pub token_symbol: String,
+    pub discarded_anet_reserve_ants: String,
+    pub discarded_token_reserve_units: String,
+    pub discarded_lp_units: String,
+    pub reason: String,
+}
+
+#[derive(Debug, Clone, Serialize)]
 pub struct DexSwapResult {
     pub pair_id: String,
     pub trader: String,

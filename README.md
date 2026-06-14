@@ -50,12 +50,15 @@ Use `.env.example` as the template for PostgreSQL and runtime settings.
 - `POST /transactions`
 - `GET /web2/account/:address`
 - `GET /account/full/:address`
+- `GET /network/treasury`
+- `GET /network/capabilities`
 
 Native DEX API (Layer 1):
 
 - `GET /dex/pools`
 - `GET /dex/pools/:symbol`
-- `POST /dex/assets/mint` (ANTS Mainnet bootstrap; requires `ANET_DEX_ADMIN_KEY`)
+- `GET /dex/pools/:symbol/audit`
+- `POST /dex/assets/mint` (local bootstrap testing only; requires `ANET_DEX_ADMIN_KEY`)
 - `POST /dex/wrap`
 - `POST /dex/unwrap`
 - `POST /dex/pools/create`
@@ -88,6 +91,25 @@ Notes:
 - `POST /dex/unwrap` burns `WANET` and credits native ANET 1:1 back to the same eligible wallet.
 - Primary market pools should still be external-value pairs such as `USDT`, `USDC`, or `WBTC`; an `ANET/WANET` pool is only a wrapper rail, not price discovery.
 - Native ANET issuance remains mining-only in production. Admin mint routes require explicit `ANET_ALLOW_ADMIN_NATIVE_MINT=true` and should stay disabled in production.
+- A pool's public audit endpoint distinguishes wallet-debited liquidity from
+  admin-generated bootstrap reserves. Bootstrap or externally unverified pairs
+  must not be represented as real market liquidity.
+- The declared L1 external reserve treasury is
+  `0x9C7C1058fdc9b710f688ECb7562924D9AE771417` on BNB Smart Chain. Native pool
+  actions use the separately configured `ANET_L1_TREASURY_ADDRESS`.
+- An optional native Bitcoin reserve is configured with
+  `ANET_L1_BITCOIN_TREASURY_ADDRESS`, with control proven by
+  `ANET_L1_BITCOIN_PROOF_TXID`. Confirmed BTC can back only a separately audited
+  `ANET/BTC` reserve-backed market, never the stablecoin pool.
+- L2 is a separate market. Its balances, liquidity, and pricing are never
+  counted as L1 liquidity or price discovery.
+- L1 follows a Bitcoin-inspired fixed-function model. Its current DEX and token
+  features are native consensus modules, not user-deployed smart contracts.
+- General smart contracts and an L1 EVM are unavailable. They cannot be enabled
+  by an operator flag; activation requires an audited, versioned consensus
+  upgrade at a publicly announced block height.
+- Production launch requirements and the guarded bootstrap-retirement flow are
+  documented in `LIQUIDITY_LAUNCH.md`.
 
 Signed transaction payload example (`POST /transactions`):
 

@@ -5,4 +5,7 @@
 
 # Keep directories creatable at runtime
 !/config/.gitkeep
-!/data/.gitkeep.DS_Store
+!/data/.gitkeep
+
+# macOS Finder metadata
+.DS_Store

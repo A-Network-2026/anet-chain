@@ -41,6 +41,7 @@ use crate::{
 const EXPLORER_CSS: &str = include_str!("explorer_assets/explorer.css");
 const EXPLORER_JS: &str = include_str!("explorer_assets/explorer.js");
 const EXPLORER_AUTH_COOKIE: &str = "anet_explorer_wallet";
+const L1_RESERVE_TREASURY_EVM_ADDRESS: &str = "0x9C7C1058fdc9b710f688ECb7562924D9AE771417";
 
 // ─────────────────────────────────────────────────────────────────────────────
 // REVELATION BLOCK 0 — sealed L1 genesis assets.
@@ -447,6 +448,15 @@ struct AdminDexAddLiquidityRequest {
 }
 
 #[derive(Debug, Deserialize)]
+struct AdminRetireBootstrapPoolRequest {
+    admin_key: String,
+    token_symbol: String,
+    expected_anet_reserve_ants: u64,
+    expected_token_reserve_units: u64,
+    expected_total_lp_units: String,
+}
+
+#[derive(Debug, Deserialize)]
 struct AdminDexSwapExecuteRequest {
     admin_key: String,
     trader: String,
@@ -632,6 +642,54 @@ struct PublicRpcEndpointsResponse {
 }
 
 #[derive(Debug, Serialize)]
+struct TreasuryConfigurationResponse {
+    chain_id: String,
+    l1_reserve_treasury_evm_address: &'static str,
+    l1_reserve_chain: &'static str,
+    l1_reserve_chain_id: u64,
+    l1_bitcoin_reserve_treasury_address: Option<String>,
+    l1_bitcoin_reserve_proof_txid: Option<String>,
+    l1_bitcoin_asset_symbol: String,
+    l1_bitcoin_reserve_network: &'static str,
+    l1_bitcoin_market_scope: &'static str,
+    bitcoin_reserve_counts_as_stablecoin_liquidity: bool,
+    l1_execution_wallet: Option<String>,
+    l1_market_scope: &'static str,
+    l2_market_separate: bool,
+    l2_balances_counted_as_l1_liquidity: bool,
+    l2_pricing_shared_with_l1: bool,
+}
+
+#[derive(Debug, Serialize)]
+struct SmartContractCapabilityResponse {
+    status: &'static str,
+    runtime: Option<&'static str>,
+    operator_toggle_allowed: bool,
+    requires_consensus_upgrade: bool,
+    activation_height: Option<u64>,
+    activation_method: &'static str,
+    readiness_requirements: Vec<&'static str>,
+}
+
+#[derive(Debug, Serialize)]
+struct EvmBoundaryResponse {
+    execution_location: &'static str,
+    market_scope: &'static str,
+    shares_l1_liquidity: bool,
+    shares_l1_pricing: bool,
+    bridge_is_smart_contract_execution: bool,
+}
+
+#[derive(Debug, Serialize)]
+struct NetworkCapabilitiesResponse {
+    chain_id: String,
+    protocol_profile: &'static str,
+    native_l1_modules: Vec<&'static str>,
+    arbitrary_smart_contracts: SmartContractCapabilityResponse,
+    evm: EvmBoundaryResponse,
+}
+
+#[derive(Debug, Serialize)]
 struct NetworkDiscoveryResponse {
     chain_id: String,
     seed_nodes: Vec<String>,
@@ -712,6 +770,7 @@ pub async fn run_server(state: SharedState, bind_addr: SocketAddr) -> Result<()>
         .route("/transaction", post(post_transaction))
         .route("/dex/pools", get(get_dex_pools))
         .route("/dex/pools/:symbol", get(get_dex_pool))
+        .route("/dex/pools/:symbol/audit", get(get_dex_pool_audit))
         .route("/dex/assets/mint", post(post_dex_mint_asset))
         .route("/admin/anet/mint", post(post_admin_mint_anet))
         .route(
@@ -758,6 +817,10 @@ pub async fn run_server(state: SharedState, bind_addr: SocketAddr) -> Result<()>
             "/admin/dex/pools/add-liquidity",
             post(post_admin_dex_add_liquidity),
         )
+        .route(
+            "/admin/dex/pools/retire-bootstrap",
+            post(post_admin_retire_bootstrap_pool),
+        )
         .route("/admin/dex/swap/execute", post(post_admin_dex_swap_execute))
         .route(
             "/admin/genesis/derive-wallet",
@@ -783,6 +846,8 @@ pub async fn run_server(state: SharedState, bind_addr: SocketAddr) -> Result<()>
         .route("/stats/investor", get(get_investor_metrics))
         .route("/network/seeds", get(get_network_seeds))
         .route("/network/rpc/endpoints", get(get_public_rpc_endpoints))
+        .route("/network/treasury", get(get_treasury_configuration))
+        .route("/network/capabilities", get(get_network_capabilities))
         .route("/network/discovery", get(get_network_discovery))
         .route("/validators/heartbeats", get(get_validator_heartbeats))
         .route("/validators/heartbeat", post(post_validator_heartbeat))
@@ -922,6 +987,87 @@ async fn get_public_rpc_endpoints(AxumState(context): AxumState<RpcContext>) -> 
     Json(PublicRpcEndpointsResponse {
         chain_id,
         endpoints: resolved_public_rpc_endpoints(),
+    })
+}
+
+async fn get_treasury_configuration(
+    AxumState(context): AxumState<RpcContext>,
+) -> impl IntoResponse {
+    let chain_id = context.state.read().await.chain_id.clone();
+    let l1_execution_wallet = std::env::var("ANET_L1_TREASURY_ADDRESS")
+        .ok()
+        .map(|wallet| wallet.trim().to_uppercase())
+        .filter(|wallet| crate::transaction::is_valid_anet_wallet(wallet));
+    let l1_bitcoin_reserve_treasury_address = std::env::var("ANET_L1_BITCOIN_TREASURY_ADDRESS")
+        .ok()
+        .map(|address| address.trim().to_owned())
+        .filter(|address| !address.is_empty());
+    let l1_bitcoin_reserve_proof_txid = std::env::var("ANET_L1_BITCOIN_PROOF_TXID")
+        .ok()
+        .map(|txid| txid.trim().to_lowercase())
+        .filter(|txid| txid.len() == 64 && txid.bytes().all(|byte| byte.is_ascii_hexdigit()));
+    let l1_bitcoin_asset_symbol = std::env::var("ANET_L1_BITCOIN_ASSET_SYMBOL")
+        .unwrap_or_else(|_| "BTC_BTC".to_owned())
+        .trim()
+        .to_uppercase();
+
+    Json(TreasuryConfigurationResponse {
+        chain_id,
+        l1_reserve_treasury_evm_address: L1_RESERVE_TREASURY_EVM_ADDRESS,
+        l1_reserve_chain: "BNB Smart Chain",
+        l1_reserve_chain_id: 56,
+        l1_bitcoin_reserve_treasury_address,
+        l1_bitcoin_reserve_proof_txid,
+        l1_bitcoin_asset_symbol,
+        l1_bitcoin_reserve_network: "bitcoin_mainnet",
+        l1_bitcoin_market_scope: "anet_btc_reserve_backed_market_only",
+        bitcoin_reserve_counts_as_stablecoin_liquidity: false,
+        l1_execution_wallet,
+        l1_market_scope: "native_anet_l1_only",
+        l2_market_separate: true,
+        l2_balances_counted_as_l1_liquidity: false,
+        l2_pricing_shared_with_l1: false,
+    })
+}
+
+async fn get_network_capabilities(AxumState(context): AxumState<RpcContext>) -> impl IntoResponse {
+    let chain_id = context.state.read().await.chain_id.clone();
+
+    Json(NetworkCapabilitiesResponse {
+        chain_id,
+        protocol_profile: "bitcoin_inspired_fixed_function_l1",
+        native_l1_modules: vec![
+            "signed_transfers",
+            "proof_of_work_mining",
+            "fixed_supply_accounting",
+            "anrc20_assets",
+            "native_dex",
+            "external_bridge_commitments",
+        ],
+        arbitrary_smart_contracts: SmartContractCapabilityResponse {
+            status: "disabled_not_implemented",
+            runtime: None,
+            operator_toggle_allowed: false,
+            requires_consensus_upgrade: true,
+            activation_height: None,
+            activation_method: "audited_versioned_node_release_at_published_block_height",
+            readiness_requirements: vec![
+                "deterministic_runtime_specification_frozen",
+                "consensus_test_vectors_and_replay_tests_pass",
+                "independent_security_audits_complete",
+                "public_testnet_activation_and_soak_complete",
+                "resource_metering_and_state_growth_limits_verified",
+                "validator_compatible_release_published",
+                "mainnet_activation_height_announced",
+            ],
+        },
+        evm: EvmBoundaryResponse {
+            execution_location: "external_evm_network_only",
+            market_scope: "separate_from_native_l1",
+            shares_l1_liquidity: false,
+            shares_l1_pricing: false,
+            bridge_is_smart_contract_execution: false,
+        },
     })
 }
 
@@ -1782,6 +1928,18 @@ async fn get_dex_pool(
         .map_err(bad_request)?
         .ok_or_else(|| not_found(format!("pool for {symbol} not found")))?;
     Ok(Json(pool).into_response())
+}
+
+async fn get_dex_pool_audit(
+    Path(symbol): Path<String>,
+    AxumState(context): AxumState<RpcContext>,
+) -> Result<impl IntoResponse, (StatusCode, Json<ApiError>)> {
+    let state = context.state.read().await;
+    let audit = state
+        .dex_pool_audit_view(&symbol)
+        .map_err(bad_request)?
+        .ok_or_else(|| not_found(format!("pool for {symbol} not found")))?;
+    Ok(Json(audit))
 }
 
 // ── Genesis admin handlers ────────────────────────────────────────────────────
@@ -3346,6 +3504,55 @@ async fn post_admin_dex_add_liquidity(
         "admin_dex_add_liquidity_success",
         Some(&request.provider),
         Some("/admin/dex/pools/add-liquidity"),
+    );
+
+    Ok((StatusCode::OK, Json(result)))
+}
+
+async fn post_admin_retire_bootstrap_pool(
+    headers: HeaderMap,
+    AxumState(context): AxumState<RpcContext>,
+    Json(request): Json<AdminRetireBootstrapPoolRequest>,
+) -> Result<impl IntoResponse, (StatusCode, Json<ApiError>)> {
+    admin_endpoints_enabled()?;
+
+    if request_prefers_html(&headers) {
+        return Err(bad_request(anyhow::anyhow!(
+            "HTML requests are not supported for this endpoint"
+        )));
+    }
+
+    let expected_key = dex_admin_key_required()?;
+    if !constant_time_key_eq(request.admin_key.trim(), &expected_key) {
+        record_app_activity(
+            &context,
+            "admin_retire_bootstrap_pool_rejected_invalid_admin_key",
+            None,
+            Some("/admin/dex/pools/retire-bootstrap"),
+        )
+        .await;
+        return Err(unauthorized("invalid admin key".to_owned()));
+    }
+
+    let expected_total_lp_units = request
+        .expected_total_lp_units
+        .trim()
+        .parse::<u128>()
+        .map_err(|_| bad_request(anyhow::anyhow!("expected_total_lp_units must be a u128")))?;
+
+    let mut state = context.state.write().await;
+    let result = state
+        .retire_unchanged_bootstrap_pool(
+            &request.token_symbol,
+            request.expected_anet_reserve_ants,
+            request.expected_token_reserve_units,
+            expected_total_lp_units,
+        )
+        .map_err(bad_request)?;
+    state.record_app_activity_event(
+        "admin_retire_bootstrap_pool_success",
+        None,
+        Some("/admin/dex/pools/retire-bootstrap"),
     );
 
     Ok((StatusCode::OK, Json(result)))

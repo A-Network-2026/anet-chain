@@ -101,7 +101,9 @@ impl VaultConfig {
 
 fn is_valid_bsc_address(s: &str) -> bool {
     let bytes = s.as_bytes();
-    bytes.len() == 42 && bytes[0] == b'0' && (bytes[1] == b'x' || bytes[1] == b'X')
+    bytes.len() == 42
+        && bytes[0] == b'0'
+        && (bytes[1] == b'x' || bytes[1] == b'X')
         && bytes[2..].iter().all(|c| c.is_ascii_hexdigit())
 }
 
@@ -118,7 +120,9 @@ fn parse_address(s: &str) -> Option<[u8; 20]> {
 /// EIP-712 domain separator: keccak256(EIP712Domain(name, version, chainId, verifyingContract))
 fn domain_separator(cfg: &VaultConfig) -> [u8; 32] {
     // keccak256("EIP712Domain(string name,string version,uint256 chainId,address verifyingContract)")
-    let type_hash = keccak256(b"EIP712Domain(string name,string version,uint256 chainId,address verifyingContract)");
+    let type_hash = keccak256(
+        b"EIP712Domain(string name,string version,uint256 chainId,address verifyingContract)",
+    );
     let name_hash = keccak256(b"AnetBridgeVault");
     let version_hash = keccak256(b"1");
 
@@ -289,7 +293,14 @@ mod tests {
         let cfg = sample_cfg();
         let recipient = parse_address("0x000000000000000000000000000000000000dEaD").unwrap();
         let amount = ants_to_wei_be(10 * 100_000_000);
-        let digest = release_digest(&cfg, 1, "ANET1examplexxxxxxxxxxxxxxxxxxxxxxxxx", &recipient, &amount, 1779686412);
+        let digest = release_digest(
+            &cfg,
+            1,
+            "ANET1examplexxxxxxxxxxxxxxxxxxxxxxxxx",
+            &recipient,
+            &amount,
+            1779686412,
+        );
 
         // Deterministic key for the test only.
         let sk_bytes = [0x11u8; 32];

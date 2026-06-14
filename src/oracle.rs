@@ -83,7 +83,12 @@ fn canonical_snapshot_preimage(
         .map(|(wallet, sessions)| format!("{wallet}:{sessions}"))
         .collect::<Vec<_>>()
         .join(",");
-    format!("session-oracle-v1|{}|{}|{}", chain_id.trim(), as_of_ms, body)
+    format!(
+        "session-oracle-v1|{}|{}|{}",
+        chain_id.trim(),
+        as_of_ms,
+        body
+    )
 }
 
 /// SHA-256 of the canonical snapshot preimage, hex-encoded. This is the digest
@@ -282,7 +287,11 @@ mod tests {
             .iter()
             .filter(|entry| is_session_eligible(entry.sessions))
             .collect();
-        assert_eq!(eligible.len(), 1, "only the 1500-session wallet is eligible");
+        assert_eq!(
+            eligible.len(),
+            1,
+            "only the 1500-session wallet is eligible"
+        );
         assert_eq!(eligible[0].wallet, WALLET_A);
     }
 

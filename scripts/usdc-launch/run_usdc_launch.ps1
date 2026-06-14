@@ -1,9 +1,19 @@
 param(
     [string]$BaseUrl = "https://anet-private-mainnet.onrender.com",
-    [string]$PayloadDir = "."
+    [string]$PayloadDir = ".",
+    [switch]$BootstrapTestOnly
 )
 
 $ErrorActionPreference = "Stop"
+
+if (-not $BootstrapTestOnly) {
+    throw "This script mints an unbacked test asset and is disabled by default. Use scripts/liquidity-audit.mjs and LIQUIDITY_LAUNCH.md for production liquidity."
+}
+
+$baseUri = [System.Uri]$BaseUrl
+if ($baseUri.Host -notin @("localhost", "127.0.0.1", "::1")) {
+    throw "Bootstrap test liquidity is restricted to localhost. Refusing target: $BaseUrl"
+}
 
 function Test-HasPlaceholder {
     param(
@@ -62,6 +72,7 @@ function Invoke-JsonPost {
 
 Write-Host "Base URL: $BaseUrl"
 Write-Host "Payload dir: $PayloadDir"
+Write-Host "Mode: LOCAL BOOTSTRAP TEST ONLY"
 
 Invoke-JsonPost -Name "ANRC20 Create USDC" -Endpoint "/tokens/anrc20/create" -FileName "01_anrc20_create.usdc.json"
 Invoke-JsonPost -Name "ANRC20 Mint USDC" -Endpoint "/tokens/anrc20/mint" -FileName "02_anrc20_mint.usdc.json"
