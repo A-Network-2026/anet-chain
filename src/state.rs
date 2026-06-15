@@ -704,6 +704,16 @@ impl NodeState {
 
         let mut active_addresses = std::collections::HashSet::new();
 
+        // Running total of all issued ANTS, used to enforce the hard supply cap
+        // on-chain as accounts are credited below. The chain validates issuance
+        // independently of Web2: even a buggy or compromised Web2 feed can never
+        // mint ANET past `MAX_SUPPLY_ANTS` (21,000,000 ANET).
+        let mut current_supply_ants = self
+            .accounts
+            .values()
+            .fold(0_u64, |total, account| total.saturating_add(account.ants_balance));
+        let mut supply_cap_logged = false;
+
         for activated in activated_accounts {
             active_addresses.insert(activated.address.clone());
             let entry = self
@@ -724,10 +734,30 @@ impl NodeState {
             }
 
             if activated.ants_balance > entry.total_activated_ants {
-                let delta = activated
+                let requested = activated
                     .ants_balance
                     .checked_sub(entry.total_activated_ants)
                     .ok_or_else(|| anyhow!("activation delta underflowed"))?;
+                // Bitcoin-style hard ceiling, enforced ON-CHAIN: total issued
+                // ANTS may never exceed `MAX_SUPPLY_ANTS`. Once the cap is
+                // reached the node refuses to mint further activation, no matter
+                // what Web2 reports — this is the chain validating its own
+                // monetary policy.
+                let room =
+                    crate::activation::MAX_SUPPLY_ANTS.saturating_sub(current_supply_ants);
+                let delta = requested.min(room);
+                if delta == 0 {
+                    if !supply_cap_logged {
+                        tracing::warn!(
+                            max_supply_ants = crate::activation::MAX_SUPPLY_ANTS,
+                            current_supply_ants,
+                            address = %activated.address,
+                            "ANET hard supply cap reached; refusing further activation issuance"
+                        );
+                        supply_cap_logged = true;
+                    }
+                    continue;
+                }
                 entry.ants_balance = entry
                     .ants_balance
                     .checked_add(delta)
@@ -736,7 +766,16 @@ impl NodeState {
                     .activated_ants
                     .checked_add(delta)
                     .ok_or_else(|| anyhow!("account activation remainder overflowed"))?;
-                entry.total_activated_ants = activated.ants_balance;
+                // Advance the credited high-water mark only by what was actually
+                // minted. In the normal (uncapped) case this equals
+                // `activated.ants_balance`; if the cap clamps the credit, a later
+                // sync can mint the remainder only if cap room ever reopens —
+                // never more than `MAX_SUPPLY_ANTS` in aggregate.
+                entry.total_activated_ants = entry
+                    .total_activated_ants
+                    .checked_add(delta)
+                    .ok_or_else(|| anyhow!("account activation high-water overflowed"))?;
+                current_supply_ants = current_supply_ants.saturating_add(delta);
                 credited_ants = credited_ants
                     .checked_add(delta)
                     .ok_or_else(|| anyhow!("credited activation total overflowed"))?;

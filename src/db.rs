@@ -10,7 +10,7 @@ use tokio::sync::OnceCell;
 use tokio_postgres::{Client, NoTls};
 
 use crate::{
-    activation::{ANTS_PER_SESSION, MIN_SESSIONS_FOR_ANET},
+    activation::MIN_SESSIONS_FOR_ANET,
     block::Block,
 };
 
@@ -105,9 +105,6 @@ pub struct ExplorerCommunitySnapshot {
     pub total_group_messages: u64,
     pub group_usage: Vec<ColonyGroupUsageRow>,
 }
-
-const HALVING_INTERVAL: u64 = 500_000;
-const MAX_HALVING_STAGE: u64 = 3;
 
 static SHARED_DB_CLIENT: OnceCell<Arc<Client>> = OnceCell::const_new();
 static LEDGER_CAPABILITIES_CACHE: OnceCell<LedgerCapabilities> = OnceCell::const_new();
@@ -467,25 +464,45 @@ pub async fn load_dashboard_metrics(client: &Client) -> Result<DashboardMetrics>
         .context("failed to load explorer community snapshot")?;
 
     let total_sessions = user_stats.get::<_, i64>(5).max(0) as u64;
-    let halving_stage = (total_sessions / HALVING_INTERVAL).min(MAX_HALVING_STAGE);
-    let progress_sessions = if halving_stage >= MAX_HALVING_STAGE {
-        HALVING_INTERVAL
+
+    // Bitcoin-style emission display, sourced from the single canonical schedule
+    // in `activation` (mirrored byte-for-byte by the Web2 backend). Launch-tranche
+    // aware: stage 0 spans the whole bootstrap era, then the reward halves every
+    // `HALVING_INTERVAL_SESSIONS` cumulative sessions and tapers to 0.
+    let halving_stage = crate::activation::halving_stage(total_sessions);
+    let in_launch_phase = total_sessions < crate::activation::LAUNCH_TRANCHE_SESSIONS;
+    let active_interval = if in_launch_phase {
+        crate::activation::LAUNCH_TRANCHE_SESSIONS
     } else {
-        total_sessions % HALVING_INTERVAL
+        crate::activation::HALVING_INTERVAL_SESSIONS
     };
-    let remaining_sessions_to_halving = if halving_stage >= MAX_HALVING_STAGE {
+    let at_final_stage =
+        !in_launch_phase && halving_stage >= crate::activation::MAX_HALVING_STAGE;
+    let progress_sessions = if in_launch_phase {
+        total_sessions
+    } else if at_final_stage {
+        crate::activation::HALVING_INTERVAL_SESSIONS
+    } else {
+        crate::activation::post_launch_sessions(total_sessions)
+            % crate::activation::HALVING_INTERVAL_SESSIONS
+    };
+    let remaining_sessions_to_halving = if at_final_stage {
         0
     } else {
-        HALVING_INTERVAL.saturating_sub(progress_sessions)
+        active_interval.saturating_sub(progress_sessions)
     };
-    let next_halving_progress = if halving_stage >= MAX_HALVING_STAGE {
+    let next_halving_progress = if at_final_stage {
         100.0
     } else {
-        ((progress_sessions as f64 / HALVING_INTERVAL as f64) * 100.0 * 100.0).round() / 100.0
+        ((progress_sessions as f64 / active_interval as f64) * 100.0 * 100.0).round() / 100.0
     };
-    let current_reward_per_session_ants = ANTS_PER_SESSION / 2_u64.pow(halving_stage as u32);
-    let next_reward_per_session_ants = ANTS_PER_SESSION
-        / 2_u64.pow((halving_stage.min(MAX_HALVING_STAGE.saturating_sub(1)) + 1) as u32);
+    let current_reward_per_session_ants = crate::activation::session_reward_ants(total_sessions);
+    let next_reward_per_session_ants = if in_launch_phase {
+        crate::activation::POST_LAUNCH_BASE_REWARD_ANTS
+    } else {
+        let next_stage = (halving_stage + 1).min(crate::activation::MAX_HALVING_STAGE);
+        crate::activation::POST_LAUNCH_BASE_REWARD_ANTS >> next_stage
+    };
 
     let total_accumulated_ants = network_stats
         .as_ref()
@@ -521,8 +538,8 @@ pub async fn load_dashboard_metrics(client: &Client) -> Result<DashboardMetrics>
         total_sessions,
         is_mining_active,
         halving_stage,
-        max_halving_stage: MAX_HALVING_STAGE,
-        halving_interval: HALVING_INTERVAL,
+        max_halving_stage: crate::activation::MAX_HALVING_STAGE,
+        halving_interval: active_interval,
         remaining_sessions_to_halving,
         next_halving_progress,
         current_reward_per_session_ants,
