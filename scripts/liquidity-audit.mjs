@@ -133,12 +133,13 @@ async function bitcoinControlProof(address, txid) {
   };
 }
 
-const [health, investor, pools, tokens, blocks] = await Promise.all([
+const [health, investor, pools, tokens, blocks, usdcAudit] = await Promise.all([
   getJson('/health'),
   getJson('/stats/investor'),
   getJson('/dex/pools'),
   getJson('/tokens/anrc20'),
   getJson('/blocks'),
+  getJson('/dex/pools/USDC/audit').catch(() => null),
 ]);
 
 const pool = pools.find((item) => item.token_symbol === 'USDC') || null;
@@ -159,9 +160,10 @@ const creationSource = creationBlock?.block_event === 'Genesis: Bootstrap DEX Po
   ? 'bootstrap_admin_generated'
   : creationBlock?.block_event === 'DEX: Create Pool'
     ? 'wallet_debited'
-    : pool
+    : usdcAudit?.creation_source
+      || (pool
       ? 'unknown'
-      : 'none';
+      : 'none');
 
 const [
   swapUsdc,
@@ -221,8 +223,8 @@ if (BITCOIN_TREASURY_ADDRESS) {
 }
 
 const commonReasons = [];
-if (creationSource === 'bootstrap_admin_generated') {
-  commonReasons.push('The live ANET/USDC pool was created by admin bootstrap; its reserves were not wallet-debited.');
+if (creationSource === 'bootstrap_admin_generated' || usdcAudit?.status === 'bootstrap_not_real') {
+  commonReasons.push('The legacy ANET/USDC pool was created by admin bootstrap; it is excluded from L1 market listings and its reserves were not wallet-debited.');
 }
 if (!L1_EXECUTION_WALLET) {
   commonReasons.push('ANET_L1_TREASURY_ADDRESS is not set, so native L1 ANET controlled by the liquidity signer cannot be proven.');
@@ -288,6 +290,7 @@ const report = {
         token_registered: tokens.some((token) => token.symbol === pool.token_symbol),
       }
     : null,
+  legacy_usdc_pool_audit: usdcAudit,
   bsc_custody_observation: {
     swap_contract: BSC_SWAP_CONTRACT,
     usdc_contract: BSC_USDC,

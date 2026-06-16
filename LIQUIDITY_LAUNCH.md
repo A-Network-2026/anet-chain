@@ -88,30 +88,29 @@ assets.
 
 1. Run `node scripts/liquidity-audit.mjs` and retain the JSON snapshot.
 2. Pause any relayer flow that quotes the old L1 pool.
-3. Deploy the code exposing `GET /dex/pools/:symbol/audit`.
-4. Confirm the live audit says `bootstrap_not_real`, with unchanged reserves
-   and no post-creation swap or top-up.
-5. Retire the unchanged bootstrap pool through
-   `POST /admin/dex/pools/retire-bootstrap`, supplying the exact expected
-   reserve and LP values from the audit response.
-6. Set `ANET_L1_TREASURY_ADDRESS` to the native L1 wallet controlled by the
+3. Deploy code where `/dex/pools` and swap/liquidity routes expose only
+   confirmed wallet-debited pools whose ANRC-20 pool escrow matches reserves.
+4. Confirm `GET /dex/pools/USDC/audit` says `bootstrap_not_real`, with unchanged
+   reserves and no post-creation swap or top-up. The legacy pool must be absent
+   from `GET /dex/pools`.
+5. Set `ANET_L1_TREASURY_ADDRESS` to the native L1 wallet controlled by the
    same treasury authority and publish `GET /network/treasury`.
-7. Fund the declared external reserve treasury from a real external
+6. Fund the declared external reserve treasury from a real external
    transaction.
-8. Register a distinct reserve-backed asset. Do not label an operator-minted
+7. Register a distinct reserve-backed asset. Do not label an operator-minted
    receipt as canonical `USDC`; use a transparent symbol such as `USDC_BSC`
    until native reserve-proof verification is implemented.
-9. Move only treasury-owned native ANET into the L1 execution wallet.
-10. Create the new pool through the signed wallet route
+8. Move only treasury-owned native ANET into the L1 execution wallet.
+9. Create the new pool through the signed wallet route
    `POST /dex/pools/create`. Do not use an admin mint or admin top-up route.
-11. Publish the L1 creation block, provider wallet, LP supply, external reserve
+10. Publish the L1 creation block, provider wallet, LP supply, external reserve
     address, deposit transaction hashes, and starting price calculation.
 
 For an `ANET/BTC` market, also publish the Bitcoin address, confirmed deposit
 transaction IDs, control-proof transaction, confirmation policy, receipt
 issuance rules, and redemption procedure.
 
-## Bootstrap retirement request
+## Legacy bootstrap snapshot
 
 The production snapshot observed on June 14, 2026 was:
 
@@ -124,9 +123,9 @@ The production snapshot observed on June 14, 2026 was:
 }
 ```
 
-Re-read the audit immediately before submitting. The endpoint rejects the
-request if any reserve, LP value, swap history, top-up history, or creation
-source differs.
+Re-read the audit immediately before launch. This pool is retained only as
+historical evidence and is excluded from public market listings, quotes, swaps,
+and liquidity changes. Do not add funds to it or quote it as L1 price discovery.
 
 ## Hard launch rule
 

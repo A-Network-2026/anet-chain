@@ -29,6 +29,13 @@ pub struct DexPoolView {
     pub total_lp_units: String,
     pub fee_bps: u16,
     pub lp_holders: usize,
+    pub lp_positions: HashMap<String, String>,
+    pub l1_price_discovery: bool,
+    pub price_discovery_source: String,
+    pub l1_market_scope: String,
+    pub l2_price_separate: bool,
+    pub spot_token_units_per_anet: String,
+    pub spot_anet_ants_per_token_unit: String,
     pub updated_at: DateTime<Utc>,
 }
 
@@ -67,24 +74,27 @@ pub struct DexPoolAuditView {
     pub lp_providers: Vec<String>,
     pub token_registered: bool,
     pub token_total_supply_units: Option<u64>,
+    pub token_pool_escrow_units: Option<u64>,
+    pub token_pool_escrow_matches_reserve: bool,
     pub admin_top_up_detected: bool,
     pub post_creation_swap_detected: bool,
     pub reserves_unchanged_since_creation: bool,
     pub onchain_funding_auditable: bool,
     pub external_backing_auditable: bool,
+    pub suitable_for_l1_price_discovery: bool,
     pub suitable_for_external_price_discovery: bool,
     pub status: String,
     pub warnings: Vec<String>,
 }
 
 #[derive(Debug, Clone, Serialize)]
-pub struct DexPoolRetirementResult {
+pub struct DexRemoveLiquidityResult {
     pub pair_id: String,
-    pub token_symbol: String,
-    pub discarded_anet_reserve_ants: String,
-    pub discarded_token_reserve_units: String,
-    pub discarded_lp_units: String,
-    pub reason: String,
+    pub provider: String,
+    pub lp_burned: String,
+    pub anet_amount_ants: String,
+    pub token_amount_units: String,
+    pub remaining_lp_units: String,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -98,7 +108,7 @@ pub struct DexSwapResult {
 }
 
 impl DexPool {
-    pub fn view(&self) -> DexPoolView {
+    pub fn view(&self, l1_price_discovery: bool) -> DexPoolView {
         DexPoolView {
             pair_id: self.pair_id.clone(),
             token_symbol: self.token_symbol.clone(),
@@ -108,6 +118,30 @@ impl DexPool {
             total_lp_units: self.total_lp_units.to_string(),
             fee_bps: self.fee_bps,
             lp_holders: self.lp_positions.len(),
+            lp_positions: self
+                .lp_positions
+                .iter()
+                .map(|(wallet, units)| (wallet.clone(), units.to_string()))
+                .collect(),
+            l1_price_discovery,
+            price_discovery_source: if l1_price_discovery {
+                "native_l1_amm_reserves"
+            } else {
+                "not_a_l1_market"
+            }
+            .to_owned(),
+            l1_market_scope: "native_anet_l1_only".to_owned(),
+            l2_price_separate: true,
+            spot_token_units_per_anet: spot_token_units_per_anet(
+                self.anet_reserve_ants,
+                self.token_reserve_units,
+            )
+            .to_string(),
+            spot_anet_ants_per_token_unit: spot_anet_ants_per_token_unit(
+                self.anet_reserve_ants,
+                self.token_reserve_units,
+            )
+            .to_string(),
             updated_at: self.updated_at,
         }
     }
@@ -221,6 +255,23 @@ pub fn format_anet_fixed_u128(ants: u128) -> String {
     let whole = ants / 100_000_000_u128;
     let fractional = ants % 100_000_000_u128;
     format!("{whole}.{fractional:08}")
+}
+
+fn spot_token_units_per_anet(anet_reserve_ants: u128, token_reserve_units: u128) -> u128 {
+    if anet_reserve_ants == 0 || token_reserve_units == 0 {
+        return 0;
+    }
+    token_reserve_units
+        .saturating_mul(100_000_000_u128)
+        .checked_div(anet_reserve_ants)
+        .unwrap_or(0)
+}
+
+fn spot_anet_ants_per_token_unit(anet_reserve_ants: u128, token_reserve_units: u128) -> u128 {
+    if anet_reserve_ants == 0 || token_reserve_units == 0 {
+        return 0;
+    }
+    anet_reserve_ants.checked_div(token_reserve_units).unwrap_or(0)
 }
 
 fn integer_sqrt(value: u128) -> u128 {

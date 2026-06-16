@@ -14,8 +14,8 @@ use crate::{
     block::Block,
     db,
     dex::{
-        self, DexLiquidityResult, DexPool, DexPoolAuditView, DexPoolRetirementResult, DexPoolView,
-        DexQuoteView, DexSwapResult,
+        self, DexLiquidityResult, DexPool, DexPoolAuditView, DexPoolView, DexQuoteView,
+        DexRemoveLiquidityResult, DexSwapResult,
     },
     events::ChainEvent,
     token::{Anrc20Token, Anrc20TokenView},
@@ -1112,7 +1112,8 @@ impl NodeState {
         let mut pools = self
             .dex_pools
             .values()
-            .map(DexPool::view)
+            .filter(|pool| self.is_l1_price_discovery_pool(pool))
+            .map(|pool| pool.view(true))
             .collect::<Vec<_>>();
         pools.sort_by(|left, right| left.pair_id.cmp(&right.pair_id));
         pools
@@ -1120,7 +1121,13 @@ impl NodeState {
 
     pub fn dex_pool_view(&self, token_symbol: &str) -> Result<Option<DexPoolView>> {
         let key = dex::pool_key(token_symbol)?;
-        Ok(self.dex_pools.get(&key).map(DexPool::view))
+        let Some(pool) = self.dex_pools.get(&key) else {
+            return Ok(None);
+        };
+        if !self.is_l1_price_discovery_pool(pool) {
+            return Ok(None);
+        }
+        Ok(Some(pool.view(true)))
     }
 
     pub fn dex_pool_audit_view(&self, token_symbol: &str) -> Result<Option<DexPoolAuditView>> {
@@ -1135,75 +1142,30 @@ impl NodeState {
         )))
     }
 
-    pub fn dex_mint_test_asset(
-        &mut self,
-        address: &str,
-        token_symbol: &str,
-        amount: u64,
-    ) -> Result<u64> {
-        if amount == 0 {
-            return Err(anyhow!("mint amount must be greater than zero"));
-        }
-
-        let symbol = dex::normalize_token_symbol(token_symbol)?;
-        let normalized = address.trim().to_uppercase();
-        if !crate::transaction::is_valid_anet_wallet(&normalized) {
-            return Err(anyhow!("mint recipient must be a valid ANET wallet"));
-        }
-        let account = self
-            .accounts
-            .entry(normalized.clone())
-            .or_insert_with(|| AccountState {
-                address: normalized,
-                ants_balance: 0,
-                activated_ants: 0,
-                total_activated_ants: 0,
-                sessions: 0,
-                asset_balances: HashMap::new(),
-            });
-
-        let new_balance = account
-            .asset_balances
-            .get(&symbol)
-            .copied()
-            .unwrap_or(0)
-            .checked_add(amount)
-            .ok_or_else(|| anyhow!("asset balance overflowed"))?;
-        account.asset_balances.insert(symbol, new_balance);
-        self.pending_block_event = Some("DEX: Mint Test Asset".to_string());
-        self.pending_state_commit = true;
-        Ok(new_balance)
+    fn is_l1_price_discovery_pool(&self, pool: &DexPool) -> bool {
+        build_dex_pool_audit(pool, self.token_registry.get(&pool.token_symbol), &self.blocks)
+            .suitable_for_l1_price_discovery
     }
 
-    pub fn admin_credit_anet_test(&mut self, address: &str, amount_ants: u64) -> Result<u64> {
-        if amount_ants == 0 {
-            return Err(anyhow!("mint amount must be greater than zero"));
+    fn require_l1_price_discovery_pool(&self, token_symbol: &str) -> Result<DexPool> {
+        let pair_id = dex::pool_key(token_symbol)?;
+        let pool = self
+            .dex_pools
+            .get(&pair_id)
+            .cloned()
+            .ok_or_else(|| anyhow!("pool not found"))?;
+        let audit = build_dex_pool_audit(
+            &pool,
+            self.token_registry.get(&pool.token_symbol),
+            &self.blocks,
+        );
+        if !audit.suitable_for_l1_price_discovery {
+            return Err(anyhow!(
+                "pool is not an eligible native L1 price-discovery market: {}",
+                audit.status
+            ));
         }
-
-        let normalized = address.trim().to_uppercase();
-        if !crate::transaction::is_valid_anet_wallet(&normalized) {
-            return Err(anyhow!("mint recipient must be a valid ANET wallet"));
-        }
-        let account = self
-            .accounts
-            .entry(normalized.clone())
-            .or_insert_with(|| AccountState {
-                address: normalized,
-                ants_balance: 0,
-                activated_ants: 0,
-                total_activated_ants: 0,
-                sessions: 0,
-                asset_balances: HashMap::new(),
-            });
-
-        let new_balance = account
-            .ants_balance
-            .checked_add(amount_ants)
-            .ok_or_else(|| anyhow!("ANET balance overflowed"))?;
-        account.ants_balance = new_balance;
-        self.pending_block_event = Some("Admin: Credit ANET Test".to_string());
-        self.pending_state_commit = true;
-        Ok(new_balance)
+        Ok(pool)
     }
 
     /// Durably credit a bridged EVM swap to `recipient` by encoding it as a
@@ -1218,7 +1180,7 @@ impl NodeState {
     /// must **not** be treated as a canonical L2 supply source. It exists solely
     /// to keep legacy L1 bridge balances consistent across restarts/replays.
     ///
-    /// The legacy `admin_credit_anet_test` path only mutated `accounts` in RAM
+    /// The legacy in-memory test-credit path only mutated `accounts` in RAM
     /// and stamped a cosmetic block-event label; because the credit was never a
     /// block transaction, `replay_blocks` could not reconstruct it and the
     /// balance evaporated on every node restart/redeploy. This path instead
@@ -1494,70 +1456,6 @@ impl NodeState {
         Ok((ants_moved, sessions_moved, total_activated_moved))
     }
 
-    /// Admin-only genesis bootstrap: creates a wallet with enough sessions to be
-    /// eligible, mints the supplied ANET + stablecoin amounts, and opens the
-    /// first DEX pool in a single atomic call — no real mined balance required.
-    pub fn admin_genesis_bootstrap(
-        &mut self,
-        address: &str,
-        anet_amount_ants: u64,
-        token_symbol: &str,
-        token_amount_units: u64,
-        fee_bps: Option<u16>,
-    ) -> Result<DexLiquidityResult> {
-        let normalized = address.trim().to_uppercase();
-        if !crate::transaction::is_valid_anet_wallet(&normalized) {
-            return Err(anyhow!("bootstrap provider must be a valid ANET wallet"));
-        }
-        let symbol = dex::normalize_token_symbol(token_symbol)?;
-        let pair_id = dex::pool_key(&symbol)?;
-
-        if self.dex_pools.contains_key(&pair_id) {
-            return Err(anyhow!("DEX pool for {} already exists", symbol));
-        }
-        if anet_amount_ants == 0 || token_amount_units == 0 {
-            return Err(anyhow!("initial liquidity must be greater than zero"));
-        }
-        let fee_bps = dex::validate_fee_bps(fee_bps.unwrap_or(dex::DEFAULT_FEE_BPS))?;
-        let total_lp_units =
-            dex::initial_lp_units(u128::from(anet_amount_ants), u128::from(token_amount_units))?;
-
-        // The bootstrap amounts are created directly as pool reserves. Do not
-        // round-trip them through the provider account: that previously left
-        // the balance unchanged but incorrectly reduced activated_ants.
-        let account = self
-            .accounts
-            .entry(normalized.clone())
-            .or_insert_with(|| empty_account_state(normalized.clone()));
-        if account.sessions < crate::activation::MIN_SESSIONS_FOR_ANET {
-            account.sessions = crate::activation::MIN_SESSIONS_FOR_ANET;
-        }
-
-        let mut lp_positions = HashMap::new();
-        lp_positions.insert(normalized.clone(), total_lp_units);
-
-        let pool = DexPool {
-            pair_id: pair_id.clone(),
-            token_symbol: symbol.clone(),
-            anet_reserve_ants: u128::from(anet_amount_ants),
-            token_reserve_units: u128::from(token_amount_units),
-            total_lp_units,
-            fee_bps,
-            lp_positions,
-            updated_at: Utc::now(),
-        };
-        self.dex_pools.insert(pair_id.clone(), pool);
-        self.pending_block_event = Some("Genesis: Bootstrap DEX Pool".to_string());
-        self.pending_state_commit = true;
-
-        Ok(DexLiquidityResult {
-            pair_id,
-            provider: normalized,
-            lp_minted: total_lp_units.to_string(),
-            total_lp_units: total_lp_units.to_string(),
-        })
-    }
-
     pub fn dex_create_pool(
         &mut self,
         provider: &str,
@@ -1587,6 +1485,13 @@ impl NodeState {
         let mut account = self.ensure_eligible_account(&provider)?.clone();
         debit_anet(&mut account, anet_amount_ants)?;
         debit_asset(&mut account, &symbol, token_amount_units)?;
+        move_token_registry_balance(
+            &mut self.token_registry,
+            &symbol,
+            &provider,
+            &dex_pool_escrow_account(&pair_id),
+            token_amount_units,
+        )?;
 
         let mut lp_positions = HashMap::new();
         lp_positions.insert(provider.clone(), total_lp_units);
@@ -1667,23 +1572,18 @@ impl NodeState {
         token_amount_units: u64,
     ) -> Result<DexLiquidityResult> {
         let provider = provider.trim().to_uppercase();
-        let pair_id = dex::pool_key(token_symbol)?;
+        let market_pool = self.require_l1_price_discovery_pool(token_symbol)?;
+        let pair_id = market_pool.pair_id.clone();
         if anet_amount_ants == 0 || token_amount_units == 0 {
             return Err(anyhow!("liquidity amounts must be greater than zero"));
         }
 
-        let (pool_token_symbol, pool_anet_reserve, pool_token_reserve, pool_total_lp) = {
-            let pool = self
-                .dex_pools
-                .get(&pair_id)
-                .ok_or_else(|| anyhow!("pool not found"))?;
-            (
-                pool.token_symbol.clone(),
-                pool.anet_reserve_ants,
-                pool.token_reserve_units,
-                pool.total_lp_units,
-            )
-        };
+        let (pool_token_symbol, pool_anet_reserve, pool_token_reserve, pool_total_lp) = (
+            market_pool.token_symbol.clone(),
+            market_pool.anet_reserve_ants,
+            market_pool.token_reserve_units,
+            market_pool.total_lp_units,
+        );
 
         let required_token = u128::from(anet_amount_ants)
             .checked_mul(pool_token_reserve)
@@ -1709,6 +1609,13 @@ impl NodeState {
         let mut account = self.ensure_eligible_account(&provider)?.clone();
         debit_anet(&mut account, anet_amount_ants)?;
         debit_asset(&mut account, &pool_token_symbol, token_amount_units)?;
+        move_token_registry_balance(
+            &mut self.token_registry,
+            &pool_token_symbol,
+            &provider,
+            &dex_pool_escrow_account(&pair_id),
+            token_amount_units,
+        )?;
 
         let mut pool = self
             .dex_pools
@@ -1757,144 +1664,112 @@ impl NodeState {
         })
     }
 
-    /// Admin-only helper used for private-mainnet bootstrap and emergency top-ups.
-    /// It credits ANET + token to the provider wallet then adds liquidity using
-    /// normal AMM ratio checks.
-    pub fn admin_top_up_liquidity(
+    pub fn dex_remove_liquidity(
         &mut self,
         provider: &str,
         token_symbol: &str,
-        anet_amount_ants: u64,
-        token_amount_units: u64,
-    ) -> Result<DexLiquidityResult> {
-        if anet_amount_ants == 0 || token_amount_units == 0 {
-            return Err(anyhow!("liquidity amounts must be greater than zero"));
+        lp_units: u128,
+    ) -> Result<DexRemoveLiquidityResult> {
+        if lp_units == 0 {
+            return Err(anyhow!("LP units must be greater than zero"));
         }
 
         let provider = provider.trim().to_uppercase();
         if !crate::transaction::is_valid_anet_wallet(&provider) {
             return Err(anyhow!("liquidity provider must be a valid ANET wallet"));
         }
-        let symbol = dex::normalize_token_symbol(token_symbol)?;
-        let accounts_before = self.accounts.clone();
-        let pools_before = self.dex_pools.clone();
-        let block_event_before = self.pending_block_event.clone();
-        let events_before = self.pending_events.clone();
-        let state_commit_before = self.pending_state_commit;
 
-        let result = (|| {
-            {
-                let account =
-                    self.accounts
-                        .entry(provider.clone())
-                        .or_insert_with(|| AccountState {
-                            address: provider.clone(),
-                            ants_balance: 0,
-                            activated_ants: 0,
-                            total_activated_ants: 0,
-                            sessions: crate::activation::MIN_SESSIONS_FOR_ANET,
-                            asset_balances: HashMap::new(),
-                        });
-
-                if account.sessions < crate::activation::MIN_SESSIONS_FOR_ANET {
-                    account.sessions = crate::activation::MIN_SESSIONS_FOR_ANET;
-                }
-
-                account.ants_balance = account
-                    .ants_balance
-                    .checked_add(anet_amount_ants)
-                    .ok_or_else(|| anyhow!("ANET balance overflowed"))?;
-
-                let current_token = account.asset_balances.get(&symbol).copied().unwrap_or(0);
-                account.asset_balances.insert(
-                    symbol.clone(),
-                    current_token
-                        .checked_add(token_amount_units)
-                        .ok_or_else(|| anyhow!("{} balance overflowed", symbol))?,
-                );
-            }
-
-            let result =
-                self.dex_add_liquidity(&provider, &symbol, anet_amount_ants, token_amount_units)?;
-            self.pending_block_event = Some("Admin: Top Up Liquidity".to_string());
-            self.pending_state_commit = true;
-            Ok(result)
-        })();
-
-        if result.is_err() {
-            self.accounts = accounts_before;
-            self.dex_pools = pools_before;
-            self.pending_block_event = block_event_before;
-            self.pending_events = events_before;
-            self.pending_state_commit = state_commit_before;
+        let market_pool = self.require_l1_price_discovery_pool(token_symbol)?;
+        let pair_id = market_pool.pair_id.clone();
+        let provider_lp = market_pool.lp_positions.get(&provider).copied().unwrap_or(0);
+        if provider_lp < lp_units {
+            return Err(anyhow!("insufficient LP balance"));
         }
-        result
-    }
+        if market_pool.total_lp_units == 0 {
+            return Err(anyhow!("pool has no LP supply"));
+        }
 
-    pub fn retire_unchanged_bootstrap_pool(
-        &mut self,
-        token_symbol: &str,
-        expected_anet_reserve_ants: u64,
-        expected_token_reserve_units: u64,
-        expected_total_lp_units: u128,
-    ) -> Result<DexPoolRetirementResult> {
-        let pair_id = dex::pool_key(token_symbol)?;
-        let pool = self
-            .dex_pools
-            .get(&pair_id)
+        let anet_out = lp_units
+            .checked_mul(market_pool.anet_reserve_ants)
+            .ok_or_else(|| anyhow!("ANET withdrawal math overflowed"))?
+            / market_pool.total_lp_units;
+        let token_out = lp_units
+            .checked_mul(market_pool.token_reserve_units)
+            .ok_or_else(|| anyhow!("token withdrawal math overflowed"))?
+            / market_pool.total_lp_units;
+        if anet_out == 0 || token_out == 0 {
+            return Err(anyhow!("LP withdrawal is too small"));
+        }
+        let anet_out_u64 =
+            u64::try_from(anet_out).map_err(|_| anyhow!("ANET withdrawal overflowed"))?;
+        let token_out_u64 =
+            u64::try_from(token_out).map_err(|_| anyhow!("token withdrawal overflowed"))?;
+
+        let mut account = self
+            .accounts
+            .get(&provider)
             .cloned()
-            .ok_or_else(|| anyhow!("pool not found"))?;
-        let audit = build_dex_pool_audit(
-            &pool,
-            self.token_registry.get(&pool.token_symbol),
-            &self.blocks,
-        );
+            .unwrap_or_else(|| empty_account_state(provider.clone()));
+        credit_anet(&mut account, anet_out_u64)?;
+        credit_asset(&mut account, &market_pool.token_symbol, token_out_u64)?;
+        move_token_registry_balance(
+            &mut self.token_registry,
+            &market_pool.token_symbol,
+            &dex_pool_escrow_account(&pair_id),
+            &provider,
+            token_out_u64,
+        )?;
 
-        if audit.creation_source != "bootstrap_admin_generated" {
-            return Err(anyhow!(
-                "only an admin-generated bootstrap pool may be retired without returning reserves"
-            ));
+        let mut pool = market_pool;
+        pool.anet_reserve_ants = pool
+            .anet_reserve_ants
+            .checked_sub(anet_out)
+            .ok_or_else(|| anyhow!("pool ANET reserve underflowed"))?;
+        pool.token_reserve_units = pool
+            .token_reserve_units
+            .checked_sub(token_out)
+            .ok_or_else(|| anyhow!("pool token reserve underflowed"))?;
+        pool.total_lp_units = pool
+            .total_lp_units
+            .checked_sub(lp_units)
+            .ok_or_else(|| anyhow!("pool LP supply underflowed"))?;
+        let remaining_provider_lp = provider_lp
+            .checked_sub(lp_units)
+            .ok_or_else(|| anyhow!("provider LP balance underflowed"))?;
+        if remaining_provider_lp == 0 {
+            pool.lp_positions.remove(&provider);
+        } else {
+            pool.lp_positions
+                .insert(provider.clone(), remaining_provider_lp);
         }
-        if audit.admin_top_up_detected || audit.post_creation_swap_detected {
-            return Err(anyhow!(
-                "bootstrap pool has post-creation activity and cannot be retired by this endpoint"
-            ));
-        }
-        if !audit.reserves_unchanged_since_creation {
-            return Err(anyhow!(
-                "bootstrap pool reserves changed after creation and cannot be retired"
-            ));
-        }
-        if pool.anet_reserve_ants != u128::from(expected_anet_reserve_ants)
-            || pool.token_reserve_units != u128::from(expected_token_reserve_units)
-            || pool.total_lp_units != expected_total_lp_units
-        {
-            return Err(anyhow!(
-                "pool reserves or LP supply do not match the caller's expected values"
-            ));
+        pool.updated_at = Utc::now();
+
+        let remaining_lp_units = pool.total_lp_units.to_string();
+        self.accounts.insert(provider.clone(), account);
+        if pool.total_lp_units == 0 {
+            self.dex_pools.remove(&pair_id);
+        } else {
+            self.dex_pools.insert(pair_id.clone(), pool);
         }
 
-        self.dex_pools.remove(&pair_id);
-        self.pending_block_event = Some("DEX: Retire Bootstrap Pool".to_owned());
+        self.pending_block_event = Some("DEX: Remove Liquidity".to_string());
         self.emit_event(
-            ChainEvent::new("BootstrapPoolRetired")
+            ChainEvent::new("LiquidityRemoved")
                 .attr("pair_id", &pair_id)
-                .attr("token_symbol", &pool.token_symbol)
-                .attr("discarded_anet_reserve_ants", pool.anet_reserve_ants)
-                .attr("discarded_token_reserve_units", pool.token_reserve_units)
-                .attr("discarded_lp_units", pool.total_lp_units),
+                .attr("provider", &provider)
+                .attr("lp_burned", lp_units.to_string())
+                .attr("anet_amount_ants", anet_out.to_string())
+                .attr("token_amount_units", token_out.to_string()),
         );
         self.pending_state_commit = true;
 
-        Ok(DexPoolRetirementResult {
+        Ok(DexRemoveLiquidityResult {
             pair_id,
-            token_symbol: pool.token_symbol,
-            discarded_anet_reserve_ants: pool.anet_reserve_ants.to_string(),
-            discarded_token_reserve_units: pool.token_reserve_units.to_string(),
-            discarded_lp_units: pool.total_lp_units.to_string(),
-            reason:
-                "unchanged admin-generated bootstrap reserves removed without crediting any wallet"
-                    .to_owned(),
+            provider,
+            lp_burned: lp_units.to_string(),
+            anet_amount_ants: anet_out.to_string(),
+            token_amount_units: token_out.to_string(),
+            remaining_lp_units,
         })
     }
 
@@ -1904,11 +1779,7 @@ impl NodeState {
         amount_in: u64,
         anet_to_token: bool,
     ) -> Result<DexQuoteView> {
-        let pair_id = dex::pool_key(token_symbol)?;
-        let pool = self
-            .dex_pools
-            .get(&pair_id)
-            .ok_or_else(|| anyhow!("pool not found"))?;
+        let pool = self.require_l1_price_discovery_pool(token_symbol)?;
 
         let (reserve_in, reserve_out, direction) = if anet_to_token {
             (
@@ -1932,7 +1803,7 @@ impl NodeState {
             / 100;
 
         Ok(DexQuoteView {
-            pair_id,
+            pair_id: pool.pair_id,
             direction,
             amount_in: amount_in.to_string(),
             amount_out: amount_out.to_string(),
@@ -1970,32 +1841,29 @@ impl NodeState {
         }
 
         let trader = trader.trim().to_uppercase();
-        let pair_id = dex::pool_key(token_symbol)?;
+        let market_pool = self.require_l1_price_discovery_pool(token_symbol)?;
+        let pair_id = market_pool.pair_id.clone();
         if amount_in == 0 {
             return Err(anyhow!("swap amount must be greater than zero"));
         }
 
         let (pool_token_symbol, pool_fee_bps, reserve_in, reserve_out, direction) = {
-            let pool = self
-                .dex_pools
-                .get(&pair_id)
-                .ok_or_else(|| anyhow!("pool not found"))?;
             let (reserve_in, reserve_out, direction) = if anet_to_token {
                 (
-                    pool.anet_reserve_ants,
-                    pool.token_reserve_units,
-                    format!("ANET->{}", pool.token_symbol),
+                    market_pool.anet_reserve_ants,
+                    market_pool.token_reserve_units,
+                    format!("ANET->{}", market_pool.token_symbol),
                 )
             } else {
                 (
-                    pool.token_reserve_units,
-                    pool.anet_reserve_ants,
-                    format!("{}->ANET", pool.token_symbol),
+                    market_pool.token_reserve_units,
+                    market_pool.anet_reserve_ants,
+                    format!("{}->ANET", market_pool.token_symbol),
                 )
             };
             (
-                pool.token_symbol.clone(),
-                pool.fee_bps,
+                market_pool.token_symbol.clone(),
+                market_pool.fee_bps,
                 reserve_in,
                 reserve_out,
                 direction,
@@ -2020,9 +1888,23 @@ impl NodeState {
         if anet_to_token {
             debit_anet(&mut account, amount_in)?;
             credit_asset(&mut account, &pool_token_symbol, amount_out_u64)?;
+            move_token_registry_balance(
+                &mut self.token_registry,
+                &pool_token_symbol,
+                &dex_pool_escrow_account(&pair_id),
+                &trader,
+                amount_out_u64,
+            )?;
         } else {
             debit_asset(&mut account, &pool_token_symbol, amount_in)?;
             credit_anet(&mut account, amount_out_u64)?;
+            move_token_registry_balance(
+                &mut self.token_registry,
+                &pool_token_symbol,
+                &trader,
+                &dex_pool_escrow_account(&pair_id),
+                amount_in,
+            )?;
         }
 
         let mut pool = self
@@ -2772,8 +2654,18 @@ fn build_dex_pool_audit(
         && current_pool.total_lp_units == initial_pool.total_lp_units;
     let onchain_funding_auditable = creation_source == "wallet_debited" && !admin_top_up_detected;
     let external_backing_auditable = false;
+    let token_pool_escrow_units = token.and_then(|item| {
+        item.balances
+            .get(&dex_pool_escrow_account(&current_pool.pair_id))
+            .copied()
+    });
+    let token_pool_escrow_matches_reserve = token_pool_escrow_units
+        .map(u128::from)
+        .is_some_and(|units| units == current_pool.token_reserve_units);
+    let suitable_for_l1_price_discovery =
+        onchain_funding_auditable && token.is_some() && token_pool_escrow_matches_reserve;
     let suitable_for_external_price_discovery =
-        onchain_funding_auditable && external_backing_auditable;
+        suitable_for_l1_price_discovery && external_backing_auditable;
 
     let mut lp_providers = current_pool
         .lp_positions
@@ -2799,18 +2691,35 @@ fn build_dex_pool_audit(
             "paired asset is absent from the ANRC-20 registry, so supply and ownership are not tracked"
                 .to_owned(),
         );
+    } else if !token_pool_escrow_matches_reserve {
+        warnings.push(
+            "paired asset registry does not show a pool escrow balance matching the pool reserve"
+                .to_owned(),
+        );
+    }
+    if !suitable_for_l1_price_discovery {
+        warnings.push(
+            "pool is excluded from native L1 price discovery until it is wallet-funded, token-registered, and free of admin liquidity history"
+                .to_owned(),
+        );
     }
     warnings.push(
-        "the current protocol does not record dedicated external reserve attestations for paired assets"
+        "external reserve backing is not part of native L1 AMM price discovery; do not present this pool as a USD redeemability guarantee without separate reserve proof"
             .to_owned(),
     );
 
     let status = if creation_source == "bootstrap_admin_generated" {
         "bootstrap_not_real"
+    } else if admin_top_up_detected {
+        "admin_liquidity_not_real"
     } else if token.is_none() {
         "wallet_funded_asset_unregistered"
+    } else if !token_pool_escrow_matches_reserve {
+        "pool_escrow_unverified"
+    } else if suitable_for_l1_price_discovery {
+        "l1_price_discovery"
     } else {
-        "external_backing_unverified"
+        "not_l1_price_discovery"
     }
     .to_owned();
 
@@ -2829,11 +2738,14 @@ fn build_dex_pool_audit(
         lp_providers,
         token_registered: token.is_some(),
         token_total_supply_units: token.map(|item| item.total_supply),
+        token_pool_escrow_units,
+        token_pool_escrow_matches_reserve,
         admin_top_up_detected,
         post_creation_swap_detected,
         reserves_unchanged_since_creation,
         onchain_funding_auditable,
         external_backing_auditable,
+        suitable_for_l1_price_discovery,
         suitable_for_external_price_discovery,
         status,
         warnings,
@@ -3119,6 +3031,36 @@ fn debit_asset(account: &mut AccountState, symbol: &str, amount: u64) -> Result<
     Ok(())
 }
 
+fn dex_pool_escrow_account(pair_id: &str) -> String {
+    format!("__dex_pool_{}__", pair_id.to_ascii_uppercase())
+}
+
+fn move_token_registry_balance(
+    token_registry: &mut HashMap<String, Anrc20Token>,
+    symbol: &str,
+    from: &str,
+    to: &str,
+    amount: u64,
+) -> Result<()> {
+    if amount == 0 {
+        return Err(anyhow!("token movement amount must be greater than zero"));
+    }
+    let token = token_registry
+        .get_mut(symbol)
+        .ok_or_else(|| anyhow!("token must be registered before it can back a DEX pool"))?;
+    let from_balance = token.balances.get(from).copied().unwrap_or(0);
+    if from_balance < amount {
+        return Err(anyhow!("insufficient registered {symbol} balance"));
+    }
+    let to_balance = token.balances.get(to).copied().unwrap_or(0);
+    let next_to = to_balance
+        .checked_add(amount)
+        .ok_or_else(|| anyhow!("registered token balance overflowed"))?;
+    token.balances.insert(from.to_owned(), from_balance - amount);
+    token.balances.insert(to.to_owned(), next_to);
+    Ok(())
+}
+
 fn credit_asset(account: &mut AccountState, symbol: &str, amount: u64) -> Result<()> {
     let balance = account.asset_balances.get(symbol).copied().unwrap_or(0);
     let next = balance
@@ -3136,10 +3078,12 @@ mod tests {
     use serde_json::Value;
 
     use super::{
-        build_dex_pool_audit, rebuild_account_nonces, replay_blocks, sort_transactions_for_block,
+        build_dex_pool_audit, dex_pool_escrow_account, rebuild_account_nonces, replay_blocks,
+        sort_transactions_for_block,
     };
     use crate::block::Block;
     use crate::dex::DexPool;
+    use crate::token::Anrc20Token;
     use crate::transaction::Transaction;
 
     fn tx(from: &str, nonce: u64, ts_seconds: i64, tx_hash: &str) -> Transaction {
@@ -3320,9 +3264,55 @@ mod tests {
         assert_eq!(audit.creation_block_height, Some(2));
         assert!(audit.reserves_unchanged_since_creation);
         assert!(!audit.onchain_funding_auditable);
+        assert!(!audit.suitable_for_l1_price_discovery);
         assert!(!audit.suitable_for_external_price_discovery);
         assert_eq!(audit.status, "bootstrap_not_real");
         assert_eq!(audit.lp_providers, vec![provider.to_owned()]);
+    }
+
+    #[test]
+    fn pool_audit_accepts_wallet_debited_registered_l1_market() {
+        let provider = "ANETAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA";
+        let pool = DexPool {
+            pair_id: "ANET-USDA".to_owned(),
+            token_symbol: "USDA".to_owned(),
+            anet_reserve_ants: 2_000_000_000,
+            token_reserve_units: 200_000_000,
+            total_lp_units: 632_455_532,
+            fee_bps: 30,
+            lp_positions: HashMap::from([(provider.to_owned(), 632_455_532)]),
+            updated_at: Utc.timestamp_opt(100, 0).single().expect("timestamp"),
+        };
+        let token = Anrc20Token {
+            symbol: "USDA".to_owned(),
+            name: "User Dollar Asset".to_owned(),
+            decimals: 6,
+            total_supply: 200_000_000,
+            owner: provider.to_owned(),
+            mintable: false,
+            balances: HashMap::from([(
+                dex_pool_escrow_account(&pool.pair_id),
+                pool.token_reserve_units as u64,
+            )]),
+        };
+        let mut created = historical_block(0, "GENESIS", Vec::new());
+        created.block_event = Some("DEX: Create Pool".to_owned());
+        created.dex_pools.insert(pool.pair_id.clone(), pool.clone());
+        created
+            .token_registry
+            .insert(token.symbol.clone(), token.clone());
+        let mut later = historical_block(1, "block-hash-0", Vec::new());
+        later.dex_pools.insert(pool.pair_id.clone(), pool.clone());
+        later.token_registry.insert(token.symbol.clone(), token.clone());
+
+        let audit = build_dex_pool_audit(&pool, Some(&token), &[created, later]);
+
+        assert_eq!(audit.creation_source, "wallet_debited");
+        assert!(audit.onchain_funding_auditable);
+        assert!(audit.token_pool_escrow_matches_reserve);
+        assert!(audit.suitable_for_l1_price_discovery);
+        assert!(!audit.suitable_for_external_price_discovery);
+        assert_eq!(audit.status, "l1_price_discovery");
     }
 
     #[test]

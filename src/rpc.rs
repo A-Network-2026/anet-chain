@@ -28,13 +28,12 @@ use tower_http::{
 
 use crate::{
     bridge_vault, db,
-    dex::DexLiquidityResult,
     state::{self, AccountView, SharedState},
     token::Anrc20TokenView,
     transaction::{
-        derive_address_from_seed, verify_signed_action_authorization_for_payload,
-        verify_tpow_proof_submission, wallet_seed_matches, SignedActionAuthorization,
-        SignedTransactionRequest, TPoWProofSubmission,
+        verify_signed_action_authorization_for_payload, verify_tpow_proof_submission,
+        wallet_seed_matches, SignedActionAuthorization, SignedTransactionRequest,
+        TPoWProofSubmission,
     },
 };
 
@@ -229,62 +228,6 @@ struct BlocksQuery {
     position: bool,
 }
 
-// ── Genesis Admin structs ──────────────────────────────────────────────────
-
-#[derive(Debug, Deserialize)]
-struct GenesisDerivWalletRequest {
-    admin_key: String,
-    seed_phrase: String,
-}
-
-#[derive(Debug, Serialize)]
-struct GenesisDerivWalletResponse {
-    wallet_address: String,
-}
-
-#[derive(Debug, Deserialize)]
-struct GenesisBootstrapRequest {
-    admin_key: String,
-    seed_phrase: String,
-    token_symbol: String,
-    /// Native ANET to seed into the pool expressed in ANTS units.
-    /// 1 ANET = 100_000_000 ANTS.  Default: 1_000_000_000 (10 ANET).
-    anet_amount_ants: Option<u64>,
-    /// Stablecoin units to seed (6-decimal USDC/USDT: 1 token = 1_000_000 units).
-    /// Default: 10_000_000_000 (10,000 USDC → 1 ANET ≈ $1,000).
-    token_amount_units: Option<u64>,
-    /// Pool swap fee in basis points (default 30 = 0.30 %).
-    fee_bps: Option<u16>,
-}
-
-#[derive(Debug, Serialize)]
-struct GenesisBootstrapResponse {
-    wallet_address: String,
-    pool_pair_id: String,
-    anet_seeded: u64,
-    token_seeded: u64,
-    token_symbol: String,
-    lp_minted: String,
-    implied_price_usd: String,
-}
-
-// ── End Genesis Admin structs ────────────────────────────────────────────────
-
-#[derive(Debug, Deserialize)]
-struct DexMintAssetRequest {
-    address: String,
-    token_symbol: String,
-    amount: u64,
-    admin_key: String,
-}
-
-#[derive(Debug, Deserialize)]
-struct AdminMintAnetRequest {
-    address: String,
-    amount_ants: u64,
-    admin_key: String,
-}
-
 #[derive(Debug, Deserialize)]
 struct AdminBridgeEvmCreditRequest {
     /// Must match ANET_DEX_ADMIN_KEY env var.
@@ -439,50 +382,6 @@ struct BridgeBurnFailRequest {
 }
 
 #[derive(Debug, Deserialize)]
-struct AdminDexAddLiquidityRequest {
-    admin_key: String,
-    provider: String,
-    token_symbol: String,
-    anet_amount_ants: u64,
-    token_amount_units: u64,
-}
-
-#[derive(Debug, Deserialize)]
-struct AdminRetireBootstrapPoolRequest {
-    admin_key: String,
-    token_symbol: String,
-    expected_anet_reserve_ants: u64,
-    expected_token_reserve_units: u64,
-    expected_total_lp_units: String,
-}
-
-#[derive(Debug, Deserialize)]
-struct AdminDexSwapExecuteRequest {
-    admin_key: String,
-    trader: String,
-    auth: SignedActionAuthorization,
-    token_symbol: String,
-    amount_in: u64,
-    anet_to_token: bool,
-    min_amount_out: Option<u64>,
-    deadline_block: Option<u64>,
-}
-
-#[derive(Debug, Serialize)]
-struct DexMintAssetResponse {
-    address: String,
-    token_symbol: String,
-    balance: u64,
-}
-
-#[derive(Debug, Serialize)]
-struct AdminMintAnetResponse {
-    address: String,
-    ants_balance: u64,
-    anet_balance: String,
-}
-
-#[derive(Debug, Deserialize)]
 struct DexCreatePoolRequest {
     provider: String,
     auth: SignedActionAuthorization,
@@ -499,6 +398,14 @@ struct DexAddLiquidityRequest {
     token_symbol: String,
     anet_amount_ants: u64,
     token_amount_units: u64,
+}
+
+#[derive(Debug, Deserialize)]
+struct DexRemoveLiquidityRequest {
+    provider: String,
+    auth: SignedActionAuthorization,
+    token_symbol: String,
+    lp_units: String,
 }
 
 #[derive(Debug, Deserialize)]
@@ -771,8 +678,6 @@ pub async fn run_server(state: SharedState, bind_addr: SocketAddr) -> Result<()>
         .route("/dex/pools", get(get_dex_pools))
         .route("/dex/pools/:symbol", get(get_dex_pool))
         .route("/dex/pools/:symbol/audit", get(get_dex_pool_audit))
-        .route("/dex/assets/mint", post(post_dex_mint_asset))
-        .route("/admin/anet/mint", post(post_admin_mint_anet))
         .route(
             "/admin/bridge/evm/credit",
             post(post_admin_bridge_evm_credit),
@@ -813,24 +718,14 @@ pub async fn run_server(state: SharedState, bind_addr: SocketAddr) -> Result<()>
             "/admin/wallet/migrate-legacy/cancel",
             post(post_admin_wallet_migrate_cancel),
         )
-        .route(
-            "/admin/dex/pools/add-liquidity",
-            post(post_admin_dex_add_liquidity),
-        )
-        .route(
-            "/admin/dex/pools/retire-bootstrap",
-            post(post_admin_retire_bootstrap_pool),
-        )
-        .route("/admin/dex/swap/execute", post(post_admin_dex_swap_execute))
-        .route(
-            "/admin/genesis/derive-wallet",
-            post(post_genesis_derive_wallet),
-        )
-        .route("/admin/genesis/bootstrap", post(post_genesis_bootstrap))
         .route("/dex/wrap", post(post_dex_wrap))
         .route("/dex/unwrap", post(post_dex_unwrap))
         .route("/dex/pools/create", post(post_dex_create_pool))
         .route("/dex/pools/add-liquidity", post(post_dex_add_liquidity))
+        .route(
+            "/dex/pools/remove-liquidity",
+            post(post_dex_remove_liquidity),
+        )
         .route("/dex/swap/quote", post(post_dex_swap_quote))
         .route("/dex/swap/execute", post(post_dex_swap_execute))
         .route("/tokens/anrc20", get(get_anrc20_tokens))
@@ -1042,6 +937,7 @@ async fn get_network_capabilities(AxumState(context): AxumState<RpcContext>) -> 
             "fixed_supply_accounting",
             "anrc20_assets",
             "native_dex",
+            "liquidity_withdrawal",
             "external_bridge_commitments",
         ],
         arbitrary_smart_contracts: SmartContractCapabilityResponse {
@@ -1942,210 +1838,6 @@ async fn get_dex_pool_audit(
     Ok(Json(audit))
 }
 
-// ── Genesis admin handlers ────────────────────────────────────────────────────
-
-/// Derive and return the ANET wallet address for a given seed phrase.
-/// No state is modified; safe to call repeatedly.
-async fn post_genesis_derive_wallet(
-    AxumState(context): AxumState<RpcContext>,
-    Json(request): Json<GenesisDerivWalletRequest>,
-) -> Result<Json<GenesisDerivWalletResponse>, (StatusCode, Json<ApiError>)> {
-    let expected_key = dex_admin_key_required()?;
-    if !constant_time_key_eq(request.admin_key.trim(), &expected_key) {
-        record_app_activity(
-            &context,
-            "admin_genesis_derive_wallet_rejected_invalid_admin_key",
-            None,
-            Some("/admin/genesis/derive-wallet"),
-        )
-        .await;
-        return Err(unauthorized("invalid admin key".to_owned()));
-    }
-    if request.seed_phrase.trim().is_empty() {
-        return Err(bad_request(anyhow::anyhow!("seed_phrase is required")));
-    }
-    let wallet_address = derive_address_from_seed(request.seed_phrase.trim());
-    record_app_activity(
-        &context,
-        "admin_genesis_derive_wallet_success",
-        Some(&wallet_address),
-        Some("/admin/genesis/derive-wallet"),
-    )
-    .await;
-    Ok(Json(GenesisDerivWalletResponse { wallet_address }))
-}
-
-/// One-shot genesis pool bootstrap.
-/// Creates the genesis provider wallet (session-eligible), mints ANET + stablecoin,
-/// and opens the first DEX pool — all gated by ANET_DEX_ADMIN_KEY.
-async fn post_genesis_bootstrap(
-    AxumState(context): AxumState<RpcContext>,
-    Json(request): Json<GenesisBootstrapRequest>,
-) -> Result<(StatusCode, Json<GenesisBootstrapResponse>), (StatusCode, Json<ApiError>)> {
-    admin_endpoints_enabled()?;
-    ensure_admin_native_mint_allowed()?;
-
-    let expected_key = dex_admin_key_required()?;
-    if !constant_time_key_eq(request.admin_key.trim(), &expected_key) {
-        record_app_activity(
-            &context,
-            "admin_genesis_bootstrap_rejected_invalid_admin_key",
-            None,
-            Some("/admin/genesis/bootstrap"),
-        )
-        .await;
-        return Err(unauthorized("invalid admin key".to_owned()));
-    }
-    if request.seed_phrase.trim().is_empty() {
-        return Err(bad_request(anyhow::anyhow!("seed_phrase is required")));
-    }
-
-    let wallet_address = derive_address_from_seed(request.seed_phrase.trim());
-
-    // Defaults: 10 ANET @ $1,000 each = 10,000 USDC seed liquidity
-    // 10 ANET = 1_000_000_000 ANTS;  10,000 USDC (6 dec) = 10_000_000_000 units
-    let anet_amount_ants = request.anet_amount_ants.unwrap_or(1_000_000_000);
-    let token_amount_units = request.token_amount_units.unwrap_or(10_000_000_000);
-
-    let mut state = context.state.write().await;
-    let result = state
-        .admin_genesis_bootstrap(
-            &wallet_address,
-            anet_amount_ants,
-            &request.token_symbol,
-            token_amount_units,
-            request.fee_bps,
-        )
-        .map_err(bad_request)?;
-    state.record_app_activity_event(
-        "admin_genesis_bootstrap_success",
-        Some(&wallet_address),
-        Some("/admin/genesis/bootstrap"),
-    );
-
-    // Compute implied price: token_units / anet_units (both with their natural decimals)
-    // For USDC (6 dec) / ANTS (8 dec): price per ANET =
-    //   (token_amount_units / 1_000_000) / (anet_amount_ants / 100_000_000)
-    let usdc = token_amount_units as f64 / 1_000_000.0;
-    let anet = anet_amount_ants as f64 / 100_000_000.0;
-    let price = if anet > 0.0 { usdc / anet } else { 0.0 };
-
-    Ok((
-        StatusCode::CREATED,
-        Json(GenesisBootstrapResponse {
-            wallet_address,
-            pool_pair_id: result.pair_id,
-            anet_seeded: anet_amount_ants,
-            token_seeded: token_amount_units,
-            token_symbol: request.token_symbol.trim().to_ascii_uppercase(),
-            lp_minted: result.lp_minted,
-            implied_price_usd: format!("${:.2}/ANET", price),
-        }),
-    ))
-}
-
-// ── End genesis admin handlers ────────────────────────────────────────────────
-
-async fn post_dex_mint_asset(
-    headers: HeaderMap,
-    AxumState(context): AxumState<RpcContext>,
-    Json(request): Json<DexMintAssetRequest>,
-) -> Result<(StatusCode, Json<DexMintAssetResponse>), (StatusCode, Json<ApiError>)> {
-    if request_prefers_html(&headers) {
-        return Err(bad_request(anyhow::anyhow!(
-            "HTML requests are not supported for this endpoint"
-        )));
-    }
-
-    let expected_key = std::env::var("ANET_DEX_ADMIN_KEY").unwrap_or_default();
-    if expected_key.is_empty() {
-        return Err(service_unavailable(
-            "ANET_DEX_ADMIN_KEY is not configured".to_owned(),
-        ));
-    }
-    if !constant_time_key_eq(request.admin_key.trim(), &expected_key) {
-        record_app_activity(
-            &context,
-            "admin_dex_mint_asset_rejected_invalid_admin_key",
-            Some(&request.address),
-            Some("/dex/assets/mint"),
-        )
-        .await;
-        return Err(unauthorized("invalid admin key".to_owned()));
-    }
-
-    let normalized_address = request.address.trim().to_uppercase();
-    let mut state = context.state.write().await;
-    let balance = state
-        .dex_mint_test_asset(&normalized_address, &request.token_symbol, request.amount)
-        .map_err(bad_request)?;
-    state.record_app_activity_event(
-        "admin_dex_mint_asset_success",
-        Some(&normalized_address),
-        Some("/dex/assets/mint"),
-    );
-
-    Ok((
-        StatusCode::OK,
-        Json(DexMintAssetResponse {
-            address: normalized_address,
-            token_symbol: request.token_symbol.trim().to_ascii_uppercase(),
-            balance,
-        }),
-    ))
-}
-
-async fn post_admin_mint_anet(
-    headers: HeaderMap,
-    AxumState(context): AxumState<RpcContext>,
-    Json(request): Json<AdminMintAnetRequest>,
-) -> Result<(StatusCode, Json<AdminMintAnetResponse>), (StatusCode, Json<ApiError>)> {
-    if request_prefers_html(&headers) {
-        return Err(bad_request(anyhow::anyhow!(
-            "HTML requests are not supported for this endpoint"
-        )));
-    }
-
-    if !anet_test_faucet_enabled() {
-        return Err(service_unavailable(
-            "ANET_TEST_FAUCET_ENABLED is not enabled".to_owned(),
-        ));
-    }
-    ensure_admin_native_mint_allowed()?;
-
-    let expected_key = dex_admin_key_required()?;
-    if !constant_time_key_eq(request.admin_key.trim(), &expected_key) {
-        record_app_activity(
-            &context,
-            "admin_native_mint_rejected_invalid_admin_key",
-            Some(&request.address),
-            Some("/admin/anet/mint"),
-        )
-        .await;
-        return Err(unauthorized("invalid admin key".to_owned()));
-    }
-
-    let normalized_address = request.address.trim().to_uppercase();
-    let mut state = context.state.write().await;
-    let ants_balance = state
-        .admin_credit_anet_test(&normalized_address, request.amount_ants)
-        .map_err(bad_request)?;
-    state.record_app_activity_event(
-        "admin_native_mint_success",
-        Some(&normalized_address),
-        Some("/admin/anet/mint"),
-    );
-
-    Ok((
-        StatusCode::OK,
-        Json(AdminMintAnetResponse {
-            address: normalized_address,
-            ants_balance,
-            anet_balance: state::format_anet_fixed(ants_balance),
-        }),
-    ))
-}
-
 /// POST /admin/bridge/evm/credit
 ///
 /// Credits ANET to an L1 wallet as a result of a verified EVM bridge swap.
@@ -2268,7 +1960,7 @@ async fn post_admin_bridge_evm_credit(
 
     // Credit the balance durably: queue_bridge_credit records the credit as a
     // real block transaction (persisted to Postgres and re-applied on replay),
-    // so it survives node restarts/redeploys. The old admin_credit_anet_test
+    // so it survives node restarts/redeploys. The old in-memory test-credit
     // path mutated only in-memory state + a cosmetic block label and was lost
     // on every restart.
     let ants_balance = state
@@ -3465,165 +3157,6 @@ async fn post_admin_wallet_migrate_cancel(
     ))
 }
 
-async fn post_admin_dex_add_liquidity(
-    headers: HeaderMap,
-    AxumState(context): AxumState<RpcContext>,
-    Json(request): Json<AdminDexAddLiquidityRequest>,
-) -> Result<(StatusCode, Json<DexLiquidityResult>), (StatusCode, Json<ApiError>)> {
-    admin_endpoints_enabled()?;
-    ensure_admin_native_mint_allowed()?;
-
-    if request_prefers_html(&headers) {
-        return Err(bad_request(anyhow::anyhow!(
-            "HTML requests are not supported for this endpoint"
-        )));
-    }
-
-    let expected_key = dex_admin_key_required()?;
-    if !constant_time_key_eq(request.admin_key.trim(), &expected_key) {
-        record_app_activity(
-            &context,
-            "admin_dex_add_liquidity_rejected_invalid_admin_key",
-            Some(&request.provider),
-            Some("/admin/dex/pools/add-liquidity"),
-        )
-        .await;
-        return Err(unauthorized("invalid admin key".to_owned()));
-    }
-
-    let mut state = context.state.write().await;
-    let result = state
-        .admin_top_up_liquidity(
-            &request.provider,
-            &request.token_symbol,
-            request.anet_amount_ants,
-            request.token_amount_units,
-        )
-        .map_err(bad_request)?;
-    state.record_app_activity_event(
-        "admin_dex_add_liquidity_success",
-        Some(&request.provider),
-        Some("/admin/dex/pools/add-liquidity"),
-    );
-
-    Ok((StatusCode::OK, Json(result)))
-}
-
-async fn post_admin_retire_bootstrap_pool(
-    headers: HeaderMap,
-    AxumState(context): AxumState<RpcContext>,
-    Json(request): Json<AdminRetireBootstrapPoolRequest>,
-) -> Result<impl IntoResponse, (StatusCode, Json<ApiError>)> {
-    admin_endpoints_enabled()?;
-
-    if request_prefers_html(&headers) {
-        return Err(bad_request(anyhow::anyhow!(
-            "HTML requests are not supported for this endpoint"
-        )));
-    }
-
-    let expected_key = dex_admin_key_required()?;
-    if !constant_time_key_eq(request.admin_key.trim(), &expected_key) {
-        record_app_activity(
-            &context,
-            "admin_retire_bootstrap_pool_rejected_invalid_admin_key",
-            None,
-            Some("/admin/dex/pools/retire-bootstrap"),
-        )
-        .await;
-        return Err(unauthorized("invalid admin key".to_owned()));
-    }
-
-    let expected_total_lp_units = request
-        .expected_total_lp_units
-        .trim()
-        .parse::<u128>()
-        .map_err(|_| bad_request(anyhow::anyhow!("expected_total_lp_units must be a u128")))?;
-
-    let mut state = context.state.write().await;
-    let result = state
-        .retire_unchanged_bootstrap_pool(
-            &request.token_symbol,
-            request.expected_anet_reserve_ants,
-            request.expected_token_reserve_units,
-            expected_total_lp_units,
-        )
-        .map_err(bad_request)?;
-    state.record_app_activity_event(
-        "admin_retire_bootstrap_pool_success",
-        None,
-        Some("/admin/dex/pools/retire-bootstrap"),
-    );
-
-    Ok((StatusCode::OK, Json(result)))
-}
-
-async fn post_admin_dex_swap_execute(
-    headers: HeaderMap,
-    AxumState(context): AxumState<RpcContext>,
-    Json(request): Json<AdminDexSwapExecuteRequest>,
-) -> Result<impl IntoResponse, (StatusCode, Json<ApiError>)> {
-    admin_endpoints_enabled()?;
-
-    if request_prefers_html(&headers) {
-        return Err(bad_request(anyhow::anyhow!(
-            "HTML requests are not supported for this endpoint"
-        )));
-    }
-
-    let expected_key = dex_admin_key_required()?;
-    if !constant_time_key_eq(request.admin_key.trim(), &expected_key) {
-        record_app_activity(
-            &context,
-            "admin_dex_swap_execute_rejected_invalid_admin_key",
-            Some(&request.trader),
-            Some("/admin/dex/swap/execute"),
-        )
-        .await;
-        return Err(unauthorized("invalid admin key".to_owned()));
-    }
-
-    let token_symbol =
-        crate::dex::normalize_token_symbol(&request.token_symbol).map_err(bad_request)?;
-    let auth_wallet = verify_bound_action(
-        &context,
-        "dex_swap_admin",
-        &request.auth,
-        serde_json::json!({
-            "route": "dex_swap_admin",
-            "trader": request.trader.trim().to_uppercase(),
-            "token_symbol": token_symbol.clone(),
-            "amount_in": request.amount_in,
-            "anet_to_token": request.anet_to_token,
-            "min_amount_out": request.min_amount_out,
-            "deadline_block": request.deadline_block,
-        }),
-    )
-    .await?;
-    if request.trader.trim().to_uppercase() != auth_wallet {
-        return Err(unauthorized("action wallet must match trader".to_owned()));
-    }
-
-    let mut state = context.state.write().await;
-    let result = state
-        .dex_swap(
-            &request.trader,
-            &token_symbol,
-            request.amount_in,
-            request.anet_to_token,
-            request.min_amount_out,
-            request.deadline_block,
-        )
-        .map_err(bad_request)?;
-    state.record_app_activity_event(
-        "admin_dex_swap_execute_success",
-        Some(&request.trader),
-        Some("/admin/dex/swap/execute"),
-    );
-
-    Ok((StatusCode::OK, Json(result)).into_response())
-}
-
 fn dex_admin_key_required() -> Result<String, (StatusCode, Json<ApiError>)> {
     let expected_key = std::env::var("ANET_DEX_ADMIN_KEY").unwrap_or_default();
     if expected_key.is_empty() {
@@ -3632,55 +3165,6 @@ fn dex_admin_key_required() -> Result<String, (StatusCode, Json<ApiError>)> {
         ));
     }
     Ok(expected_key)
-}
-
-fn anet_test_faucet_enabled() -> bool {
-    std::env::var("ANET_TEST_FAUCET_ENABLED")
-        .map(|value| {
-            let normalized = value.trim().to_ascii_lowercase();
-            normalized == "1" || normalized == "true" || normalized == "yes" || normalized == "on"
-        })
-        .unwrap_or(false)
-}
-
-fn admin_endpoints_enabled() -> Result<(), (StatusCode, Json<ApiError>)> {
-    let enabled = std::env::var("ADMIN_ENDPOINTS_ENABLED")
-        .map(|value| {
-            let normalized = value.trim().to_ascii_lowercase();
-            normalized == "1" || normalized == "true" || normalized == "yes" || normalized == "on"
-        })
-        .unwrap_or(false);
-
-    if !enabled {
-        return Err((
-            StatusCode::FORBIDDEN,
-            Json(ApiError {
-                error: "Admin endpoints are disabled in production".to_owned(),
-            }),
-        ));
-    }
-    Ok(())
-}
-
-fn ensure_admin_native_mint_allowed() -> Result<(), (StatusCode, Json<ApiError>)> {
-    let enabled = std::env::var("ANET_ALLOW_ADMIN_NATIVE_MINT")
-        .map(|value| {
-            let normalized = value.trim().to_ascii_lowercase();
-            normalized == "1" || normalized == "true" || normalized == "yes" || normalized == "on"
-        })
-        .unwrap_or(false);
-
-    if !enabled {
-        return Err((
-            StatusCode::FORBIDDEN,
-            Json(ApiError {
-                error: "native ANET admin minting is disabled; keep ANET issuance mining-only"
-                    .to_owned(),
-            }),
-        ));
-    }
-
-    Ok(())
 }
 
 async fn post_dex_create_pool(
@@ -3889,6 +3373,55 @@ async fn post_dex_add_liquidity(
             request.anet_amount_ants,
             request.token_amount_units,
         )
+        .map_err(bad_request)?;
+
+    Ok((StatusCode::OK, Json(result)).into_response())
+}
+
+async fn post_dex_remove_liquidity(
+    headers: HeaderMap,
+    AxumState(context): AxumState<RpcContext>,
+    Json(request): Json<DexRemoveLiquidityRequest>,
+) -> Result<impl IntoResponse, (StatusCode, Json<ApiError>)> {
+    if explorer_auth_required() {
+        let wallet = authenticated_wallet_from_headers(&headers)
+            .ok_or_else(|| unauthorized("wallet login is required".to_owned()))?;
+        if request.provider.trim().to_uppercase() != wallet {
+            return Err(unauthorized(
+                "provider wallet must match authenticated wallet session".to_owned(),
+            ));
+        }
+    }
+
+    let token_symbol =
+        crate::dex::normalize_token_symbol(&request.token_symbol).map_err(bad_request)?;
+    let lp_units = request
+        .lp_units
+        .trim()
+        .parse::<u128>()
+        .map_err(|_| bad_request(anyhow::anyhow!("lp_units must be a u128 string")))?;
+    let lp_units_for_auth = lp_units.to_string();
+    let auth_wallet = verify_bound_action(
+        &context,
+        "dex_remove_liquidity",
+        &request.auth,
+        serde_json::json!({
+            "route": "dex_remove_liquidity",
+            "provider": request.provider.trim().to_uppercase(),
+            "token_symbol": token_symbol.clone(),
+            "lp_units": lp_units_for_auth,
+        }),
+    )
+    .await?;
+    if request.provider.trim().to_uppercase() != auth_wallet {
+        return Err(unauthorized(
+            "action wallet must match provider wallet".to_owned(),
+        ));
+    }
+
+    let mut state = context.state.write().await;
+    let result = state
+        .dex_remove_liquidity(&request.provider, &token_symbol, lp_units)
         .map_err(bad_request)?;
 
     Ok((StatusCode::OK, Json(result)).into_response())

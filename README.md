@@ -58,11 +58,11 @@ Native DEX API (Layer 1):
 - `GET /dex/pools`
 - `GET /dex/pools/:symbol`
 - `GET /dex/pools/:symbol/audit`
-- `POST /dex/assets/mint` (local bootstrap testing only; requires `ANET_DEX_ADMIN_KEY`)
 - `POST /dex/wrap`
 - `POST /dex/unwrap`
 - `POST /dex/pools/create`
 - `POST /dex/pools/add-liquidity`
+- `POST /dex/pools/remove-liquidity`
 - `POST /dex/swap/quote`
 - `POST /dex/swap/execute`
 
@@ -80,20 +80,20 @@ Notes:
 - Transfer, DEX, and ANRC-20 mutation routes use signed payload authorization.
 - Seed phrase / private key transport is disabled for transaction authorization.
 - Explorer auth lifecycle actions now emit on-chain `AppActivity` events (`explorer_login_success`, `explorer_logout`, and consistent `explorer_login_rejected_*` outcomes) and are finalized in blocks as audit metadata.
-- Admin mutation routes also emit consistent on-chain `AppActivity` audit events for both successful usage and invalid admin-key rejections.
 - Web and mobile UI telemetry can be posted to `POST /app/activity` (`source`: `web` or `inapp`, `action`: `[a-z0-9_]+`). Backend records these as on-chain `AppActivity` with `ui_` action prefix.
 - Shared integration contract for UI teams: `UI_ACTIVITY_CONTRACT_2026-05-10.md`.
 - Versioned JSON Schema for UI activity payload CI validation: `schemas/ui-activity/v1.schema.json`.
 - Wallet must have at least `1,000` completed sessions to use DEX routes.
 - DEX pools are native to this Layer 1 node and use ANET (ANTS units) against an additional network asset symbol (example: `USDA`).
-- `WANET` is the recommended 1:1 wrapped ANET symbol for native DEX routing inside your own L1.
+- `WANET` is the 1:1 wrapped ANET symbol for internal routing. It is not a price-discovery pair by itself.
 - `POST /dex/wrap` debits native ANET and credits `WANET` 1:1 inside the same eligible wallet.
 - `POST /dex/unwrap` burns `WANET` and credits native ANET 1:1 back to the same eligible wallet.
-- Primary market pools should still be external-value pairs such as `USDT`, `USDC`, or `WBTC`; an `ANET/WANET` pool is only a wrapper rail, not price discovery.
-- Native ANET issuance remains mining-only in production. Admin mint routes require explicit `ANET_ALLOW_ADMIN_NATIVE_MINT=true` and should stay disabled in production.
+- Primary market pools should use clearly labeled reserve assets such as `USDC_BSC`, `USDT_BSC`, or `BTC_BTC` until a reserve-proof module verifies external backing on L1. Do not label an operator-issued receipt as canonical `USDC`, `USDT`, or `BTC`.
+- Native ANET issuance remains mining-only in production. Admin native-mint and admin DEX liquidity routes are not exposed by the node.
 - A pool's public audit endpoint distinguishes wallet-debited liquidity from
-  admin-generated bootstrap reserves. Bootstrap or externally unverified pairs
-  must not be represented as real market liquidity.
+  admin-generated bootstrap reserves. `/dex/pools` and swap/liquidity routes
+  expose only confirmed wallet-debited pools whose ANRC-20 pool escrow matches
+  the reserve ledger.
 - The declared L1 external reserve treasury is
   `0x9C7C1058fdc9b710f688ECb7562924D9AE771417` on BNB Smart Chain. Native pool
   actions use the separately configured `ANET_L1_TREASURY_ADDRESS`.
@@ -108,7 +108,7 @@ Notes:
 - General smart contracts and an L1 EVM are unavailable. They cannot be enabled
   by an operator flag; activation requires an audited, versioned consensus
   upgrade at a publicly announced block height.
-- Production launch requirements and the guarded bootstrap-retirement flow are
+- Production launch requirements and the bootstrap-exclusion flow are
   documented in `LIQUIDITY_LAUNCH.md`.
 
 Signed transaction payload example (`POST /transactions`):
@@ -334,7 +334,7 @@ Replay and safety requirements:
 Production issuance policy:
 
 - Native ANET remains mining-only in production.
-- Keep `ANET_ALLOW_ADMIN_NATIVE_MINT=false` in production.
+- Do not deploy admin native-mint or admin-generated liquidity endpoints.
 
 ## CI Automation
 
@@ -429,7 +429,6 @@ ANET_EXPLORER_DASHBOARD_SOFT_TIMEOUT_MS=1500
 ANET_EXPLORER_DASHBOARD_BACKOFF_MS=10000
 ANET_EXPLORER_ROOM_BOT_GUARD=true
 ANET_DEX_ADMIN_KEY=replace-with-long-random-secret
-ANET_ALLOW_ADMIN_NATIVE_MINT=false
 ANET_GENESIS_PATH=/var/data/anet/config/genesis.json
 ANET_CHAIN_PATH=/var/data/anet/data/chain.json
 ```
@@ -443,7 +442,7 @@ Notes:
 - `ANET_EXPLORER_DASHBOARD_SOFT_TIMEOUT_MS=1500` limits how long the HTML `/explorer` page will wait for production metrics before falling back to chain-only cards, preventing 8-second page stalls when PostgreSQL is slow.
 - `ANET_EXPLORER_DASHBOARD_BACKOFF_MS=10000` pauses repeated dashboard metrics DB attempts for a short cooldown after timeout/error, preventing every request from paying the full soft-timeout during temporary PostgreSQL degradation.
 - `ANET_EXPLORER_ROOM_BOT_GUARD=true` short-circuits known aggressive crawler scans on sequential `/explorer/rooms/referral-room-####` keys to avoid repeated DB lookup pressure.
-- `ANET_ALLOW_ADMIN_NATIVE_MINT=false` keeps native ANET issuance mining-only by disabling admin native mint paths in production.
+- `ANET_DEX_ADMIN_KEY` authenticates operational admin endpoints only — the durable EVM bridge credit (`/admin/bridge/evm/credit`, also gated by `EVM_BRIDGE_CREDITS_ENABLED=true`), EVM activity recording, and stuck-migration recovery. It does NOT mint native ANET or seed DEX liquidity; those routes do not exist on the node. Native ANET issuance stays mining-only.
 - `ANET_EXPLORER_DETAIL_CACHE_MS=10000` keeps repeated territory, colony, room, and Web2 account drilldowns fast by reusing the last in-process detail snapshot for 10 seconds.
 - On Render, attach a persistent disk and point both `ANET_GENESIS_PATH` and `ANET_CHAIN_PATH` into that mounted path so block history and activated snapshots survive redeploys.
 - Render will inject its own `PORT`; if so, that runtime value overrides the example above.
