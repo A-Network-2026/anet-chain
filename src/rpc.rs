@@ -33,7 +33,7 @@ use crate::{
     transaction::{
         verify_signed_action_authorization_for_payload, verify_tpow_proof_submission,
         wallet_seed_matches, SignedActionAuthorization, SignedTransactionRequest,
-        TPoWProofSubmission,
+        TPoWProofSubmission, MAX_TPOW_DIFFICULTY_BITS, MIN_TPOW_DIFFICULTY_BITS,
     },
 };
 
@@ -588,10 +588,34 @@ struct EvmBoundaryResponse {
 }
 
 #[derive(Debug, Serialize)]
+struct TpowCapabilityResponse {
+    status: &'static str,
+    hash_algorithm: &'static str,
+    hash_preimage: &'static str,
+    signature_preimage: &'static str,
+    min_difficulty_bits: u32,
+    max_difficulty_bits: u32,
+    timestamp_max_age_seconds: u64,
+    future_clock_skew_seconds: u64,
+}
+
+#[derive(Debug, Serialize)]
+struct BitcoinCapabilityResponse {
+    status: &'static str,
+    header_hash: &'static str,
+    merkle_tree: &'static str,
+    compact_target: &'static str,
+    target_check: &'static str,
+    reference_bits: u32,
+}
+
+#[derive(Debug, Serialize)]
 struct NetworkCapabilitiesResponse {
     chain_id: String,
     protocol_profile: &'static str,
     native_l1_modules: Vec<&'static str>,
+    tpow: TpowCapabilityResponse,
+    bitcoin: BitcoinCapabilityResponse,
     arbitrary_smart_contracts: SmartContractCapabilityResponse,
     evm: EvmBoundaryResponse,
 }
@@ -940,6 +964,24 @@ async fn get_network_capabilities(AxumState(context): AxumState<RpcContext>) -> 
             "liquidity_withdrawal",
             "external_bridge_commitments",
         ],
+        tpow: TpowCapabilityResponse {
+            status: "active_for_validator_proof_inclusion",
+            hash_algorithm: "sha256",
+            hash_preimage: "{MINER_UPPER}|{TIMESTAMP_MS}|{NONCE}",
+            signature_preimage: "proof-v1|{MINER_UPPER}|{NONCE}|{TIMESTAMP_MS}|{CHAIN_ID}|{PROOF_HASH_LOWER}|{DIFFICULTY}",
+            min_difficulty_bits: MIN_TPOW_DIFFICULTY_BITS,
+            max_difficulty_bits: MAX_TPOW_DIFFICULTY_BITS,
+            timestamp_max_age_seconds: 600,
+            future_clock_skew_seconds: 60,
+        },
+        bitcoin: BitcoinCapabilityResponse {
+            status: "bitcoin_primitives_available_for_protocol_upgrade",
+            header_hash: "80_byte_header_double_sha256",
+            merkle_tree: "sha256d_pair_tree_with_odd_leaf_duplication",
+            compact_target: "bitcoin_nbits",
+            target_check: "uint256_hash_less_than_or_equal_target",
+            reference_bits: crate::bitcoin::BITCOIN_GENESIS_BITS,
+        },
         arbitrary_smart_contracts: SmartContractCapabilityResponse {
             status: "disabled_not_implemented",
             runtime: None,

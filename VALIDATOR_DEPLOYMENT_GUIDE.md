@@ -44,6 +44,9 @@ Validators should send signed heartbeat payloads every 30 seconds:
 Miners submit decentralized proof-of-work proofs to the chain:
 
 - Endpoint: `POST /mining/submit-proof`
+- Network target: proof difficulty must be **at least 12 leading zero bits**
+  (`MIN_TPOW_DIFFICULTY_BITS`). Stronger proofs are accepted; easier
+  client-selected targets are rejected.
 - Request format:
   ```json
   {
@@ -70,7 +73,8 @@ Miners submit decentralized proof-of-work proofs to the chain:
 1. **Validate wallet format**: Must be valid ANET address
 2. **Check nonce**: Must be > 0, not previously used by this miner
 3. **Verify signature**: Recover signer with secp256k1, must match miner wallet
-4. **Verify difficulty**: proof_hash must have >= N leading zero bits
+4. **Verify difficulty**: proof_hash must have >= declared N leading zero bits,
+   and N must be at least the network target (`12`)
 5. **Check chain_id**: Must match node's configured chain_id
 6. **Store nonce**: Persistent DB record prevents replay attacks
 
@@ -79,6 +83,23 @@ Miners submit decentralized proof-of-work proofs to the chain:
 - Every epoch (~2 seconds), proofs <5 minutes old included in next block
 - Proofs appear in `Block.tpow_proofs` array as JSON objects
 - After block creation, proofs cleared from buffer
+
+## 4.2 Bitcoin-Compatible Consensus Primitives
+
+The Rust L1 now includes tested Bitcoin-compatible primitives for the staged
+block-format upgrade:
+
+- 80-byte block-header serialization
+- double-SHA256 header hashing
+- Merkle roots with Bitcoin's odd-leaf duplication rule
+- compact `nBits` target decoding
+- `uint256(hash) <= target` proof-of-work checks
+
+These primitives are exposed in `/network/capabilities` under `bitcoin`. They
+do not remove existing TPoW miners, session activation, the native DEX, ANRC-20
+assets, or bridge flows; they are the foundation for migrating the block header
+and fork-choice layer toward Bitcoin-style verification while preserving
+A-Network's native modules.
 
 ### Example Proof Verification (Rust)
 ```rust

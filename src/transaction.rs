@@ -18,6 +18,12 @@ const ANET_ADDRESS_PREFIX: &str = "ANET";
 /// distributed equally across all validator wallets in the block.
 pub const MIN_FEE_ANTS: u64 = 1_000;
 
+/// Network-enforced minimum TPoW target, measured as leading zero bits in the
+/// submitted SHA256 proof hash. Miners may submit stronger proofs, but the
+/// node never accepts an easier target chosen by the client.
+pub const MIN_TPOW_DIFFICULTY_BITS: u32 = 12;
+pub const MAX_TPOW_DIFFICULTY_BITS: u32 = 32;
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Transaction {
     #[serde(default = "default_tx_type")]
@@ -376,8 +382,10 @@ pub fn verify_tpow_proof_submission(
     if proof.proof_hash.trim().is_empty() {
         return Err(anyhow!("proof_hash is required"));
     }
-    if proof.difficulty < 1 || proof.difficulty > 32 {
-        return Err(anyhow!("proof difficulty must be between 1 and 32"));
+    if proof.difficulty < MIN_TPOW_DIFFICULTY_BITS || proof.difficulty > MAX_TPOW_DIFFICULTY_BITS {
+        return Err(anyhow!(
+            "proof difficulty must be between {MIN_TPOW_DIFFICULTY_BITS} and {MAX_TPOW_DIFFICULTY_BITS}"
+        ));
     }
     let age_seconds = Utc::now()
         .signed_duration_since(proof.timestamp)
@@ -455,7 +463,7 @@ fn leading_zero_bits(bytes: &[u8]) -> u32 {
             count += 8;
             continue;
         }
-        count += byte.leading_zeros() - 24;
+        count += byte.leading_zeros();
         break;
     }
     count
@@ -697,9 +705,11 @@ pub fn wallet_seed_matches(address: &str, seed: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::{
-        canonical_action_signing_bytes, canonical_signing_bytes, derive_address_from_public_key,
-        verify_signed_action_authorization_for_payload, SignedActionAuthorization,
-        SignedTransactionRequest,
+        canonical_action_signing_bytes, canonical_proof_bytes, canonical_signing_bytes,
+        compute_pow_hash, derive_address_from_public_key, leading_zero_bits,
+        verify_signed_action_authorization_for_payload, verify_tpow_proof_submission,
+        SignedActionAuthorization, SignedTransactionRequest, TPoWProofSubmission,
+        MIN_TPOW_DIFFICULTY_BITS,
     };
     use chrono::Utc;
     use secp256k1::{Message, Secp256k1, SecretKey};
@@ -717,6 +727,37 @@ mod tests {
         let mut out = Vec::from(compact);
         out.push(recovery_id.to_i32() as u8);
         hex::encode(out)
+    }
+
+    fn proof_nonce_for_target(
+        miner: &str,
+        difficulty: u32,
+    ) -> (u64, chrono::DateTime<Utc>, String) {
+        let timestamp = Utc::now();
+        for nonce in 1..1_000_000_u64 {
+            let proof_hash = compute_pow_hash(miner, timestamp, nonce);
+            let proof_bytes = hex::decode(&proof_hash).expect("proof hash hex");
+            if leading_zero_bits(&proof_bytes) >= difficulty {
+                return (nonce, timestamp, proof_hash);
+            }
+        }
+        panic!("failed to find proof nonce for difficulty {difficulty}");
+    }
+
+    fn sign_tpow_proof(
+        miner: &str,
+        nonce: u64,
+        timestamp: chrono::DateTime<Utc>,
+        chain_id: &str,
+        proof_hash: &str,
+        difficulty: u32,
+        private_key_hex: &str,
+    ) -> String {
+        let proof_bytes =
+            canonical_proof_bytes(miner, nonce, timestamp, chain_id, proof_hash, difficulty)
+                .expect("proof preimage");
+        let canonical_hash = hex::encode(Sha256::digest(proof_bytes));
+        sign(&canonical_hash, private_key_hex)
     }
 
     #[test]
@@ -769,6 +810,84 @@ mod tests {
         assert_eq!(transaction.amount_ants, 100);
         assert_eq!(transaction.nonce, 1);
         assert_eq!(transaction.memo, "Payroll settlement");
+    }
+
+    #[test]
+    fn accepts_valid_tpow_proof_at_network_target() {
+        let private_key = "4f3edf983ac636a65a842ce7c78d9aa706d3b113bce036f7a4f6f7d6f7f6f7f6";
+        let secp = Secp256k1::new();
+        let secret_key =
+            SecretKey::from_slice(&hex::decode(private_key).expect("secret")).expect("secret key");
+        let miner = derive_address_from_public_key(&secp256k1::PublicKey::from_secret_key(
+            &secp,
+            &secret_key,
+        ));
+        let chain_id = "anet-private-mainnet-1";
+        let (nonce, timestamp, proof_hash) =
+            proof_nonce_for_target(&miner, MIN_TPOW_DIFFICULTY_BITS);
+        let signature = sign_tpow_proof(
+            &miner,
+            nonce,
+            timestamp,
+            chain_id,
+            &proof_hash,
+            MIN_TPOW_DIFFICULTY_BITS,
+            private_key,
+        );
+
+        let proof = TPoWProofSubmission {
+            miner: miner.clone(),
+            nonce,
+            timestamp,
+            chain_id: chain_id.to_owned(),
+            proof_hash,
+            difficulty: MIN_TPOW_DIFFICULTY_BITS,
+            signature,
+        };
+
+        let verified_miner =
+            verify_tpow_proof_submission(&proof, chain_id).expect("proof should verify");
+        assert_eq!(verified_miner, miner);
+    }
+
+    #[test]
+    fn rejects_tpow_proof_below_network_target() {
+        let private_key = "4f3edf983ac636a65a842ce7c78d9aa706d3b113bce036f7a4f6f7d6f7f6f7f6";
+        let secp = Secp256k1::new();
+        let secret_key =
+            SecretKey::from_slice(&hex::decode(private_key).expect("secret")).expect("secret key");
+        let miner = derive_address_from_public_key(&secp256k1::PublicKey::from_secret_key(
+            &secp,
+            &secret_key,
+        ));
+        let chain_id = "anet-private-mainnet-1";
+        let weak_difficulty = MIN_TPOW_DIFFICULTY_BITS - 1;
+        let (nonce, timestamp, proof_hash) = proof_nonce_for_target(&miner, weak_difficulty);
+        let signature = sign_tpow_proof(
+            &miner,
+            nonce,
+            timestamp,
+            chain_id,
+            &proof_hash,
+            weak_difficulty,
+            private_key,
+        );
+
+        let proof = TPoWProofSubmission {
+            miner,
+            nonce,
+            timestamp,
+            chain_id: chain_id.to_owned(),
+            proof_hash,
+            difficulty: weak_difficulty,
+            signature,
+        };
+
+        let error = verify_tpow_proof_submission(&proof, chain_id)
+            .expect_err("below-target proof should fail");
+        assert!(error
+            .to_string()
+            .contains("proof difficulty must be between"));
     }
 
     #[test]

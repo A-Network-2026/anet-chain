@@ -1,4 +1,5 @@
 mod activation;
+mod bitcoin;
 mod block;
 mod bridge_vault;
 mod consensus;

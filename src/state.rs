@@ -11,6 +11,7 @@ use tokio::sync::RwLock;
 
 use crate::{
     activation::{GenesisConfig, ANTS_PER_ANET},
+    bitcoin,
     block::Block,
     db,
     dex::{
@@ -19,7 +20,7 @@ use crate::{
     },
     events::ChainEvent,
     token::{Anrc20Token, Anrc20TokenView},
-    transaction::Transaction,
+    transaction::{canonical_json_string, Transaction},
 };
 
 pub const SYSTEM_FEE_RESERVE_ADDRESS: &str = "__tpow_fee_reserve__";
@@ -2413,6 +2414,7 @@ impl NodeState {
         let dex_snapshot = self.dex_pools.clone();
         let token_snapshot = self.token_registry.clone();
         let tpow_proofs = self.pending_proofs_for_block(300);
+        let proof_root = bitcoin_merkle_root_for_json_value_slice(&tpow_proofs)?;
 
         let mut block = Block::new(
             block_height,
@@ -2430,7 +2432,7 @@ impl NodeState {
             tpow_proofs,
             Vec::new(),
             String::new(),
-            String::new(),
+            proof_root,
         )?;
 
         let mut next_accounts = self.accounts.clone();
@@ -2440,6 +2442,7 @@ impl NodeState {
             .filter(|(address, account)| self.persisted_accounts.get(*address) != Some(*account))
             .map(|(address, account)| (address.clone(), account.clone()))
             .collect();
+        block.state_root = bitcoin_merkle_root_for_serializable(&block.account_state_changes)?;
         block.validate_structure()?;
         block.hash = block.compute_hash()?;
 
@@ -2562,6 +2565,28 @@ fn collect_bridge_funded_accounts(blocks: &[Block]) -> HashSet<String> {
         }
     }
     funded
+}
+
+fn bitcoin_merkle_root_for_serializable<T: Serialize>(value: &T) -> Result<String> {
+    let json = serde_json::to_value(value)?;
+    bitcoin_merkle_root_for_json_value(&json)
+}
+
+fn bitcoin_merkle_root_for_json_value(value: &serde_json::Value) -> Result<String> {
+    let canonical = canonical_json_string(value)?;
+    let leaf = bitcoin::sha256d(canonical.as_bytes());
+    Ok(bitcoin::display_hash(&bitcoin::merkle_root(&[leaf])))
+}
+
+fn bitcoin_merkle_root_for_json_value_slice(values: &[serde_json::Value]) -> Result<String> {
+    let leaves = values
+        .iter()
+        .map(|value| {
+            let canonical = canonical_json_string(value)?;
+            Ok(bitcoin::sha256d(canonical.as_bytes()))
+        })
+        .collect::<Result<Vec<_>>>()?;
+    Ok(bitcoin::display_hash(&bitcoin::merkle_root(&leaves)))
 }
 
 fn rebuild_account_nonces(blocks: &[Block]) -> Result<HashMap<String, u64>> {
