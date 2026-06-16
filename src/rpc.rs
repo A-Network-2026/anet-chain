@@ -1141,7 +1141,7 @@ async fn get_network_consensus(AxumState(context): AxumState<RpcContext>) -> imp
             ],
             admin_mint_path: "none_removed",
             session_activation_record: "immutable_on_chain_session_receipts_mint_neutral",
-            session_progress_commitment: "merkle_root_of_all_miner_sessions_per_sync_with_inclusion_proofs",
+            session_progress_commitment: "merkle_root_of_all_miner_sessions_per_sync_with_inclusion_proofs_and_milestone_events",
         },
         eligibility: ConsensusEligibilityRules {
             rule: "sessions >= MIN_SESSIONS_FOR_ANET",

@@ -98,6 +98,13 @@ impl SessionTree {
         self.entries.len()
     }
 
+    /// The canonical `(wallet, sessions)` leaves under this commitment, sorted
+    /// ascending by wallet. Used to diff against a previous commitment for
+    /// per-wallet milestone detection.
+    pub fn entries(&self) -> &[(String, u64)] {
+        &self.entries
+    }
+
     /// Root as plain hex. An empty tree commits to the all-zero hash so the
     /// "no miners yet" state still has a well-defined, reproducible root.
     pub fn root(&self) -> String {

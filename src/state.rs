@@ -549,6 +549,16 @@ impl NodeState {
     /// evident, while every node stores just one hash), and the in-memory tree
     /// serves per-wallet inclusion proofs (`/sessions/proof/:wallet`).
     ///
+    /// In addition to the root, this emits a **bounded** set of per-wallet
+    /// `SessionMilestone` events for miners — including sub-threshold miners —
+    /// whose progress crossed a meaningful boundary since the previous
+    /// commitment: first appearance on-chain (`joined`) and crossing the
+    /// 1,000-session spend threshold (`eligible`). These are once-per-miner
+    /// lifetime events, so they make each miner's key milestones explicit
+    /// on-chain without the unbounded bloat of one event per session (which the
+    /// Merkle root already commits). Per-session granularity stays in the root;
+    /// individual events stay milestone-only.
+    ///
     /// Strictly mint-neutral and balance-neutral: it records a commitment to
     /// session data; it never credits, mints, or changes any balance. Spend
     /// eligibility is still governed solely by `MIN_SESSIONS_FOR_ANET`.
@@ -560,25 +570,50 @@ impl NodeState {
         entries: Vec<(String, u64)>,
         as_of: DateTime<Utc>,
     ) -> Option<String> {
+        // Defensive cap so a pathological sync (e.g. the first commit after a
+        // long outage) can never seal an enormous block of milestone events.
+        const MILESTONE_EVENT_CAP: usize = 5_000;
+
         let tree = SessionTree::build(&entries);
         let root = tree.root();
         let leaf_count = tree.leaf_count();
+        let unchanged = self.last_session_root.as_deref() == Some(root.as_str());
 
-        // Always refresh the in-memory tree so proofs reflect the latest data,
-        // even when the root is unchanged.
+        // Detect per-wallet milestone crossings against the PREVIOUS in-memory
+        // commitment. Skipped when there is no previous tree (first sync, or
+        // just after a restart) so a cold start never re-emits a `joined`
+        // milestone for every existing miner — the Merkle root remains the
+        // authoritative record across that gap.
+        let (mut milestones, milestones_truncated) = if unchanged {
+            (Vec::new(), false)
+        } else {
+            detect_session_milestones(
+                self.session_commitment.as_ref(),
+                &tree,
+                MILESTONE_EVENT_CAP,
+            )
+        };
+
+        // Refresh the in-memory tree so proofs reflect the latest data, even
+        // when the root is unchanged. Done after the diff, which needs the
+        // previous tree.
         self.session_commitment = Some(tree);
         self.session_committed_at = Some(as_of);
 
-        if self.last_session_root.as_deref() == Some(root.as_str()) {
+        if unchanged {
             return None;
         }
 
+        let milestone_count = milestones.len() as u64;
         self.pending_events.push(
             ChainEvent::new("SessionProgressRoot")
                 .attr("root", &root)
                 .attr("leaf_count", leaf_count as u64)
+                .attr("milestones", milestone_count)
+                .attr("milestones_truncated", milestones_truncated)
                 .attr("as_of", as_of.to_rfc3339()),
         );
+        self.pending_events.append(&mut milestones);
         if self.pending_block_event.is_none() {
             self.pending_block_event = Some(format!(
                 "Sessions: Progress Commitment ({leaf_count} miners)"
@@ -2821,6 +2856,63 @@ fn collect_last_session_root(blocks: &[Block]) -> Option<String> {
     None
 }
 
+/// Pure milestone detection: compare a new session-progress tree against the
+/// previous one and emit a bounded set of `SessionMilestone` events for miners
+/// whose progress crossed a meaningful boundary — first appearance on-chain
+/// (`joined`) and crossing the 1,000-session spend threshold (`eligible`).
+///
+/// When `previous` is `None` (cold start / first sync) no events are produced:
+/// the new tree only establishes the baseline, so a restart never re-emits a
+/// `joined` milestone for every existing miner. Returns the events plus a flag
+/// indicating the per-commit cap was hit (events truncated).
+fn detect_session_milestones(
+    previous: Option<&SessionTree>,
+    new_tree: &SessionTree,
+    cap: usize,
+) -> (Vec<ChainEvent>, bool) {
+    let Some(previous) = previous else {
+        return (Vec::new(), false);
+    };
+    let previous_map: HashMap<&str, u64> = previous
+        .entries()
+        .iter()
+        .map(|(wallet, sessions)| (wallet.as_str(), *sessions))
+        .collect();
+    let threshold = crate::activation::MIN_SESSIONS_FOR_ANET;
+
+    let mut events = Vec::new();
+    let mut truncated = false;
+    for (wallet, sessions) in new_tree.entries() {
+        let old = previous_map.get(wallet.as_str()).copied().unwrap_or(0);
+        if *sessions <= old {
+            continue; // only record forward progress
+        }
+        if old == 0 {
+            events.push(
+                ChainEvent::new("SessionMilestone")
+                    .attr("address", wallet)
+                    .attr("milestone", "joined")
+                    .attr("sessions", *sessions)
+                    .attr("eligible", *sessions >= threshold),
+            );
+        }
+        if old < threshold && *sessions >= threshold {
+            events.push(
+                ChainEvent::new("SessionMilestone")
+                    .attr("address", wallet)
+                    .attr("milestone", "eligible")
+                    .attr("sessions", *sessions)
+                    .attr("eligible", true),
+            );
+        }
+        if events.len() >= cap {
+            truncated = true;
+            break;
+        }
+    }
+    (events, truncated)
+}
+
 /// Build the immutable on-chain receipt for a session activation.
 ///
 /// This is the B1 "session = on-chain coin record": every time the verified
@@ -3386,11 +3478,13 @@ mod tests {
     use serde_json::Value;
 
     use super::{
-        build_dex_pool_audit, dex_pool_escrow_account, rebuild_account_nonces, replay_blocks,
-        session_activation_event, sort_transactions_for_block,
+        build_dex_pool_audit, dex_pool_escrow_account, detect_session_milestones,
+        rebuild_account_nonces, replay_blocks, session_activation_event,
+        sort_transactions_for_block,
     };
     use crate::block::Block;
     use crate::dex::DexPool;
+    use crate::session_commit::SessionTree;
     use crate::token::Anrc20Token;
     use crate::transaction::Transaction;
 
@@ -3497,6 +3591,66 @@ mod tests {
             at.attributes.get("source").map(String::as_str),
             Some("signed_oracle")
         );
+    }
+
+    #[test]
+    fn session_milestones_fire_on_progress_not_on_cold_start() {
+        let w_a = "ANETAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA".to_owned();
+        let w_b = "ANETBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBB".to_owned();
+
+        // Cold start: a previous tree of None must yield NO milestones, even
+        // though both miners exist — otherwise a restart would re-emit a
+        // "joined" event for every existing miner.
+        let baseline = SessionTree::build(&[(w_a.clone(), 5), (w_b.clone(), 999)]);
+        let (cold, _) = detect_session_milestones(None, &baseline, 5_000);
+        assert!(cold.is_empty(), "cold start must not emit milestones");
+
+        // Next commit: C is brand-new (joined), B crosses 1,000 (eligible),
+        // and an unchanged miner (A) produces nothing.
+        let next = SessionTree::build(&[
+            (w_a.clone(), 5),     // unchanged -> no event
+            (w_b.clone(), 1_000), // 999 -> 1000 = eligible
+            ("ANETCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCC".to_owned(), 3), // new = joined
+        ]);
+        let (events, truncated) = detect_session_milestones(Some(&baseline), &next, 5_000);
+        assert!(!truncated);
+
+        let kinds: Vec<(String, String)> = events
+            .iter()
+            .map(|e| {
+                (
+                    e.attributes
+                        .get("address")
+                        .cloned()
+                        .unwrap_or_default(),
+                    e.attributes
+                        .get("milestone")
+                        .cloned()
+                        .unwrap_or_default(),
+                )
+            })
+            .collect();
+        assert!(kinds.contains(&(
+            "ANETCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCC".to_owned(),
+            "joined".to_owned()
+        )));
+        assert!(kinds.contains(&(w_b.clone(), "eligible".to_owned())));
+        // The unchanged miner A must not appear.
+        assert!(!kinds.iter().any(|(addr, _)| addr == &w_a));
+        // Every event is a SessionMilestone.
+        assert!(events.iter().all(|e| e.event_type == "SessionMilestone"));
+    }
+
+    #[test]
+    fn session_milestones_respect_the_per_commit_cap() {
+        let baseline = SessionTree::build(&[]);
+        let many: Vec<(String, u64)> = (0..50)
+            .map(|i| (format!("ANET{:036X}", i), 1_u64))
+            .collect();
+        let next = SessionTree::build(&many);
+        let (events, truncated) = detect_session_milestones(Some(&baseline), &next, 10);
+        assert_eq!(events.len(), 10);
+        assert!(truncated);
     }
 
     #[test]
