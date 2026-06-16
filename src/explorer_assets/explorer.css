@@ -91,7 +91,8 @@
         .muted { color: var(--muted); }
         .section-surface { background: rgba(7, 17, 29, 0.92); }
         .section-head { display: flex; align-items: flex-start; justify-content: space-between; gap: 16px; margin-bottom: 18px; flex-wrap: wrap; }
-        .section-head h2 { margin: 0; font-family: 'Orbitron', sans-serif; font-size: clamp(1.1rem, 2.2vw, 1.55rem); letter-spacing: 0.05em; color: #fff; }
+        .section-head > div { min-width: 0; flex: 1 1 auto; }
+        .section-head h2 { margin: 0; font-family: 'Orbitron', sans-serif; font-size: clamp(1.1rem, 2.2vw, 1.55rem); letter-spacing: 0.05em; color: #fff; min-width: 0; max-width: 100%; overflow-wrap: anywhere; word-break: break-word; }
         .list { display: grid; gap: 10px; }
         .list-row, .tx-row { display: grid; grid-template-columns: minmax(0, 1.1fr) minmax(120px, 0.9fr) minmax(100px, 0.6fr) minmax(120px, 0.8fr); gap: 12px; padding: 16px 18px; border-radius: 18px; border: 1px solid var(--line); background: rgba(255,255,255,0.03); transition: transform .18s ease, border-color .18s ease, background .18s ease; min-width: 0; }
         .list-row:hover, .tx-row:hover { transform: translateY(-1px); border-color: var(--line-strong); background: rgba(88,197,255,0.06); }
