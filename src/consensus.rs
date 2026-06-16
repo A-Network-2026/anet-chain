@@ -31,35 +31,62 @@ pub fn current_epoch_window(
 }
 
 pub async fn run_consensus(state: SharedState, epoch_seconds: u64) -> Result<()> {
+    // Backoff applied when block production keeps failing. The expected cause is
+    // losing the shared-database tip race to another active producer (see the
+    // atomic compare-and-swap in `db::store_block_and_update_tip`, which makes a
+    // fork impossible — the loser just fails). A node that is not the active
+    // producer would otherwise retry every poll interval and needlessly hammer
+    // the database, starving read queries (e.g. the explorer dashboard). Backing
+    // off keeps a persistent loser quiet; the durable chain is never at risk and
+    // a transient single failure still recovers on the next cycle.
+    let base_poll = consensus_poll_interval(epoch_seconds);
+    let max_backoff = Duration::from_secs(10);
+    let mut consecutive_failures: u32 = 0;
+
     loop {
         let now = Utc::now();
         let (current_epoch_start, current_epoch_end) = current_epoch_window(now, epoch_seconds);
 
+        let mut failed = false;
         {
             let mut state = state.write().await;
             if state.has_pending_block_work() && !state.has_block_in_epoch(current_epoch_start) {
-                // A failed block must NEVER permanently kill block production.
-                // The most likely failure is a lost race for the shared
-                // database tip (another node advanced it first): see
-                // `db::store_block_and_update_tip`, whose atomic
-                // compare-and-swap guarantees no two writers can fork the
-                // chain. `create_block` returns before mutating any in-memory
-                // state on that path, so the node's state is intact and the
-                // next cycle simply retries. Log and continue instead of
-                // exiting the loop (the previous behaviour froze the node).
-                if let Err(error) = state
+                // A failed block must NEVER permanently kill block production
+                // (the previous behaviour propagated the error and froze the
+                // node). `create_block` returns before mutating any in-memory
+                // state on the failure paths, so the node's state stays intact
+                // and the next cycle simply retries.
+                match state
                     .create_block(current_epoch_start, current_epoch_end)
                     .await
                 {
-                    tracing::warn!(
-                        ?error,
-                        "block production skipped this cycle; durable chain is unaffected, will retry"
-                    );
+                    Ok(_) => consecutive_failures = 0,
+                    Err(error) => {
+                        failed = true;
+                        // Log the first failure, then only occasionally, so a
+                        // node persistently losing the race cannot flood logs.
+                        if consecutive_failures == 0 || consecutive_failures % 50 == 0 {
+                            tracing::warn!(
+                                ?error,
+                                consecutive_failures,
+                                "block production skipped; durable chain unaffected, backing off"
+                            );
+                        }
+                        consecutive_failures = consecutive_failures.saturating_add(1);
+                    }
                 }
+            } else {
+                consecutive_failures = 0;
             }
         }
 
-        tokio::time::sleep(consensus_poll_interval(epoch_seconds)).await;
+        let sleep_for = if failed {
+            let mult = 2_u32.saturating_pow(consecutive_failures.min(6));
+            base_poll.saturating_mul(mult).min(max_backoff)
+        } else {
+            base_poll
+        };
+        tokio::time::sleep(sleep_for).await;
     }
 }
 
