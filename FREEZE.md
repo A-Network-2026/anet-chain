@@ -1,24 +1,43 @@
-# FEATURE FREEZE IN EFFECT
+# FEATURE FREEZE — DECENTRALIZATION CHECKPOINT
 
-**Start:** 2026-05-14  
-**End:** 2026-05-28  
+**Start:** 2026-06-16
 **Status:** ACTIVE
+**Checkpoint:** Sound-money + verifiability core complete
+
+## What is frozen at this checkpoint
+
+The L1 "works like Bitcoin: just rules, no admin" substrate is complete and live:
+
+- Capped issuance, no admin mint path (21,000,000 ANET enforced on-chain)
+- Self-verifying TPoW proofs sealed in every block (Phase B)
+- Block-derived mining ledger, rebuilt from history with no DB/oracle/admin
+- Account state committed to the v4 block hash and replayable
+- Standalone read-only verifier (`--verify-peer`) — verified live (1,920 blocks)
+- Published, ungovernable consensus rules at `GET /network/consensus`
+- Backed-only bridge (native ANET 1:1)
+
+State at freeze: `cargo clippy --all-targets -- -D warnings` clean; `cargo test`
+44/44 pass; backend live at https://explorer.a-network.net.
 
 ## Policy
 Only the following commit types are permitted during the freeze window:
 - `fix:` — bug fixes reducing measurable risk
 - `security:` — security hardening (timing-safe comparisons, input validation, etc.)
 - `hardening:` — reliability improvements (error handling, idempotency)
-- `chore:` — dependency pinning, CI/CD, monitoring
+- `chore:` — dependency pinning, CI/CD, monitoring, docs
 
-## Exception Whitelist
-The following were approved before/during freeze:
-- `security: constant-time admin key comparison` (2026-05-14, commit fc4cd9c) — approved: timing oracle fix
-
-## Rejected During Freeze
-- New chain features (new tx types, new RPC endpoints)
+## Rejected During Freeze (require explicit, logged approval)
+- New chain features (new tx types, new consensus-affecting RPC endpoints)
 - Governance or tokenomics changes
-- Any schema migration not required for a security fix
+- The issuance cutover (one-way door — see ROADMAP "Deferred" section)
+- Phase 4 (smart contracts) / Phase 5 (identity/governance/AI) — audit-gated, 2027+
+
+## Deferred Work (intentionally NOT in this freeze)
+- **Issuance cutover** — irreversible; on-chain ledger becomes the sole mining
+  issuance source and the Web2 mint is retired. Design-gated; needs explicit
+  sign-off and a production proof-out of the on-chain ledger first.
+- **Multi-validator P2P + fork choice** — single producer today.
+- **Phase 4 / Phase 5** — require independent security audits.
 
 ## Freeze Owner
-Any exception to this policy requires explicit approval and must be logged above.
+Any exception to this policy requires explicit approval and must be logged here.

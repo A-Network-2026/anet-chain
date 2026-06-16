@@ -626,6 +626,91 @@ struct NetworkCapabilitiesResponse {
     evm: EvmBoundaryResponse,
 }
 
+/// Fixed, ungovernable issuance rules — the chain's monetary policy. Every
+/// value is quoted directly from `activation.rs` constants; there is no admin
+/// or governance path that can change them at runtime.
+#[derive(Debug, Serialize)]
+struct ConsensusIssuanceRules {
+    monetary_policy: &'static str,
+    max_supply_anet: u64,
+    max_supply_ants: u64,
+    ants_per_anet: u64,
+    ants_per_session: u64,
+    launch_tranche_sessions: u64,
+    launch_reward_ants: u64,
+    post_launch_base_reward_ants: u64,
+    halving_interval_sessions: u64,
+    max_halving_stage: u64,
+    halving_basis: &'static str,
+    issuance_sources: Vec<&'static str>,
+    admin_mint_path: &'static str,
+}
+
+/// Validator eligibility rules. Eligibility is a deterministic function of
+/// on-chain session counts; no vote or admin action can alter the threshold or
+/// the selection order.
+#[derive(Debug, Serialize)]
+struct ConsensusEligibilityRules {
+    rule: &'static str,
+    min_sessions_for_activation: u64,
+    max_validators: usize,
+    validator_selection: &'static str,
+    governance: &'static str,
+}
+
+/// Time-Proof-of-Work proof rules, identical to the live submission path and to
+/// the freshness-exempt re-verification used to rebuild the on-chain mining
+/// ledger from block history.
+#[derive(Debug, Serialize)]
+struct ConsensusProofRules {
+    hash_algorithm: &'static str,
+    hash_preimage: &'static str,
+    signature_scheme: &'static str,
+    signature_preimage: &'static str,
+    min_difficulty_bits: u32,
+    max_difficulty_bits: u32,
+    difficulty_metric: &'static str,
+    on_chain_record: &'static str,
+}
+
+/// Block structure and hashing rules that make the chain independently
+/// replayable and verifiable from history alone.
+#[derive(Debug, Serialize)]
+struct ConsensusBlockRules {
+    canonical_hash_version: u32,
+    hash_algorithm: &'static str,
+    chaining: &'static str,
+    proof_root: &'static str,
+    state_root: &'static str,
+    min_fee_ants: u64,
+    production: &'static str,
+}
+
+/// How any third party reproduces the chain from scratch with no trust.
+#[derive(Debug, Serialize)]
+struct ConsensusVerification {
+    independent_verifier: &'static str,
+    command: &'static str,
+    public_endpoints: Vec<&'static str>,
+    checks: Vec<&'static str>,
+}
+
+/// `GET /network/consensus` — the chain's fixed, public, ungovernable rule set.
+/// Published so any participant can read the exact monetary policy, eligibility
+/// rule, proof-of-work format, and verification procedure straight from the
+/// running node, and confirm they match the source and the whitepaper.
+#[derive(Debug, Serialize)]
+struct NetworkConsensusResponse {
+    chain_id: String,
+    profile: &'static str,
+    rules_are_ungovernable: bool,
+    issuance: ConsensusIssuanceRules,
+    eligibility: ConsensusEligibilityRules,
+    proof_of_work: ConsensusProofRules,
+    block: ConsensusBlockRules,
+    verification: ConsensusVerification,
+}
+
 #[derive(Debug, Serialize)]
 struct NetworkDiscoveryResponse {
     chain_id: String,
@@ -773,6 +858,7 @@ pub async fn run_server(state: SharedState, bind_addr: SocketAddr) -> Result<()>
         .route("/network/rpc/endpoints", get(get_public_rpc_endpoints))
         .route("/network/treasury", get(get_treasury_configuration))
         .route("/network/capabilities", get(get_network_capabilities))
+        .route("/network/consensus", get(get_network_consensus))
         .route("/network/discovery", get(get_network_discovery))
         .route("/validators/heartbeats", get(get_validator_heartbeats))
         .route("/validators/heartbeat", post(post_validator_heartbeat))
@@ -1012,6 +1098,78 @@ async fn get_network_capabilities(AxumState(context): AxumState<RpcContext>) -> 
             shares_l1_liquidity: false,
             shares_l1_pricing: false,
             bridge_is_smart_contract_execution: false,
+        },
+    })
+}
+
+async fn get_network_consensus(AxumState(context): AxumState<RpcContext>) -> impl IntoResponse {
+    let chain_id = context.state.read().await.chain_id.clone();
+    use crate::activation;
+
+    Json(NetworkConsensusResponse {
+        chain_id,
+        profile: "bitcoin_inspired_fixed_function_l1",
+        rules_are_ungovernable: true,
+        issuance: ConsensusIssuanceRules {
+            monetary_policy: "fixed_capped_schedule_no_admin_mint",
+            max_supply_anet: activation::MAX_SUPPLY_ANET,
+            max_supply_ants: activation::MAX_SUPPLY_ANTS,
+            ants_per_anet: activation::ANTS_PER_ANET,
+            ants_per_session: activation::ANTS_PER_SESSION,
+            launch_tranche_sessions: activation::LAUNCH_TRANCHE_SESSIONS,
+            launch_reward_ants: activation::LAUNCH_REWARD_ANTS,
+            post_launch_base_reward_ants: activation::POST_LAUNCH_BASE_REWARD_ANTS,
+            halving_interval_sessions: activation::HALVING_INTERVAL_SESSIONS,
+            max_halving_stage: activation::MAX_HALVING_STAGE,
+            halving_basis: "cumulative_network_sessions",
+            issuance_sources: vec![
+                "session_mining_activation",
+                "backed_1to1_evm_bridge_credit",
+            ],
+            admin_mint_path: "none_removed",
+        },
+        eligibility: ConsensusEligibilityRules {
+            rule: "sessions >= MIN_SESSIONS_FOR_ANET",
+            min_sessions_for_activation: activation::MIN_SESSIONS_FOR_ANET,
+            max_validators: activation::MAX_VALIDATORS,
+            validator_selection: "deterministic_sessions_desc_then_address_asc",
+            governance: "ungovernable_no_vote_changes_threshold_or_selection",
+        },
+        proof_of_work: ConsensusProofRules {
+            hash_algorithm: "sha256",
+            hash_preimage: "{MINER_UPPER}|{TIMESTAMP_MS}|{NONCE}",
+            signature_scheme: "secp256k1_recoverable",
+            signature_preimage: "proof-v1|{MINER_UPPER}|{NONCE}|{TIMESTAMP_MS}|{CHAIN_ID}|{PROOF_HASH_LOWER}|{DIFFICULTY}",
+            min_difficulty_bits: MIN_TPOW_DIFFICULTY_BITS,
+            max_difficulty_bits: MAX_TPOW_DIFFICULTY_BITS,
+            difficulty_metric: "leading_zero_bits_of_sha256_proof_hash",
+            on_chain_record: "full_self_verifying_proof_sealed_in_block_tpow_proofs",
+        },
+        block: ConsensusBlockRules {
+            canonical_hash_version: 4,
+            hash_algorithm: "sha256_over_sorted_key_canonical_json",
+            chaining: "previous_hash_linked",
+            proof_root: "bitcoin_sha256d_merkle_root_over_sealed_proofs",
+            state_root: "bitcoin_sha256d_merkle_root_over_account_state_changes",
+            min_fee_ants: crate::transaction::MIN_FEE_ANTS,
+            production: "on_demand_when_pending_work",
+        },
+        verification: ConsensusVerification {
+            independent_verifier: "standalone_read_only_no_database",
+            command: "anet-private-mainnet --verify-peer <node_url> --expect-chain-id <chain_id> --verify-once",
+            public_endpoints: vec![
+                "/sync/head",
+                "/blocks?from=&to=",
+                "/genesis/genesis.json",
+                "/genesis/genesis.sha256",
+                "/network/capabilities",
+            ],
+            checks: vec![
+                "genesis_hash_matches_published",
+                "every_block_hash_recomputed_and_linked",
+                "every_signed_transaction_signature_recovers",
+                "tpow_proofs_reverify_from_sealed_bytes",
+            ],
         },
     })
 }
