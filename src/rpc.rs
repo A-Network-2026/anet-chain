@@ -4126,6 +4126,11 @@ async fn explorer_dashboard(
         (state.network_summary(), state.latest_blocks(8))
     };
 
+    let session_committed_count = {
+        let state = context.state.read().await;
+        state.session_root_view().leaf_count
+    };
+
     let transfer_only = query.view.as_deref() == Some("transfer");
     if transfer_only {
         return Redirect::to("/explorer").into_response();
@@ -4168,6 +4173,26 @@ async fn explorer_dashboard(
             format_integer(metrics.total_real_miners),
             format_integer(metrics.country_count)
         );
+        // On-chain committed miners can be slightly fewer than total real
+        // miners: only miners who have an on-chain wallet address can be sealed
+        // into the session-progress commitment (no address = no Merkle leaf).
+        // Surface both so the two numbers tell one consistent story instead of
+        // looking contradictory.
+        let on_chain_committed = match session_committed_count {
+            Some(count) => {
+                let awaiting = metrics.total_real_miners.saturating_sub(count as u64);
+                if awaiting > 0 {
+                    format!(
+                        "{} committed · {} awaiting wallet",
+                        format_integer(count as u64),
+                        format_integer(awaiting)
+                    )
+                } else {
+                    format!("{} committed", format_integer(count as u64))
+                }
+            }
+            None => "committing…".to_owned(),
+        };
         format!(
             r#"
         <div>
@@ -4177,6 +4202,10 @@ async fn explorer_dashboard(
         <div>
             <span>Worldwide Workers</span>
             <strong>{worldwide_workers}</strong>
+        </div>
+        <div>
+            <span>On-Chain Miners</span>
+            <strong>{on_chain_committed}</strong>
         </div>
         <div>
             <span>Sessions To Halving</span>
@@ -4189,6 +4218,7 @@ async fn explorer_dashboard(
 "#,
             accumulated_anet = state::format_anet_fixed(metrics.total_accumulated_ants),
             worldwide_workers = worldwide_workers,
+            on_chain_committed = on_chain_committed,
             sessions_left = format_integer(metrics.remaining_sessions_to_halving),
             group_participants = format_integer(metrics.total_group_participants),
             group_rooms = format_integer(metrics.total_colony_rooms),
