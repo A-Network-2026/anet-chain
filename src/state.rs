@@ -2773,11 +2773,8 @@ fn collect_processed_bridge_hashes(blocks: &[Block]) -> HashSet<String> {
     let mut hashes = HashSet::new();
     for block in blocks {
         for transaction in &block.transactions {
-            if let Some(rest) = transaction.memo.strip_prefix(BRIDGE_CREDIT_MEMO_PREFIX) {
-                let hash = rest.trim().to_lowercase();
-                if !hash.is_empty() {
-                    hashes.insert(hash);
-                }
+            if let Some(hash) = canonical_bridge_credit_hash(transaction) {
+                hashes.insert(hash);
             }
         }
     }
@@ -2794,15 +2791,43 @@ fn collect_bridge_funded_accounts(blocks: &[Block]) -> HashSet<String> {
     let mut funded = HashSet::new();
     for block in blocks {
         for transaction in &block.transactions {
-            if transaction.memo.starts_with(BRIDGE_CREDIT_MEMO_PREFIX) {
+            if canonical_bridge_credit_hash(transaction).is_some() {
                 let recipient = transaction.to.trim().to_uppercase();
-                if !recipient.is_empty() {
-                    funded.insert(recipient);
-                }
+                funded.insert(recipient);
             }
         }
     }
     funded
+}
+
+fn canonical_bridge_credit_hash(transaction: &Transaction) -> Option<String> {
+    if transaction.tx_type != "bridge_credit"
+        || transaction.from != BRIDGE_TREASURY_ADDRESS
+        || transaction.nonce != 0
+        || transaction.fee_ants != crate::transaction::MIN_FEE_ANTS
+        || transaction.amount_ants == 0
+        || !transaction.is_legacy_unsigned()
+        || !crate::transaction::is_valid_anet_wallet(&transaction.to)
+    {
+        return None;
+    }
+
+    let hash = transaction
+        .memo
+        .strip_prefix(BRIDGE_CREDIT_MEMO_PREFIX)?
+        .trim()
+        .to_ascii_lowercase();
+    if is_valid_evm_tx_hash(&hash) {
+        Some(hash)
+    } else {
+        None
+    }
+}
+
+fn is_valid_evm_tx_hash(hash: &str) -> bool {
+    hash.len() == 66
+        && hash.starts_with("0x")
+        && hash[2..].bytes().all(|byte| byte.is_ascii_hexdigit())
 }
 
 /// Re-verify a single proof sealed in a block's `tpow_proofs` array, returning
@@ -3154,10 +3179,10 @@ fn build_dex_pool_audit(
 
 fn sort_transactions_for_block(transactions: &mut [Transaction]) {
     transactions.sort_by(|left, right| {
-        left.timestamp
-            .cmp(&right.timestamp)
-            .then_with(|| left.from.cmp(&right.from))
+        left.from
+            .cmp(&right.from)
             .then_with(|| left.nonce.cmp(&right.nonce))
+            .then_with(|| left.timestamp.cmp(&right.timestamp))
             .then_with(|| left.tx_hash.cmp(&right.tx_hash))
     });
 }
@@ -3177,6 +3202,13 @@ fn reconcile_replay_sender_balances(
             let debit = transaction.total_debit()?;
 
             if sender.ants_balance < debit {
+                if !allows_replay_sender_topup(transaction) {
+                    return Err(anyhow!(
+                        "stored block {} contains transaction from {} without sufficient replay balance",
+                        block.block_height,
+                        transaction.from
+                    ));
+                }
                 let deficit = debit - sender.ants_balance;
                 let topup = sender_topups.entry(transaction.from.clone()).or_insert(0);
                 *topup = topup
@@ -3229,6 +3261,22 @@ fn reconcile_replay_sender_balances(
     Ok(())
 }
 
+fn allows_replay_sender_topup(transaction: &Transaction) -> bool {
+    canonical_bridge_credit_hash(transaction).is_some()
+        || is_canonical_pi_settlement_transaction(transaction)
+}
+
+fn is_canonical_pi_settlement_transaction(transaction: &Transaction) -> bool {
+    transaction.tx_type == "pi_settlement"
+        && transaction.memo.starts_with("Pi Payment Settlement: ")
+        && transaction.nonce == 0
+        && transaction.amount_ants == 1
+        && transaction.fee_ants == crate::transaction::MIN_FEE_ANTS
+        && transaction.is_legacy_unsigned()
+        && crate::transaction::is_valid_anet_wallet(&transaction.from)
+        && crate::transaction::is_valid_anet_wallet(&transaction.to)
+}
+
 fn empty_account_state(address: String) -> AccountState {
     AccountState {
         address,
@@ -3255,6 +3303,7 @@ fn validate_block_sequence(blocks: &[Block]) -> Result<()> {
                 block.block_height
             ));
         }
+        validate_block_commitment_roots(block)?;
         // The cryptographic chain (each block's hash bound to the previous
         // block's hash via `previous_hash`) is the authoritative integrity
         // check. The `block_height` field is just a label; in early production
@@ -3304,6 +3353,43 @@ fn validate_block_sequence(blocks: &[Block]) -> Result<()> {
     }
 
     Ok(())
+}
+
+fn validate_block_commitment_roots(block: &Block) -> Result<()> {
+    if block.hash_version < 4 {
+        return Ok(());
+    }
+    if is_legacy_blank_genesis_roots(block) {
+        return Ok(());
+    }
+
+    let expected_state_root = bitcoin_merkle_root_for_serializable(&block.account_state_changes)?;
+    if block.state_root != expected_state_root {
+        return Err(anyhow!(
+            "stored block {} has invalid state_root",
+            block.block_height
+        ));
+    }
+
+    let expected_proof_root = bitcoin_merkle_root_for_json_value_slice(&block.tpow_proofs)?;
+    if block.proof_root != expected_proof_root {
+        return Err(anyhow!(
+            "stored block {} has invalid proof_root",
+            block.block_height
+        ));
+    }
+
+    Ok(())
+}
+
+fn is_legacy_blank_genesis_roots(block: &Block) -> bool {
+    block.block_height == 0
+        && block.previous_hash == "GENESIS"
+        && block.transactions.is_empty()
+        && block.account_state_changes.is_empty()
+        && block.tpow_proofs.is_empty()
+        && block.state_root.is_empty()
+        && block.proof_root.is_empty()
 }
 
 fn apply_block(accounts: &mut HashMap<String, AccountState>, block: &Block) -> Result<()> {
@@ -3478,9 +3564,10 @@ mod tests {
     use serde_json::Value;
 
     use super::{
-        build_dex_pool_audit, dex_pool_escrow_account, detect_session_milestones,
-        rebuild_account_nonces, replay_blocks, session_activation_event,
-        sort_transactions_for_block,
+        build_dex_pool_audit, collect_bridge_funded_accounts, collect_processed_bridge_hashes,
+        detect_session_milestones, dex_pool_escrow_account, rebuild_account_nonces, replay_blocks,
+        session_activation_event, sort_transactions_for_block, validate_block_sequence,
+        BRIDGE_CREDIT_MEMO_PREFIX, BRIDGE_TREASURY_ADDRESS, SYSTEM_FEE_RESERVE_ADDRESS,
     };
     use crate::block::Block;
     use crate::dex::DexPool;
@@ -3691,6 +3778,25 @@ mod tests {
     }
 
     #[test]
+    fn deterministic_ordering_preserves_sender_nonce_sequence_before_timestamp() {
+        let sender = "ANETAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA";
+        let mut transactions = vec![
+            tx(sender, 2, 1, "nonce-2-earlier-timestamp"),
+            tx(sender, 1, 9, "nonce-1-later-timestamp"),
+        ];
+
+        sort_transactions_for_block(&mut transactions);
+
+        assert_eq!(
+            transactions
+                .iter()
+                .map(|transaction| transaction.nonce)
+                .collect::<Vec<_>>(),
+            vec![1, 2]
+        );
+    }
+
+    #[test]
     fn rebuild_account_nonces_from_history_tracks_latest_nonce_per_sender() {
         let blocks = vec![
             historical_block(
@@ -3743,6 +3849,127 @@ mod tests {
         assert!(error
             .to_string()
             .contains("invalid nonce sequence for ANETAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"));
+    }
+
+    #[test]
+    fn bridge_replay_scanner_ignores_user_memos_that_look_like_bridge_credits() {
+        let evm_hash = format!("0x{}", "a".repeat(64));
+        let recipient = "ANETBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBB";
+        let mut spoofed = tx(
+            "ANETAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA",
+            1,
+            1,
+            "user-transfer",
+        );
+        spoofed.to = recipient.to_owned();
+        spoofed.memo = format!("{BRIDGE_CREDIT_MEMO_PREFIX}{evm_hash}");
+
+        let block = historical_block(0, "GENESIS", vec![spoofed]);
+
+        assert!(!collect_processed_bridge_hashes(std::slice::from_ref(&block))
+            .contains(&evm_hash));
+        assert!(!collect_bridge_funded_accounts(&[block]).contains(recipient));
+    }
+
+    #[test]
+    fn bridge_replay_scanner_accepts_only_canonical_bridge_credits() {
+        let evm_hash = format!("0x{}", "b".repeat(64));
+        let recipient = "ANETBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBB";
+        let bridge_credit = Transaction {
+            tx_type: "bridge_credit".to_owned(),
+            from: BRIDGE_TREASURY_ADDRESS.to_owned(),
+            to: recipient.to_owned(),
+            amount_ants: 42,
+            fee_ants: crate::transaction::MIN_FEE_ANTS,
+            nonce: 0,
+            memo: format!("{BRIDGE_CREDIT_MEMO_PREFIX}{evm_hash}"),
+            timestamp: Utc.timestamp_opt(1, 0).single().expect("timestamp"),
+            chain_id: "anet-mainnet".to_owned(),
+            payload: Value::Object(serde_json::Map::new()),
+            signature: String::new(),
+            tx_hash: String::new(),
+        };
+        let block = historical_block(0, "GENESIS", vec![bridge_credit]);
+
+        assert!(
+            collect_processed_bridge_hashes(std::slice::from_ref(&block)).contains(&evm_hash)
+        );
+        assert!(collect_bridge_funded_accounts(&[block]).contains(recipient));
+    }
+
+    #[test]
+    fn replay_rejects_insufficient_balance_for_user_transaction() {
+        let sender = "ANETAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA";
+        let mut accounts = HashMap::from([(sender.to_owned(), account(sender, 1_000))]);
+        let block = historical_block(0, "GENESIS", vec![tx(sender, 1, 1, "user-transfer")]);
+
+        let error = replay_blocks(&mut accounts, &[block])
+            .expect_err("ordinary user debits must not be synthetically funded");
+
+        assert!(error
+            .to_string()
+            .contains("without sufficient replay balance"));
+    }
+
+    #[test]
+    fn replay_allows_canonical_bridge_credit_sender_topup() {
+        let evm_hash = format!("0x{}", "c".repeat(64));
+        let recipient = "ANETBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBB";
+        let bridge_credit = Transaction {
+            tx_type: "bridge_credit".to_owned(),
+            from: BRIDGE_TREASURY_ADDRESS.to_owned(),
+            to: recipient.to_owned(),
+            amount_ants: 42,
+            fee_ants: crate::transaction::MIN_FEE_ANTS,
+            nonce: 0,
+            memo: format!("{BRIDGE_CREDIT_MEMO_PREFIX}{evm_hash}"),
+            timestamp: Utc.timestamp_opt(1, 0).single().expect("timestamp"),
+            chain_id: "anet-mainnet".to_owned(),
+            payload: Value::Object(serde_json::Map::new()),
+            signature: String::new(),
+            tx_hash: String::new(),
+        };
+        let mut block = historical_block(0, "GENESIS", vec![bridge_credit]);
+        block.total_fees_ants = crate::transaction::MIN_FEE_ANTS;
+        let mut accounts = HashMap::new();
+
+        replay_blocks(&mut accounts, &[block])
+            .expect("bridge credit replay should top up treasury");
+
+        assert_eq!(accounts[recipient].ants_balance, 42);
+        assert_eq!(
+            accounts[SYSTEM_FEE_RESERVE_ADDRESS].ants_balance,
+            crate::transaction::MIN_FEE_ANTS
+        );
+    }
+
+    #[test]
+    fn validate_block_sequence_rejects_v4_blocks_with_mismatched_roots() {
+        let block = Block::new(
+            1,
+            Utc.timestamp_opt(1, 0).single().expect("timestamp"),
+            Utc.timestamp_opt(2, 0).single().expect("timestamp"),
+            "GENESIS".to_owned(),
+            Vec::new(),
+            0,
+            Vec::new(),
+            None,
+            Vec::new(),
+            HashMap::new(),
+            HashMap::new(),
+            HashMap::new(),
+            Vec::new(),
+            Vec::new(),
+            "not-the-state-root".to_owned(),
+            "not-the-proof-root".to_owned(),
+        )
+        .expect("block hash can commit mismatched roots before replay validation");
+
+        assert!(block.validate_hash().expect("hash validation"));
+        let error = validate_block_sequence(&[block])
+            .expect_err("v4 replay must verify roots against committed payloads");
+
+        assert!(error.to_string().contains("invalid state_root"));
     }
 
     #[test]
