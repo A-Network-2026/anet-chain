@@ -644,6 +644,12 @@ struct ConsensusIssuanceRules {
     halving_basis: &'static str,
     issuance_sources: Vec<&'static str>,
     admin_mint_path: &'static str,
+    /// How session activations are recorded on-chain. Each completed-session
+    /// activation is sealed into a block as an immutable, mint-neutral
+    /// `SessionActivation` event (a "session receipt"), so activation history
+    /// is replayable from blocks. Spendability still requires the eligibility
+    /// threshold below.
+    session_activation_record: &'static str,
 }
 
 /// Validator eligibility rules. Eligibility is a deterministic function of
@@ -1127,6 +1133,7 @@ async fn get_network_consensus(AxumState(context): AxumState<RpcContext>) -> imp
                 "backed_1to1_evm_bridge_credit",
             ],
             admin_mint_path: "none_removed",
+            session_activation_record: "immutable_on_chain_session_receipts_mint_neutral",
         },
         eligibility: ConsensusEligibilityRules {
             rule: "sessions >= MIN_SESSIONS_FOR_ANET",

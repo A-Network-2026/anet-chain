@@ -470,6 +470,7 @@ impl NodeState {
     /// Returns the number of accounts whose session count increased.
     pub fn apply_session_oracle(&mut self, entries: &[(String, u64)]) -> usize {
         let mut updated = 0_usize;
+        let mut session_events: Vec<ChainEvent> = Vec::new();
         for (raw_wallet, sessions) in entries {
             let wallet = raw_wallet.trim().to_uppercase();
             if !crate::transaction::is_valid_anet_wallet(&wallet) {
@@ -484,13 +485,26 @@ impl NodeState {
                 asset_balances: HashMap::new(),
             });
             if *sessions > entry.sessions {
+                let sessions_delta = *sessions - entry.sessions;
                 entry.sessions = *sessions;
                 updated += 1;
+                // Record the session increase as an immutable on-chain receipt,
+                // attributed to the signed oracle (the future verifiable feed).
+                // Mint-neutral: the oracle path only raises session counts.
+                session_events.push(session_activation_event(
+                    &wallet,
+                    entry.sessions,
+                    sessions_delta,
+                    0,
+                    entry.total_activated_ants,
+                    "signed_oracle",
+                ));
             }
         }
         if updated > 0 {
             self.eligible_miners =
                 compute_active_validator_set(&self.accounts, &self.bootstrap_validators);
+            self.pending_events.append(&mut session_events);
             self.pending_block_event = Some("Oracle: Session Snapshot".to_owned());
             self.pending_state_commit = true;
         }
@@ -739,6 +753,15 @@ impl NodeState {
             .fold(0_u64, |total, account| total.saturating_add(account.ants_balance));
         let mut supply_cap_logged = false;
 
+        // B1: immutable, mint-NEUTRAL on-chain session receipts. We record one
+        // structured `SessionActivation` event per account whose sessions rise
+        // or whose activation is credited, then seal them into the block
+        // alongside the existing account-state changes. These events never mint
+        // — the credit math below is unchanged and still bounded by the supply
+        // cap; the events only make each activation an explicit, immutable,
+        // independently-replayable on-chain record.
+        let mut session_events: Vec<ChainEvent> = Vec::new();
+
         for activated in activated_accounts {
             active_addresses.insert(activated.address.clone());
             let entry = self
@@ -753,11 +776,14 @@ impl NodeState {
                     asset_balances: HashMap::new(),
                 });
 
+            let mut sessions_delta = 0_u64;
             if activated.sessions > entry.sessions {
+                sessions_delta = activated.sessions - entry.sessions;
                 entry.sessions = activated.sessions;
                 metadata_changed = true;
             }
 
+            let mut credited_delta = 0_u64;
             if activated.ants_balance > entry.total_activated_ants {
                 let requested = activated
                     .ants_balance
@@ -781,35 +807,47 @@ impl NodeState {
                         );
                         supply_cap_logged = true;
                     }
-                    continue;
+                } else {
+                    entry.ants_balance = entry
+                        .ants_balance
+                        .checked_add(delta)
+                        .ok_or_else(|| anyhow!("account activation overflowed"))?;
+                    entry.activated_ants = entry
+                        .activated_ants
+                        .checked_add(delta)
+                        .ok_or_else(|| anyhow!("account activation remainder overflowed"))?;
+                    // Advance the credited high-water mark only by what was
+                    // actually minted. In the normal (uncapped) case this equals
+                    // `activated.ants_balance`; if the cap clamps the credit, a
+                    // later sync can mint the remainder only if cap room ever
+                    // reopens — never more than `MAX_SUPPLY_ANTS` in aggregate.
+                    entry.total_activated_ants = entry
+                        .total_activated_ants
+                        .checked_add(delta)
+                        .ok_or_else(|| anyhow!("account activation high-water overflowed"))?;
+                    current_supply_ants = current_supply_ants.saturating_add(delta);
+                    credited_ants = credited_ants
+                        .checked_add(delta)
+                        .ok_or_else(|| anyhow!("credited activation total overflowed"))?;
+                    self.pending_activated_supply_ants = self
+                        .pending_activated_supply_ants
+                        .checked_add(delta)
+                        .ok_or_else(|| anyhow!("pending activation total overflowed"))?;
+                    accounts_updated += 1;
+                    metadata_changed = true;
+                    credited_delta = delta;
                 }
-                entry.ants_balance = entry
-                    .ants_balance
-                    .checked_add(delta)
-                    .ok_or_else(|| anyhow!("account activation overflowed"))?;
-                entry.activated_ants = entry
-                    .activated_ants
-                    .checked_add(delta)
-                    .ok_or_else(|| anyhow!("account activation remainder overflowed"))?;
-                // Advance the credited high-water mark only by what was actually
-                // minted. In the normal (uncapped) case this equals
-                // `activated.ants_balance`; if the cap clamps the credit, a later
-                // sync can mint the remainder only if cap room ever reopens —
-                // never more than `MAX_SUPPLY_ANTS` in aggregate.
-                entry.total_activated_ants = entry
-                    .total_activated_ants
-                    .checked_add(delta)
-                    .ok_or_else(|| anyhow!("account activation high-water overflowed"))?;
-                current_supply_ants = current_supply_ants.saturating_add(delta);
-                credited_ants = credited_ants
-                    .checked_add(delta)
-                    .ok_or_else(|| anyhow!("credited activation total overflowed"))?;
-                self.pending_activated_supply_ants = self
-                    .pending_activated_supply_ants
-                    .checked_add(delta)
-                    .ok_or_else(|| anyhow!("pending activation total overflowed"))?;
-                accounts_updated += 1;
-                metadata_changed = true;
+            }
+
+            if sessions_delta > 0 || credited_delta > 0 {
+                session_events.push(session_activation_event(
+                    &activated.address,
+                    entry.sessions,
+                    sessions_delta,
+                    credited_delta,
+                    entry.total_activated_ants,
+                    "web2_sync",
+                ));
             }
         }
 
@@ -818,17 +856,35 @@ impl NodeState {
                 && entry.activated_ants > 0
                 && !active_addresses.contains(&entry.address)
             {
+                let removed = entry.activated_ants;
                 entry.ants_balance = entry
                     .ants_balance
-                    .checked_sub(entry.activated_ants)
+                    .checked_sub(removed)
                     .ok_or_else(|| anyhow!("retroactive activation clawback underflowed"))?;
                 removed_ants = removed_ants
-                    .checked_add(entry.activated_ants)
+                    .checked_add(removed)
                     .ok_or_else(|| anyhow!("removed activation total overflowed"))?;
                 entry.activated_ants = 0;
                 entry.total_activated_ants = 0;
                 metadata_changed = true;
+                // Record the clawback too, so the on-chain event log stays a
+                // faithful, immutable mirror of activation state transitions.
+                session_events.push(
+                    ChainEvent::new("SessionActivationClawback")
+                        .attr("address", &entry.address)
+                        .attr("sessions", entry.sessions)
+                        .attr("removed_ants", removed)
+                        .attr("eligible", false),
+                );
             }
+        }
+
+        // Seal the receipts into the next block (events are committed to the
+        // block hash). Done before the metadata-changed bookkeeping below so a
+        // block is produced whenever any receipt was emitted.
+        if !session_events.is_empty() {
+            self.pending_events.append(&mut session_events);
+            metadata_changed = true;
         }
 
         if metadata_changed {
@@ -2648,6 +2704,35 @@ fn collect_mining_accrual_from_blocks(blocks: &[Block], chain_id: &str) -> HashM
     counts
 }
 
+/// Build the immutable on-chain receipt for a session activation.
+///
+/// This is the B1 "session = on-chain coin record": every time the verified
+/// Web2/oracle feed raises a wallet's completed-session count or credits its
+/// activation, the chain seals a structured `SessionActivation` event into the
+/// block (events are committed to the v4 block hash, so the record is
+/// immutable). It is **mint-neutral** — it records the credit the activation
+/// path already applies under the 21,000,000 ANET cap; it never mints anything
+/// itself. `eligible` reflects the single source-of-truth spend gate
+/// (`is_session_eligible`): a wallet's coins exist on-chain immediately but
+/// stay unspendable until it has completed `MIN_SESSIONS_FOR_ANET` sessions.
+fn session_activation_event(
+    address: &str,
+    sessions: u64,
+    sessions_delta: u64,
+    credited_ants: u64,
+    total_activated_ants: u64,
+    source: &str,
+) -> ChainEvent {
+    ChainEvent::new("SessionActivation")
+        .attr("address", address)
+        .attr("sessions", sessions)
+        .attr("sessions_delta", sessions_delta)
+        .attr("credited_ants", credited_ants)
+        .attr("total_activated_ants", total_activated_ants)
+        .attr("eligible", crate::activation::is_session_eligible(sessions))
+        .attr("source", source)
+}
+
 fn bitcoin_merkle_root_for_serializable<T: Serialize>(value: &T) -> Result<String> {
     let json = serde_json::to_value(value)?;
     bitcoin_merkle_root_for_json_value(&json)
@@ -3185,7 +3270,7 @@ mod tests {
 
     use super::{
         build_dex_pool_audit, dex_pool_escrow_account, rebuild_account_nonces, replay_blocks,
-        sort_transactions_for_block,
+        session_activation_event, sort_transactions_for_block,
     };
     use crate::block::Block;
     use crate::dex::DexPool;
@@ -3245,6 +3330,56 @@ mod tests {
             state_root: String::new(),
             proof_root: String::new(),
         }
+    }
+
+    #[test]
+    fn session_activation_receipt_records_eligibility_and_is_mint_neutral() {
+        // Below the threshold: coins may exist on-chain but the receipt marks
+        // the wallet ineligible to spend.
+        let below = session_activation_event(
+            "ANETAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA",
+            999,
+            10,
+            4_882_812,
+            4_882_812,
+            "web2_sync",
+        );
+        assert_eq!(below.event_type, "SessionActivation");
+        assert_eq!(
+            below.attributes.get("eligible").map(String::as_str),
+            Some("false")
+        );
+        assert_eq!(
+            below.attributes.get("sessions").map(String::as_str),
+            Some("999")
+        );
+        assert_eq!(
+            below.attributes.get("credited_ants").map(String::as_str),
+            Some("4882812")
+        );
+        assert_eq!(
+            below.attributes.get("source").map(String::as_str),
+            Some("web2_sync")
+        );
+
+        // At the threshold: the same receipt shape now marks the wallet
+        // eligible — exactly the single source-of-truth spend gate.
+        let at = session_activation_event(
+            "ANETAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA",
+            crate::activation::MIN_SESSIONS_FOR_ANET,
+            1,
+            0,
+            4_882_812,
+            "signed_oracle",
+        );
+        assert_eq!(
+            at.attributes.get("eligible").map(String::as_str),
+            Some("true")
+        );
+        assert_eq!(
+            at.attributes.get("source").map(String::as_str),
+            Some("signed_oracle")
+        );
     }
 
     #[test]
