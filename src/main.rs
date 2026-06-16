@@ -58,6 +58,27 @@ struct Cli {
     /// With `--verify-peer`, run a single pass and exit instead of polling.
     #[arg(long)]
     verify_once: bool,
+
+    /// Decentralization: run as a persistent FOLLOWER node against the given
+    /// peer base URL (e.g. `https://explorer.a-network.net`). Performs
+    /// Bitcoin-style Initial Block Download, re-verifies every block with the
+    /// same rules the producer uses, and persists the verified chain to a
+    /// local embedded store. Needs no PostgreSQL and no genesis seed, so the
+    /// same binary runs on a server, a laptop, or a phone under Termux. A
+    /// follower only verifies and follows — it never produces blocks, so it
+    /// cannot fork or split the chain.
+    #[arg(long)]
+    follow_peer: Option<String>,
+
+    /// Local directory for the follower's verified chain replica. Defaults to
+    /// `ANET_FOLLOWER_STORE`, else `./anet-follower-store`.
+    #[arg(long)]
+    follower_store: Option<String>,
+
+    /// With `--follow-peer`, run a single sync pass and exit instead of
+    /// continuously following the tip.
+    #[arg(long)]
+    follow_once: bool,
 }
 
 #[tokio::main]
@@ -74,6 +95,26 @@ async fn main() -> Result<()> {
         let interval = Duration::from_secs(verify_interval_seconds());
         return sync::run_verifier(peer, cli.expect_chain_id.clone(), interval, cli.verify_once)
             .await;
+    }
+
+    // Decentralization: persistent follower node. Like the verifier, handled
+    // before node-mode so it needs no genesis/database — the same binary runs
+    // as a read-only replica on a server, laptop, or phone (Termux).
+    if let Some(peer) = cli.follow_peer.clone() {
+        let interval = Duration::from_secs(verify_interval_seconds());
+        let store_path = cli
+            .follower_store
+            .clone()
+            .or_else(|| std::env::var("ANET_FOLLOWER_STORE").ok())
+            .unwrap_or_else(|| "anet-follower-store".to_owned());
+        return sync::run_follower(
+            peer,
+            cli.expect_chain_id.clone(),
+            std::path::PathBuf::from(store_path),
+            interval,
+            cli.follow_once,
+        )
+        .await;
     }
 
     if !cli.init_genesis && !cli.start_node && !cli.bootstrap {

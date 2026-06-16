@@ -1,5 +1,46 @@
 # A Network Validator Deployment Guide
 
+## 0. Run a Follower Node (anyone, including phone via Termux)
+
+A **follower node** is the simplest way to participate: it performs Bitcoin-style
+Initial Block Download — syncing the chain from block 0, re-verifying every block
+with the same rules the producer uses, and storing the verified chain in a local
+embedded database. It needs **no PostgreSQL and no genesis seed**, so the same
+binary runs on a server, a laptop, or a phone under **Termux**.
+
+A follower **only verifies and follows** the one canonical chain — it never
+produces blocks, so it cannot fork or split the chain. Running more followers
+simply replicates the chain's data to more devices and makes it more
+independently verified. If the device goes offline the follower pauses and
+resumes from its last verified height when connectivity returns (like Bitcoin).
+
+```bash
+# Continuously follow the live chain into a local replica:
+anet-private-mainnet \
+  --follow-peer https://explorer.a-network.net \
+  --expect-chain-id anet-private-mainnet-1 \
+  --follower-store ~/.anet/follower
+
+# Single sync pass then exit (e.g. a cron job):
+anet-private-mainnet --follow-peer https://explorer.a-network.net \
+  --expect-chain-id anet-private-mainnet-1 \
+  --follower-store ~/.anet/follower --follow-once
+```
+
+The poll interval is `ANET_VERIFY_INTERVAL_SECONDS` (default 60). The store path
+may also be set with `ANET_FOLLOWER_STORE`. The follower resumes from its
+persisted tip on restart, so it never re-downloads history it already verified.
+
+**On a phone (Termux):** install a Rust toolchain in Termux, build the binary
+(`cargo build --release`), and run the same `--follow-peer` command. The verified
+chain is stored on the device. (Block production / peer-to-peer gossip is a later
+phase; this follower is the read-only replication + verification foundation.)
+
+> Eligibility note: anyone may run a *follower* to replicate and verify the
+> chain. Producing blocks is restricted to wallets that have completed the
+> session threshold (`MIN_SESSIONS_FOR_ANET`, 1,000) and is part of the future
+> multi-producer phase — not enabled by follower mode.
+
 ## 1. Prerequisites
 - Docker Engine 24+
 - Public HTTPS endpoint for RPC
