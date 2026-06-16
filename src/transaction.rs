@@ -359,7 +359,15 @@ fn canonical_proof_bytes(
     Ok(preimage.into_bytes())
 }
 
-pub fn verify_tpow_proof_submission(
+/// Stateless cryptographic verification of a TPoW proof, **without** the
+/// wall-clock freshness window. This is the portion of proof verification that
+/// is fully reproducible from block history alone: any third party can re-check
+/// a proof sealed in a past block and obtain the same result no matter how old
+/// the proof is. The block-derived mining ledger
+/// (`state::collect_mining_accrual_from_blocks`) relies on this; the live
+/// submission path wraps it with a freshness check in
+/// [`verify_tpow_proof_submission`].
+pub fn verify_tpow_proof_crypto(
     proof: &TPoWProofSubmission,
     expected_chain_id: &str,
 ) -> Result<String> {
@@ -386,15 +394,6 @@ pub fn verify_tpow_proof_submission(
         return Err(anyhow!(
             "proof difficulty must be between {MIN_TPOW_DIFFICULTY_BITS} and {MAX_TPOW_DIFFICULTY_BITS}"
         ));
-    }
-    let age_seconds = Utc::now()
-        .signed_duration_since(proof.timestamp)
-        .num_seconds();
-    if age_seconds > 600 {
-        return Err(anyhow!("proof timestamp is stale"));
-    }
-    if age_seconds < -60 {
-        return Err(anyhow!("proof timestamp is too far in the future"));
     }
 
     let normalized_proof_hash = proof.proof_hash.trim().to_ascii_lowercase();
@@ -441,6 +440,29 @@ pub fn verify_tpow_proof_submission(
         ));
     }
 
+    Ok(normalized_miner)
+}
+
+/// Full verification for a freshly-submitted proof: cryptographic validity
+/// (via [`verify_tpow_proof_crypto`]) plus a freshness window that rejects
+/// stale or future-dated timestamps. Used by the live `/mining/submit-proof`
+/// path so the mempool only ever buffers recent proofs. Historical
+/// re-verification from block history intentionally omits the freshness window,
+/// because sealed proofs are expected to be old.
+pub fn verify_tpow_proof_submission(
+    proof: &TPoWProofSubmission,
+    expected_chain_id: &str,
+) -> Result<String> {
+    let normalized_miner = verify_tpow_proof_crypto(proof, expected_chain_id)?;
+    let age_seconds = Utc::now()
+        .signed_duration_since(proof.timestamp)
+        .num_seconds();
+    if age_seconds > 600 {
+        return Err(anyhow!("proof timestamp is stale"));
+    }
+    if age_seconds < -60 {
+        return Err(anyhow!("proof timestamp is too far in the future"));
+    }
     Ok(normalized_miner)
 }
 
@@ -707,9 +729,9 @@ mod tests {
     use super::{
         canonical_action_signing_bytes, canonical_proof_bytes, canonical_signing_bytes,
         compute_pow_hash, derive_address_from_public_key, leading_zero_bits,
-        verify_signed_action_authorization_for_payload, verify_tpow_proof_submission,
-        SignedActionAuthorization, SignedTransactionRequest, TPoWProofSubmission,
-        MIN_TPOW_DIFFICULTY_BITS,
+        verify_signed_action_authorization_for_payload, verify_tpow_proof_crypto,
+        verify_tpow_proof_submission, SignedActionAuthorization, SignedTransactionRequest,
+        TPoWProofSubmission, MIN_TPOW_DIFFICULTY_BITS,
     };
     use chrono::Utc;
     use secp256k1::{Message, Secp256k1, SecretKey};
@@ -888,6 +910,139 @@ mod tests {
         assert!(error
             .to_string()
             .contains("proof difficulty must be between"));
+    }
+
+    fn proof_nonce_for_target_at(
+        miner: &str,
+        difficulty: u32,
+        timestamp: chrono::DateTime<Utc>,
+    ) -> (u64, String) {
+        for nonce in 1..1_000_000_u64 {
+            let proof_hash = compute_pow_hash(miner, timestamp, nonce);
+            let proof_bytes = hex::decode(&proof_hash).expect("proof hash hex");
+            if leading_zero_bits(&proof_bytes) >= difficulty {
+                return (nonce, proof_hash);
+            }
+        }
+        panic!("failed to find proof nonce for difficulty {difficulty}");
+    }
+
+    #[test]
+    fn crypto_verify_accepts_stale_proof_that_live_submission_rejects() {
+        // A proof's cryptographic validity is timeless: re-verifying it from
+        // block history (where every proof is necessarily old) must succeed
+        // even though the live submission path would reject the same proof for
+        // being outside the freshness window. This split is what makes the
+        // on-chain mining ledger reconstructable from history alone.
+        let private_key = "4f3edf983ac636a65a842ce7c78d9aa706d3b113bce036f7a4f6f7d6f7f6f7f6";
+        let secp = Secp256k1::new();
+        let secret_key =
+            SecretKey::from_slice(&hex::decode(private_key).expect("secret")).expect("secret key");
+        let miner = derive_address_from_public_key(&secp256k1::PublicKey::from_secret_key(
+            &secp,
+            &secret_key,
+        ));
+        let chain_id = "anet-private-mainnet-1";
+        let timestamp = Utc::now() - chrono::Duration::seconds(3_600);
+        let (nonce, proof_hash) =
+            proof_nonce_for_target_at(&miner, MIN_TPOW_DIFFICULTY_BITS, timestamp);
+        let signature = sign_tpow_proof(
+            &miner,
+            nonce,
+            timestamp,
+            chain_id,
+            &proof_hash,
+            MIN_TPOW_DIFFICULTY_BITS,
+            private_key,
+        );
+        let proof = TPoWProofSubmission {
+            miner: miner.clone(),
+            nonce,
+            timestamp,
+            chain_id: chain_id.to_owned(),
+            proof_hash,
+            difficulty: MIN_TPOW_DIFFICULTY_BITS,
+            signature,
+        };
+
+        let live = verify_tpow_proof_submission(&proof, chain_id)
+            .expect_err("stale proof must fail the live freshness window");
+        assert!(live.to_string().contains("stale"));
+
+        let crypto =
+            verify_tpow_proof_crypto(&proof, chain_id).expect("crypto verification must accept");
+        assert_eq!(crypto, miner);
+    }
+
+    #[test]
+    fn sealed_proof_reverifies_from_block_bytes_and_rejects_tampering() {
+        // Proves the trustless property of the on-chain mining ledger: a proof
+        // sealed into a block (exactly as `state::pending_proofs_for_block`
+        // serializes it) re-verifies from those bytes alone, while any
+        // tampering — or a legacy decorative proof with no signature — is
+        // rejected and therefore never counted toward mining accrual.
+        let private_key = "4f3edf983ac636a65a842ce7c78d9aa706d3b113bce036f7a4f6f7d6f7f6f7f6";
+        let secp = Secp256k1::new();
+        let secret_key =
+            SecretKey::from_slice(&hex::decode(private_key).expect("secret")).expect("secret key");
+        let miner = derive_address_from_public_key(&secp256k1::PublicKey::from_secret_key(
+            &secp,
+            &secret_key,
+        ));
+        let chain_id = "anet-private-mainnet-1";
+        let (nonce, timestamp, proof_hash) =
+            proof_nonce_for_target(&miner, MIN_TPOW_DIFFICULTY_BITS);
+        let signature = sign_tpow_proof(
+            &miner,
+            nonce,
+            timestamp,
+            chain_id,
+            &proof_hash,
+            MIN_TPOW_DIFFICULTY_BITS,
+            private_key,
+        );
+        let proof = TPoWProofSubmission {
+            miner: miner.clone(),
+            nonce,
+            timestamp,
+            chain_id: chain_id.to_owned(),
+            proof_hash: proof_hash.clone(),
+            difficulty: MIN_TPOW_DIFFICULTY_BITS,
+            signature,
+        };
+
+        // Seal exactly as the block builder does.
+        let mut sealed = serde_json::to_value(&proof).expect("serialize proof");
+        sealed.as_object_mut().expect("object").insert(
+            "submitted_at".to_owned(),
+            serde_json::Value::String(Utc::now().to_rfc3339()),
+        );
+
+        assert_eq!(
+            crate::state::verify_sealed_proof(&sealed, chain_id).as_deref(),
+            Some(miner.as_str())
+        );
+
+        // Tampered nonce breaks the proof-hash preimage binding.
+        let mut tampered = sealed.clone();
+        tampered
+            .as_object_mut()
+            .expect("object")
+            .insert("nonce".to_owned(), json!(nonce + 1));
+        assert!(crate::state::verify_sealed_proof(&tampered, chain_id).is_none());
+
+        // Wrong chain id is rejected.
+        assert!(crate::state::verify_sealed_proof(&sealed, "some-other-chain").is_none());
+
+        // A legacy decorative proof (pre-self-verifying format) has no
+        // signature and is ignored rather than counted.
+        let legacy = json!({
+            "miner": miner,
+            "proof_hash": proof_hash,
+            "difficulty": MIN_TPOW_DIFFICULTY_BITS,
+            "submitted_at": Utc::now().to_rfc3339(),
+        });
+        assert!(crate::state::verify_sealed_proof(&legacy, chain_id).is_none());
     }
 
     #[test]

@@ -20,7 +20,7 @@ use crate::{
     },
     events::ChainEvent,
     token::{Anrc20Token, Anrc20TokenView},
-    transaction::{canonical_json_string, Transaction},
+    transaction::{canonical_json_string, verify_tpow_proof_crypto, TPoWProofSubmission, Transaction},
 };
 
 pub const SYSTEM_FEE_RESERVE_ADDRESS: &str = "__tpow_fee_reserve__";
@@ -178,6 +178,9 @@ pub struct AccountView {
     pub ants_balance: u64,
     pub anet_balance: String,
     pub sessions: u64,
+    /// Block-derived count of accepted TPoW mining proofs by this wallet,
+    /// independently re-verified from chain history alone (no oracle/admin).
+    pub mined_proofs: u64,
     pub is_validator: bool,
 }
 
@@ -274,9 +277,11 @@ pub struct ValidatorHeartbeatState {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct PendingMiningProof {
-    pub miner: String,
-    pub proof_hash: String,
-    pub difficulty: u32,
+    /// The complete, self-verifying proof exactly as the miner submitted it.
+    /// Sealed verbatim into the block's `tpow_proofs` so any third party can
+    /// re-verify the work from chain history alone — no database, oracle, or
+    /// admin input required.
+    pub submission: TPoWProofSubmission,
     pub submitted_at: DateTime<Utc>,
 }
 
@@ -323,6 +328,14 @@ pub struct NodeState {
     /// startup from block memos (`bridge:evm:<hash>`) via
     /// `collect_bridge_funded_accounts`, so the exemption survives restarts.
     pub bridge_funded_accounts: HashSet<String>,
+    /// Block-derived ledger of accepted TPoW mining proofs per miner. Rebuilt
+    /// purely from block history (`collect_mining_accrual_from_blocks`) on
+    /// startup and incremented as each new block is sealed. Every counted proof
+    /// is independently re-verified from the sealed block bytes alone (no
+    /// database, oracle, or admin), so this is the chain's own trustless record
+    /// of mining work — the foundation for deriving issuance from on-chain
+    /// history rather than a trusted Web2 feed.
+    pub mined_proof_counts: HashMap<String, u64>,
 }
 
 impl NodeState {
@@ -367,6 +380,9 @@ impl NodeState {
         // Reconstruct the set of bridge-funded recipients so the
         // session-gate exemption for real (paid-for) ANET survives restarts.
         let bridge_funded_accounts = collect_bridge_funded_accounts(&blocks);
+        // Rebuild the trustless, block-derived TPoW mining ledger by
+        // re-verifying every proof sealed in block history. No DB/oracle input.
+        let mined_proof_counts = collect_mining_accrual_from_blocks(&blocks, &genesis.chain_id);
 
         Ok(Self {
             chain_id: genesis.chain_id,
@@ -394,6 +410,7 @@ impl NodeState {
             processed_evm_bridge_hashes,
             processed_evm_activity_hashes: HashSet::new(),
             bridge_funded_accounts,
+            mined_proof_counts,
         })
     }
 
@@ -651,13 +668,14 @@ impl NodeState {
         }
     }
 
-    pub fn record_mining_proof(
-        &mut self,
-        miner: String,
-        proof_hash: String,
-        difficulty: u32,
-    ) -> Result<()> {
-        let normalized_miner = miner.trim().to_uppercase();
+    /// Buffer a freshly-verified TPoW proof for inclusion in the next block.
+    ///
+    /// The caller MUST have already verified the proof (signature, difficulty
+    /// floor, chain id, freshness) via `verify_tpow_proof_submission`. The
+    /// complete submission is stored verbatim so it can be sealed into the
+    /// block unchanged and re-verified by anyone from chain history.
+    pub fn record_mining_proof(&mut self, submission: TPoWProofSubmission) -> Result<()> {
+        let normalized_miner = submission.miner.trim().to_uppercase();
         if !self
             .eligible_miners
             .iter()
@@ -670,9 +688,7 @@ impl NodeState {
         }
 
         self.pending_mining_proofs.push(PendingMiningProof {
-            miner: normalized_miner,
-            proof_hash: proof_hash.trim().to_ascii_lowercase(),
-            difficulty,
+            submission,
             submitted_at: Utc::now(),
         });
         Ok(())
@@ -684,12 +700,20 @@ impl NodeState {
             .iter()
             .filter(|proof| proof.submitted_at >= cutoff)
             .map(|proof| {
-                serde_json::json!({
-                "miner": proof.miner,
-                "proof_hash": proof.proof_hash,
-                "difficulty": proof.difficulty,
-                "submitted_at": proof.submitted_at.to_rfc3339(),
-                })
+                // Serialize the proof through its own `Serialize` impl so the
+                // sealed bytes round-trip exactly back into a
+                // `TPoWProofSubmission` during trustless re-verification. The
+                // extra `submitted_at` field is informational and ignored on
+                // re-parse.
+                let mut value = serde_json::to_value(&proof.submission)
+                    .unwrap_or_else(|_| serde_json::json!({}));
+                if let Some(object) = value.as_object_mut() {
+                    object.insert(
+                        "submitted_at".to_owned(),
+                        serde_json::Value::String(proof.submitted_at.to_rfc3339()),
+                    );
+                }
+                value
             })
             .collect()
     }
@@ -920,6 +944,7 @@ impl NodeState {
             ants_balance: account.ants_balance,
             anet_balance: format_anet_fixed(account.ants_balance),
             sessions: account.sessions,
+            mined_proofs: self.mined_proof_counts.get(address).copied().unwrap_or(0),
             is_validator: self.eligible_miners.iter().any(|miner| miner == address),
         })
     }
@@ -2397,7 +2422,7 @@ impl NodeState {
         let mut transactions = self.mempool.clone();
         sort_transactions_for_block(&mut transactions);
         let activated_supply_ants = self.pending_activated_supply_ants;
-        let block_event = self.pending_block_event.clone();
+        let pending_block_event = self.pending_block_event.clone();
         let mut events = self.pending_events.clone();
 
         for transaction in &transactions {
@@ -2415,6 +2440,19 @@ impl NodeState {
         let token_snapshot = self.token_registry.clone();
         let tpow_proofs = self.pending_proofs_for_block(300);
         let proof_root = bitcoin_merkle_root_for_json_value_slice(&tpow_proofs)?;
+        // Prefer an explicit pending event; otherwise, if this block seals
+        // mining proofs, label it so the sealed work is visible in the explorer
+        // and block history.
+        let block_event = pending_block_event.or_else(|| {
+            if tpow_proofs.is_empty() {
+                None
+            } else {
+                Some(format!(
+                    "Consensus: TPoW Proofs sealed ({})",
+                    tpow_proofs.len()
+                ))
+            }
+        });
 
         let mut block = Block::new(
             block_height,
@@ -2461,6 +2499,14 @@ impl NodeState {
             }
         }
         self.blocks.push(block.clone());
+        // Extend the block-derived mining ledger with the proofs just sealed,
+        // re-verifying each one so the live ledger is byte-identical to what a
+        // cold replay of this block would independently compute.
+        for proof_value in &block.tpow_proofs {
+            if let Some(miner) = verify_sealed_proof(proof_value, &self.chain_id) {
+                *self.mined_proof_counts.entry(miner).or_insert(0) += 1;
+            }
+        }
         self.mempool.clear();
         self.pending_activated_supply_ants = 0;
         self.pending_block_event = None;
@@ -2565,6 +2611,41 @@ fn collect_bridge_funded_accounts(blocks: &[Block]) -> HashSet<String> {
         }
     }
     funded
+}
+
+/// Re-verify a single proof sealed in a block's `tpow_proofs` array, returning
+/// the normalized miner address only if it is a cryptographically valid,
+/// self-verifying TPoW proof for this chain.
+///
+/// This is freshness-exempt on purpose: sealed proofs are historical, so the
+/// wall-clock window in `verify_tpow_proof_submission` must not apply. Proofs
+/// that fail to parse (e.g. legacy decorative proofs sealed before the
+/// self-verifying format, which carry no signature) or fail cryptographic
+/// verification yield `None` and are never counted.
+pub(crate) fn verify_sealed_proof(
+    proof_value: &serde_json::Value,
+    chain_id: &str,
+) -> Option<String> {
+    let submission: TPoWProofSubmission = serde_json::from_value(proof_value.clone()).ok()?;
+    verify_tpow_proof_crypto(&submission, chain_id).ok()
+}
+
+/// Rebuild the trustless, block-derived TPoW mining ledger from durable block
+/// history. Each block seals the full, self-verifying proofs in `tpow_proofs`;
+/// this re-verifies every one of them cryptographically and tallies the
+/// accepted count per miner. The result is a pure function of the chain's own
+/// history — no database, oracle, or admin input — so any node (or third-party
+/// auditor) computes exactly the same ledger from the same blocks.
+fn collect_mining_accrual_from_blocks(blocks: &[Block], chain_id: &str) -> HashMap<String, u64> {
+    let mut counts: HashMap<String, u64> = HashMap::new();
+    for block in blocks {
+        for proof_value in &block.tpow_proofs {
+            if let Some(miner) = verify_sealed_proof(proof_value, chain_id) {
+                *counts.entry(miner).or_insert(0) += 1;
+            }
+        }
+    }
+    counts
 }
 
 fn bitcoin_merkle_root_for_serializable<T: Serialize>(value: &T) -> Result<String> {

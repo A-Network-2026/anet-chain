@@ -597,6 +597,12 @@ struct TpowCapabilityResponse {
     max_difficulty_bits: u32,
     timestamp_max_age_seconds: u64,
     future_clock_skew_seconds: u64,
+    /// How accepted proofs are recorded on-chain. Full, self-verifying proofs
+    /// are sealed into each block's `tpow_proofs`, and every node rebuilds a
+    /// block-derived mining ledger by independently re-verifying them — no
+    /// database, oracle, or admin trust. Surfaced per-wallet as
+    /// `mined_proofs` on the account view.
+    on_chain_accrual: &'static str,
 }
 
 #[derive(Debug, Serialize)]
@@ -973,6 +979,7 @@ async fn get_network_capabilities(AxumState(context): AxumState<RpcContext>) -> 
             max_difficulty_bits: MAX_TPOW_DIFFICULTY_BITS,
             timestamp_max_age_seconds: 600,
             future_clock_skew_seconds: 60,
+            on_chain_accrual: "block_derived_self_verifying_proofs",
         },
         bitcoin: BitcoinCapabilityResponse {
             status: "bitcoin_primitives_available_for_protocol_upgrade",
@@ -1335,11 +1342,9 @@ async fn post_mining_proof(
     }
 
     let mut state = context.state.write().await;
-    if let Err(error) = state.record_mining_proof(
-        miner_wallet.clone(),
-        proof.proof_hash.clone(),
-        proof.difficulty,
-    ) {
+    let response_proof_hash = proof.proof_hash.clone();
+    let response_difficulty = proof.difficulty;
+    if let Err(error) = state.record_mining_proof(proof) {
         return (
             StatusCode::SERVICE_UNAVAILABLE,
             Json(ApiError {
@@ -1352,8 +1357,8 @@ async fn post_mining_proof(
     Json(MiningProofResponse {
         status: "ok",
         miner: miner_wallet,
-        proof_hash: proof.proof_hash,
-        difficulty: proof.difficulty,
+        proof_hash: response_proof_hash,
+        difficulty: response_difficulty,
     })
     .into_response()
 }
@@ -5297,11 +5302,12 @@ async fn explorer_api(AxumState(context): AxumState<RpcContext>) -> Html<String>
                 ants_balance: 0,
                 anet_balance: state::format_anet_fixed(0),
                 sessions: 0,
+                mined_proofs: 0,
                 is_validator: false,
             })
         })
         .unwrap_or_else(|| {
-            "{\n  \"address\": \"ANET...\",\n  \"ants_balance\": 0,\n  \"anet_balance\": \"0.00000000\",\n  \"sessions\": 0,\n  \"is_validator\": false\n}"
+            "{\n  \"address\": \"ANET...\",\n  \"ants_balance\": 0,\n  \"anet_balance\": \"0.00000000\",\n  \"sessions\": 0,\n  \"mined_proofs\": 0,\n  \"is_validator\": false\n}"
                 .to_owned()
         });
     let latest_validator_links = latest_block
