@@ -19,6 +19,7 @@ use crate::{
         DexRemoveLiquidityResult, DexSwapResult,
     },
     events::ChainEvent,
+    session_commit::{SessionInclusionProof, SessionTree},
     token::{Anrc20Token, Anrc20TokenView},
     transaction::{canonical_json_string, verify_tpow_proof_crypto, TPoWProofSubmission, Transaction},
 };
@@ -222,6 +223,18 @@ pub struct ActivationSyncResult {
     pub credited_ants: u64,
 }
 
+/// Read-only summary of the latest on-chain session-progress commitment.
+#[derive(Debug, Clone, Serialize)]
+pub struct SessionRootView {
+    /// Latest committed Merkle root (hex), or `None` before the first commit.
+    pub root: Option<String>,
+    /// Number of miners committed under the root, if a tree is in memory.
+    pub leaf_count: Option<usize>,
+    pub as_of: Option<DateTime<Utc>>,
+    /// Whether per-wallet inclusion proofs can currently be served.
+    pub proofs_available: bool,
+}
+
 #[derive(Debug, Clone, Serialize)]
 pub struct ValidatorHeartbeatView {
     pub wallet: String,
@@ -336,6 +349,18 @@ pub struct NodeState {
     /// of mining work — the foundation for deriving issuance from on-chain
     /// history rather than a trusted Web2 feed.
     pub mined_proof_counts: HashMap<String, u64>,
+    /// Latest in-memory session-progress commitment (a Merkle tree over EVERY
+    /// miner's completed-session count, including sub-threshold miners). The
+    /// root is sealed on-chain as a `SessionProgressRoot` event each time it
+    /// changes; this tree serves per-wallet inclusion proofs. Rebuilt on the
+    /// next Web2 sync after a restart (the on-chain roots persist regardless).
+    pub session_commitment: Option<SessionTree>,
+    /// The most recently committed session-progress root (hex). Used to avoid
+    /// re-sealing an identical root every sync. Restored from block history on
+    /// startup so a restart does not emit a duplicate commitment.
+    pub last_session_root: Option<String>,
+    /// When the in-memory `session_commitment` was last built.
+    pub session_committed_at: Option<DateTime<Utc>>,
 }
 
 impl NodeState {
@@ -383,6 +408,10 @@ impl NodeState {
         // Rebuild the trustless, block-derived TPoW mining ledger by
         // re-verifying every proof sealed in block history. No DB/oracle input.
         let mined_proof_counts = collect_mining_accrual_from_blocks(&blocks, &genesis.chain_id);
+        // Restore the last sealed session-progress root so a restart does not
+        // re-emit an identical commitment before the next sync rebuilds the
+        // in-memory tree.
+        let last_session_root = collect_last_session_root(&blocks);
 
         Ok(Self {
             chain_id: genesis.chain_id,
@@ -411,6 +440,9 @@ impl NodeState {
             processed_evm_activity_hashes: HashSet::new(),
             bridge_funded_accounts,
             mined_proof_counts,
+            session_commitment: None,
+            last_session_root,
+            session_committed_at: None,
         })
     }
 
@@ -509,6 +541,75 @@ impl NodeState {
             self.pending_state_commit = true;
         }
         updated
+    }
+
+    /// Commit a Merkle root over EVERY miner's completed-session count to the
+    /// chain. This is the "both" model: the single root is sealed on-chain (so
+    /// even sub-threshold miners' session progress is committed and tamper-
+    /// evident, while every node stores just one hash), and the in-memory tree
+    /// serves per-wallet inclusion proofs (`/sessions/proof/:wallet`).
+    ///
+    /// Strictly mint-neutral and balance-neutral: it records a commitment to
+    /// session data; it never credits, mints, or changes any balance. Spend
+    /// eligibility is still governed solely by `MIN_SESSIONS_FOR_ANET`.
+    ///
+    /// Returns the new root hex when the commitment changed (and was sealed for
+    /// the next block), or `None` when the root is unchanged (no-op, no block).
+    pub fn commit_session_progress(
+        &mut self,
+        entries: Vec<(String, u64)>,
+        as_of: DateTime<Utc>,
+    ) -> Option<String> {
+        let tree = SessionTree::build(&entries);
+        let root = tree.root();
+        let leaf_count = tree.leaf_count();
+
+        // Always refresh the in-memory tree so proofs reflect the latest data,
+        // even when the root is unchanged.
+        self.session_commitment = Some(tree);
+        self.session_committed_at = Some(as_of);
+
+        if self.last_session_root.as_deref() == Some(root.as_str()) {
+            return None;
+        }
+
+        self.pending_events.push(
+            ChainEvent::new("SessionProgressRoot")
+                .attr("root", &root)
+                .attr("leaf_count", leaf_count as u64)
+                .attr("as_of", as_of.to_rfc3339()),
+        );
+        if self.pending_block_event.is_none() {
+            self.pending_block_event = Some(format!(
+                "Sessions: Progress Commitment ({leaf_count} miners)"
+            ));
+        }
+        self.pending_state_commit = true;
+        self.last_session_root = Some(root.clone());
+        Some(root)
+    }
+
+    /// Inclusion proof that a wallet's committed session count is sealed under
+    /// the latest on-chain session-progress root. `None` if no commitment has
+    /// been built yet (e.g. immediately after restart, before the next sync) or
+    /// the wallet has no committed sessions.
+    pub fn session_inclusion_proof(&self, wallet: &str) -> Option<SessionInclusionProof> {
+        self.session_commitment
+            .as_ref()
+            .and_then(|tree| tree.inclusion_proof(wallet))
+    }
+
+    /// Summary of the current session-progress commitment for `/sessions/root`.
+    pub fn session_root_view(&self) -> SessionRootView {
+        SessionRootView {
+            root: self.last_session_root.clone(),
+            leaf_count: self
+                .session_commitment
+                .as_ref()
+                .map(|tree| tree.leaf_count()),
+            as_of: self.session_committed_at,
+            proofs_available: self.session_commitment.is_some(),
+        }
     }
 
     /// Seed bootstrap validators (Satoshi-mode).
@@ -2702,6 +2803,22 @@ fn collect_mining_accrual_from_blocks(blocks: &[Block], chain_id: &str) -> HashM
         }
     }
     counts
+}
+
+/// Recover the most recently sealed session-progress root from block history,
+/// so a restarted node does not re-emit an identical commitment before its next
+/// sync. Scans blocks newest-first for the latest `SessionProgressRoot` event.
+fn collect_last_session_root(blocks: &[Block]) -> Option<String> {
+    for block in blocks.iter().rev() {
+        for event in block.events.iter().rev() {
+            if event.event_type == "SessionProgressRoot" {
+                if let Some(root) = event.attributes.get("root") {
+                    return Some(root.clone());
+                }
+            }
+        }
+    }
+    None
 }
 
 /// Build the immutable on-chain receipt for a session activation.

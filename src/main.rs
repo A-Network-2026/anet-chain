@@ -8,6 +8,7 @@ mod dex;
 mod events;
 mod oracle;
 mod rpc;
+mod session_commit;
 mod state;
 mod sync;
 mod token;
@@ -16,6 +17,7 @@ mod transaction;
 use std::{net::SocketAddr, path::Path, path::PathBuf, sync::Arc};
 
 use anyhow::{Context, Result};
+use chrono::Utc;
 use clap::{CommandFactory, Parser};
 use tokio::sync::RwLock;
 use tokio::time::{self, Duration};
@@ -270,6 +272,32 @@ async fn main() -> Result<()> {
                             tracing::warn!(?error, "failed to load PostgreSQL sync data");
                         }
                     }
+
+                    // On-chain session-progress commitment ("both" model): seal
+                    // a Merkle root over EVERY miner's completed-session count
+                    // — including sub-threshold miners — so the full mining
+                    // ledger is committed on-chain and independently provable.
+                    // Loaded outside the state lock; mint-neutral; non-fatal on
+                    // error so it can never disrupt the core activation sync.
+                    match load_session_progress_data().await {
+                        Ok(session_entries) => {
+                            let mut state = sync_state.write().await;
+                            if let Some(root) =
+                                state.commit_session_progress(session_entries, Utc::now())
+                            {
+                                tracing::info!(
+                                    root = %root,
+                                    "sealed on-chain session-progress commitment"
+                                );
+                            }
+                        }
+                        Err(error) => {
+                            tracing::warn!(
+                                ?error,
+                                "failed to load session progress for on-chain commitment"
+                            );
+                        }
+                    }
                 }
             });
         }
@@ -416,6 +444,14 @@ async fn load_postgres_sync_data() -> Result<(Vec<activation::GenesisAccount>, V
         .collect();
     let validators = db::load_eligible_validators(&client).await?;
     Ok((activated_accounts, validators))
+}
+
+/// Load every miner's `(wallet, completed_sessions)` for the on-chain
+/// session-progress commitment. Lightweight (two columns) and independent of
+/// the activation sync, so a failure here never blocks core crediting.
+async fn load_session_progress_data() -> Result<Vec<(String, u64)>> {
+    let client = db::connect().await?;
+    db::load_all_session_progress(&client).await
 }
 
 fn sync_interval_seconds() -> Result<Option<u64>> {

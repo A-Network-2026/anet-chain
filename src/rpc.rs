@@ -650,6 +650,11 @@ struct ConsensusIssuanceRules {
     /// is replayable from blocks. Spendability still requires the eligibility
     /// threshold below.
     session_activation_record: &'static str,
+    /// How EVERY miner's session progress (including sub-threshold miners) is
+    /// committed on-chain: a Merkle root over all miners' completed-session
+    /// counts, sealed per sync as a `SessionProgressRoot` event, with per-wallet
+    /// inclusion proofs served at `/sessions/proof/:wallet`. Mint-neutral.
+    session_progress_commitment: &'static str,
 }
 
 /// Validator eligibility rules. Eligibility is a deterministic function of
@@ -866,6 +871,8 @@ pub async fn run_server(state: SharedState, bind_addr: SocketAddr) -> Result<()>
         .route("/network/capabilities", get(get_network_capabilities))
         .route("/network/consensus", get(get_network_consensus))
         .route("/network/discovery", get(get_network_discovery))
+        .route("/sessions/root", get(get_session_root))
+        .route("/sessions/proof/:wallet", get(get_session_proof))
         .route("/validators/heartbeats", get(get_validator_heartbeats))
         .route("/validators/heartbeat", post(post_validator_heartbeat))
         .route("/validators", get(get_validators))
@@ -1134,6 +1141,7 @@ async fn get_network_consensus(AxumState(context): AxumState<RpcContext>) -> imp
             ],
             admin_mint_path: "none_removed",
             session_activation_record: "immutable_on_chain_session_receipts_mint_neutral",
+            session_progress_commitment: "merkle_root_of_all_miner_sessions_per_sync_with_inclusion_proofs",
         },
         eligibility: ConsensusEligibilityRules {
             rule: "sessions >= MIN_SESSIONS_FOR_ANET",
@@ -1191,6 +1199,43 @@ async fn get_network_discovery(AxumState(context): AxumState<RpcContext>) -> imp
         eligible_validators: state.eligible_miners.clone(),
         active_validator_heartbeats: state.validator_heartbeat_views(120),
     })
+}
+
+async fn get_session_root(AxumState(context): AxumState<RpcContext>) -> impl IntoResponse {
+    let state = context.state.read().await;
+    Json(state.session_root_view())
+}
+
+async fn get_session_proof(
+    AxumState(context): AxumState<RpcContext>,
+    Path(wallet): Path<String>,
+) -> impl IntoResponse {
+    let state = context.state.read().await;
+    match state.session_inclusion_proof(&wallet) {
+        Some(proof) => {
+            // Defensive: the node self-verifies the proof it computed before
+            // serving it, so a serving bug can never hand out a proof that does
+            // not reconstruct the published root.
+            if crate::session_commit::verify_inclusion(&proof) {
+                Json(proof).into_response()
+            } else {
+                (
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    Json(ApiError {
+                        error: "internal session proof failed self-verification".to_owned(),
+                    }),
+                )
+                    .into_response()
+            }
+        }
+        None => (
+            StatusCode::NOT_FOUND,
+            Json(ApiError {
+                error: "wallet has no committed session progress yet".to_owned(),
+            }),
+        )
+            .into_response(),
+    }
 }
 
 async fn get_validator_heartbeats(AxumState(context): AxumState<RpcContext>) -> impl IntoResponse {

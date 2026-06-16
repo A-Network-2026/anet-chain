@@ -339,6 +339,43 @@ pub async fn load_eligible_validators(client: &Client) -> Result<Vec<String>> {
         .collect())
 }
 
+/// Load **every** miner's wallet and cumulative completed-session count for the
+/// on-chain session-progress commitment — including miners below the
+/// 1,000-session spend threshold. Returns only the two columns the Merkle
+/// commitment needs (wallet + sessions), not balances, so the read stays light
+/// even across the full user base. Wallets with zero completed sessions are
+/// excluded (nothing to commit yet).
+pub async fn load_all_session_progress(client: &Client) -> Result<Vec<(String, u64)>> {
+    let capabilities = ledger_capabilities(client).await?;
+    let query = build_ledger_query(
+        &capabilities,
+        r#"
+        SELECT
+            wallet_address,
+            effective_sessions AS sessions
+        FROM ledger
+        WHERE wallet_address IS NOT NULL
+          AND is_deleted = false
+          AND effective_sessions >= 1::bigint
+        ORDER BY wallet_address ASC
+        "#,
+    );
+
+    let rows = client
+        .query(&query, &[])
+        .await
+        .context("failed to load session progress for on-chain commitment")?;
+
+    Ok(rows
+        .into_iter()
+        .map(|row| {
+            let wallet = row.get::<_, String>(0);
+            let sessions = row.get::<_, i64>(1).max(0) as u64;
+            (wallet, sessions)
+        })
+        .collect())
+}
+
 pub async fn load_web2_account(client: &Client, address: &str) -> Result<Option<Web2AccountRow>> {
     let capabilities = ledger_capabilities(client).await?;
     let query = build_ledger_query(
