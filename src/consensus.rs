@@ -38,9 +38,24 @@ pub async fn run_consensus(state: SharedState, epoch_seconds: u64) -> Result<()>
         {
             let mut state = state.write().await;
             if state.has_pending_block_work() && !state.has_block_in_epoch(current_epoch_start) {
-                state
+                // A failed block must NEVER permanently kill block production.
+                // The most likely failure is a lost race for the shared
+                // database tip (another node advanced it first): see
+                // `db::store_block_and_update_tip`, whose atomic
+                // compare-and-swap guarantees no two writers can fork the
+                // chain. `create_block` returns before mutating any in-memory
+                // state on that path, so the node's state is intact and the
+                // next cycle simply retries. Log and continue instead of
+                // exiting the loop (the previous behaviour froze the node).
+                if let Err(error) = state
                     .create_block(current_epoch_start, current_epoch_end)
-                    .await?;
+                    .await
+                {
+                    tracing::warn!(
+                        ?error,
+                        "block production skipped this cycle; durable chain is unaffected, will retry"
+                    );
+                }
             }
         }
 

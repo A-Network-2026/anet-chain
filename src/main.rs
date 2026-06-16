@@ -228,9 +228,11 @@ async fn main() -> Result<()> {
 
         if let Some(sync_interval_seconds) = sync_interval_seconds()? {
             let sync_state = shared_state.clone();
+            let session_commit_interval = session_commit_interval_seconds();
             tokio::spawn(async move {
                 let mut interval = time::interval(Duration::from_secs(sync_interval_seconds));
                 interval.tick().await;
+                let mut last_session_commit: Option<std::time::Instant> = None;
                 loop {
                     interval.tick().await;
                     let bootstrap = parse_bootstrap_validators();
@@ -277,25 +279,35 @@ async fn main() -> Result<()> {
                     // a Merkle root over EVERY miner's completed-session count
                     // — including sub-threshold miners — so the full mining
                     // ledger is committed on-chain and independently provable.
-                    // Loaded outside the state lock; mint-neutral; non-fatal on
-                    // error so it can never disrupt the core activation sync.
-                    match load_session_progress_data().await {
-                        Ok(session_entries) => {
-                            let mut state = sync_state.write().await;
-                            if let Some(root) =
-                                state.commit_session_progress(session_entries, Utc::now())
-                            {
-                                tracing::info!(
-                                    root = %root,
-                                    "sealed on-chain session-progress commitment"
+                    // Throttled to its own (slower) cadence so it does not force
+                    // a new block every sync tick: 6-hour sessions make a few
+                    // minutes of commitment latency irrelevant, and this keeps
+                    // block production lean (important for lightweight/mobile
+                    // followers). Loaded outside the state lock; mint-neutral;
+                    // non-fatal on error so it can never disrupt activation sync.
+                    let due = last_session_commit
+                        .map(|at| at.elapsed() >= Duration::from_secs(session_commit_interval))
+                        .unwrap_or(true);
+                    if due {
+                        last_session_commit = Some(std::time::Instant::now());
+                        match load_session_progress_data().await {
+                            Ok(session_entries) => {
+                                let mut state = sync_state.write().await;
+                                if let Some(root) =
+                                    state.commit_session_progress(session_entries, Utc::now())
+                                {
+                                    tracing::info!(
+                                        root = %root,
+                                        "sealed on-chain session-progress commitment"
+                                    );
+                                }
+                            }
+                            Err(error) => {
+                                tracing::warn!(
+                                    ?error,
+                                    "failed to load session progress for on-chain commitment"
                                 );
                             }
-                        }
-                        Err(error) => {
-                            tracing::warn!(
-                                ?error,
-                                "failed to load session progress for on-chain commitment"
-                            );
                         }
                     }
                 }
@@ -467,6 +479,20 @@ fn sync_interval_seconds() -> Result<Option<u64>> {
         return Ok(None);
     }
     Ok(Some(seconds))
+}
+
+/// Minimum seconds between on-chain session-progress commitments. Defaults to
+/// 300 (5 minutes): completed-session counts grow continuously, so committing
+/// every Web2 sync (~60s) would force a fresh block every minute. With 6-hour
+/// sessions, a few minutes of commitment latency is irrelevant, and the slower
+/// cadence keeps block production lean for lightweight/mobile followers. Env
+/// `ANET_SESSION_COMMIT_SECONDS`; clamped to at least 60s.
+fn session_commit_interval_seconds() -> u64 {
+    std::env::var("ANET_SESSION_COMMIT_SECONDS")
+        .ok()
+        .and_then(|raw| raw.trim().parse::<u64>().ok())
+        .unwrap_or(300)
+        .max(60)
 }
 
 fn resolve_path(path: Option<PathBuf>, env_key: &str, default: &str) -> PathBuf {
