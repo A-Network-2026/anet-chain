@@ -23,7 +23,7 @@ services:
       - key: ANET_EXPLORER_DASHBOARD_CACHE_MS
         value: 30000
       - key: ANET_EXPLORER_DASHBOARD_SOFT_TIMEOUT_MS
-        value: 1500
+        value: 8000
       - key: ANET_EXPLORER_DASHBOARD_BACKOFF_MS
         value: 10000
       - key: ANET_EXPLORER_ROOM_BOT_GUARD
@@ -76,7 +76,7 @@ services:
       - key: ANET_EXPLORER_DASHBOARD_CACHE_MS
         value: 30000
       - key: ANET_EXPLORER_DASHBOARD_SOFT_TIMEOUT_MS
-        value: 1500
+        value: 8000
       - key: ANET_EXPLORER_DASHBOARD_BACKOFF_MS
         value: 10000
       - key: ANET_EXPLORER_ROOM_BOT_GUARD

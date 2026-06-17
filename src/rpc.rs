@@ -6344,12 +6344,19 @@ fn explorer_dashboard_db_timeout() -> Duration {
 }
 
 fn explorer_dashboard_soft_timeout() -> Duration {
+    // The dashboard metrics aggregation is intrinsically multi-second (full
+    // user base + mining_sessions). The generic 1.5s read timeout was sized for
+    // light list queries and is far below this query's real cost, so it fired
+    // on every cache miss and produced the "metrics skipped after soft timeout"
+    // flood while never letting the 30s cache warm. Default the soft timeout to
+    // the dashboard DB timeout (>=8s) so a cache-miss request can actually
+    // complete and refresh the cache; subsequent reads are served instantly.
     std::env::var("ANET_EXPLORER_DASHBOARD_SOFT_TIMEOUT_MS")
         .ok()
         .and_then(|value| value.trim().parse::<u64>().ok())
         .filter(|value| *value > 0)
         .map(Duration::from_millis)
-        .unwrap_or_else(explorer_db_timeout)
+        .unwrap_or_else(explorer_dashboard_db_timeout)
 }
 
 fn explorer_dashboard_backoff_duration() -> Duration {
