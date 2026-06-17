@@ -3262,7 +3262,23 @@ fn reconcile_replay_sender_balances(
 }
 
 fn allows_replay_sender_topup(transaction: &Transaction) -> bool {
-    canonical_bridge_credit_hash(transaction).is_some()
+    // Legacy-unsigned transactions predate on-chain sender balances: the
+    // pre-signed-payload bootstrap era (early integration-test transfers),
+    // bridge-treasury credits, and Pi settlements. Their senders were funded by
+    // the Web2 ledger rather than by a prior on-chain credit, so reconciling
+    // replay must reconstruct that funding instead of refusing to load the
+    // chain. Signed transactions, by contrast, were only ever accepted by the
+    // live node after a sufficient-balance check, so a signed debit that
+    // exceeds the replayed balance signals a genuinely corrupt block and must
+    // still error (see `replay_rejects_insufficient_balance_for_user_transaction`).
+    //
+    // This cannot mint money for new activity: `queue_transaction` requires a
+    // signature, and `Block::validate_structure` (run in
+    // `validate_block_sequence`, before replay) rejects any unauthorized
+    // unsigned transaction in a v4 block. Only immutable historical blocks and
+    // already-validated system transactions can reach here unsigned.
+    transaction.is_legacy_unsigned()
+        || canonical_bridge_credit_hash(transaction).is_some()
         || is_canonical_pi_settlement_transaction(transaction)
 }
 
@@ -3926,6 +3942,38 @@ mod tests {
         assert!(error
             .to_string()
             .contains("without sufficient replay balance"));
+    }
+
+    #[test]
+    fn replay_allows_legacy_unsigned_bootstrap_transfer_topup() {
+        // Reproduces the production startup failure "stored block 1 contains
+        // transaction from ANETE53B... without sufficient replay balance".
+        // Early bootstrap blocks contain legacy-unsigned transfers (empty
+        // signature + tx_hash, e.g. a "live integration test") from senders
+        // that had no prior on-chain balance. Replay must reconstruct that
+        // funding rather than refuse to load the immutable historical chain.
+        let sender = "ANETE53B24FD164529753D5B2CEA1251D616C923";
+        let recipient = "ANETA2BF52F6B2D171B6CEEA2AF5810809FDA3FD";
+        let legacy_transfer = Transaction {
+            tx_type: "transfer".to_owned(),
+            from: sender.to_owned(),
+            to: recipient.to_owned(),
+            amount_ants: 1_000,
+            fee_ants: crate::transaction::MIN_FEE_ANTS,
+            nonce: 0,
+            memo: "live integration test".to_owned(),
+            timestamp: Utc.timestamp_opt(1, 0).single().expect("timestamp"),
+            chain_id: "anet-mainnet".to_owned(),
+            payload: Value::Object(serde_json::Map::new()),
+            signature: String::new(),
+            tx_hash: String::new(),
+        };
+        assert!(legacy_transfer.is_legacy_unsigned());
+
+        let mut accounts: HashMap<String, AccountState> = HashMap::new();
+        let block = historical_block(0, "GENESIS", vec![legacy_transfer]);
+        replay_blocks(&mut accounts, &[block])
+            .expect("legacy-unsigned bootstrap transfers must replay via sender topup");
     }
 
     #[test]
