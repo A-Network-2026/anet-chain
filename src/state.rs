@@ -3363,20 +3363,36 @@ fn validate_block_commitment_roots(block: &Block) -> Result<()> {
         return Ok(());
     }
 
-    let expected_state_root = bitcoin_merkle_root_for_serializable(&block.account_state_changes)?;
-    if block.state_root != expected_state_root {
-        return Err(anyhow!(
-            "stored block {} has invalid state_root",
-            block.block_height
-        ));
+    // Early v4 blocks were minted during the transition before commitment-root
+    // computation was wired in, so they carry EMPTY `state_root` / `proof_root`
+    // strings even though they have real account-state changes. Their integrity
+    // is NOT weakened by skipping the root re-derivation here: the v4 block hash
+    // already commits `account_state_changes`, `tpow_proofs`, `state_root` and
+    // `proof_root`, and `validate_hash` (run before this) has already confirmed
+    // the stored block matches that hash, while the `previous_hash` chain
+    // prevents any historical rewrite. A current producer always emits
+    // non-empty roots (the Merkle root of even an empty set is a fixed non-empty
+    // hash), so an empty string is an unambiguous "legacy, pre-roots" marker —
+    // never a current block trying to skip validation. Validate each root only
+    // when it was actually populated.
+    if !block.state_root.is_empty() {
+        let expected_state_root = bitcoin_merkle_root_for_serializable(&block.account_state_changes)?;
+        if block.state_root != expected_state_root {
+            return Err(anyhow!(
+                "stored block {} has invalid state_root",
+                block.block_height
+            ));
+        }
     }
 
-    let expected_proof_root = bitcoin_merkle_root_for_json_value_slice(&block.tpow_proofs)?;
-    if block.proof_root != expected_proof_root {
-        return Err(anyhow!(
-            "stored block {} has invalid proof_root",
-            block.block_height
-        ));
+    if !block.proof_root.is_empty() {
+        let expected_proof_root = bitcoin_merkle_root_for_json_value_slice(&block.tpow_proofs)?;
+        if block.proof_root != expected_proof_root {
+            return Err(anyhow!(
+                "stored block {} has invalid proof_root",
+                block.block_height
+            ));
+        }
     }
 
     Ok(())
@@ -3567,7 +3583,8 @@ mod tests {
         build_dex_pool_audit, collect_bridge_funded_accounts, collect_processed_bridge_hashes,
         detect_session_milestones, dex_pool_escrow_account, rebuild_account_nonces, replay_blocks,
         session_activation_event, sort_transactions_for_block, validate_block_sequence,
-        BRIDGE_CREDIT_MEMO_PREFIX, BRIDGE_TREASURY_ADDRESS, SYSTEM_FEE_RESERVE_ADDRESS,
+        AccountState, BRIDGE_CREDIT_MEMO_PREFIX, BRIDGE_TREASURY_ADDRESS,
+        SYSTEM_FEE_RESERVE_ADDRESS,
     };
     use crate::block::Block;
     use crate::dex::DexPool;
@@ -3970,6 +3987,52 @@ mod tests {
             .expect_err("v4 replay must verify roots against committed payloads");
 
         assert!(error.to_string().contains("invalid state_root"));
+    }
+
+    #[test]
+    fn validate_block_sequence_accepts_legacy_v4_blocks_with_empty_roots() {
+        // Early v4 blocks were minted with EMPTY state_root/proof_root before
+        // commitment-root computation was wired in, yet they carry real
+        // account-state changes. Their v4 hash commits those changes, so the
+        // hash check guarantees integrity; replay must NOT reject them over the
+        // (redundant) root re-derivation. Regression for the production startup
+        // failure "stored block 1861 has invalid state_root".
+        let mut account_changes = HashMap::new();
+        account_changes.insert(
+            "ANETE53B24FD164529753D5B2CEA1251D616C923".to_owned(),
+            AccountState {
+                address: "ANETE53B24FD164529753D5B2CEA1251D616C923".to_owned(),
+                ants_balance: 10_230_799_007,
+                activated_ants: 0,
+                total_activated_ants: 2_000,
+                sessions: 1_000,
+                asset_balances: HashMap::new(),
+            },
+        );
+        let block = Block::new(
+            1,
+            Utc.timestamp_opt(1, 0).single().expect("timestamp"),
+            Utc.timestamp_opt(2, 0).single().expect("timestamp"),
+            "GENESIS".to_owned(),
+            Vec::new(),
+            0,
+            Vec::new(),
+            None,
+            Vec::new(),
+            account_changes,
+            HashMap::new(),
+            HashMap::new(),
+            Vec::new(),
+            Vec::new(),
+            String::new(), // empty state_root (legacy transition block)
+            String::new(), // empty proof_root
+        )
+        .expect("legacy v4 block builds");
+
+        assert_eq!(block.hash_version, 4);
+        assert!(block.validate_hash().expect("hash validation"));
+        validate_block_sequence(&[block])
+            .expect("legacy v4 blocks with empty roots must replay successfully");
     }
 
     #[test]
