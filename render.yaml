@@ -21,7 +21,7 @@ services:
       - key: ANET_WEB2_SYNC_SECONDS
         value: 60
       - key: ANET_EXPLORER_DASHBOARD_CACHE_MS
-        value: 5000
+        value: 30000
       - key: ANET_EXPLORER_DASHBOARD_SOFT_TIMEOUT_MS
         value: 1500
       - key: ANET_EXPLORER_DASHBOARD_BACKOFF_MS
@@ -74,7 +74,7 @@ services:
       - key: ANET_WEB2_SYNC_SECONDS
         value: 60
       - key: ANET_EXPLORER_DASHBOARD_CACHE_MS
-        value: 5000
+        value: 30000
       - key: ANET_EXPLORER_DASHBOARD_SOFT_TIMEOUT_MS
         value: 1500
       - key: ANET_EXPLORER_DASHBOARD_BACKOFF_MS

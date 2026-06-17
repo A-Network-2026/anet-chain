@@ -6736,12 +6736,18 @@ fn explorer_community_snapshot_cache() -> &'static RwLock<Option<CachedExplorerC
 }
 
 fn dashboard_metrics_cache_ttl() -> Duration {
+    // The investor/dashboard metrics query aggregates across the full user base
+    // and mining_sessions table, so it is intrinsically heavy (multiple seconds)
+    // and grows with the network. A short TTL makes refreshes overlap the query
+    // itself, guaranteeing churn. Default to 30 s — dashboard counters change on
+    // the order of minutes, so this is imperceptible to users while drastically
+    // cutting PostgreSQL load. Override with `ANET_EXPLORER_DASHBOARD_CACHE_MS`.
     std::env::var("ANET_EXPLORER_DASHBOARD_CACHE_MS")
         .ok()
         .and_then(|value| value.trim().parse::<u64>().ok())
         .filter(|value| *value > 0)
         .map(Duration::from_millis)
-        .unwrap_or_else(|| Duration::from_secs(5))
+        .unwrap_or_else(|| Duration::from_secs(30))
 }
 
 fn detail_query_cache_ttl() -> Duration {

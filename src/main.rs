@@ -226,92 +226,110 @@ async fn main() -> Result<()> {
             tracing::warn!("consensus loop disabled by ANET_ENABLE_CONSENSUS=false");
         }
 
-        if let Some(sync_interval_seconds) = sync_interval_seconds()? {
-            let sync_state = shared_state.clone();
-            let session_commit_interval = session_commit_interval_seconds();
-            tokio::spawn(async move {
-                let mut interval = time::interval(Duration::from_secs(sync_interval_seconds));
-                interval.tick().await;
-                let mut last_session_commit: Option<std::time::Instant> = None;
-                loop {
+        // The Web2 activation sync + on-chain session-progress commitment only
+        // produce *pending* state that the consensus loop seals into blocks.
+        // A node that is not the active producer (consensus disabled) can never
+        // seal them, so running this loop there is pure wasted work — and on a
+        // shared PostgreSQL it doubles the load of the heavy activation/metrics
+        // queries, starving the producer's own reads (the dashboard soft-
+        // timeouts). Gate the loop on consensus so only the sole producer
+        // queries Web2; a standby node should run as a read-only follower
+        // (`--follow-peer`) instead.
+        if consensus_enabled() {
+            if let Some(sync_interval_seconds) = sync_interval_seconds()? {
+                let sync_state = shared_state.clone();
+                let session_commit_interval = session_commit_interval_seconds();
+                tokio::spawn(async move {
+                    let mut interval = time::interval(Duration::from_secs(sync_interval_seconds));
                     interval.tick().await;
-                    let bootstrap = parse_bootstrap_validators();
-                    match load_postgres_sync_data().await {
-                        Ok((activated_accounts, validators)) => {
-                            let mut state = sync_state.write().await;
-                            match state.sync_activated_accounts(activated_accounts) {
-                                Ok(sync) => {
-                                    state.mark_web2_sync_success();
-                                    if !validators.is_empty() {
-                                        state.replace_validators(validators);
+                    let mut last_session_commit: Option<std::time::Instant> = None;
+                    loop {
+                        interval.tick().await;
+                        let bootstrap = parse_bootstrap_validators();
+                        match load_postgres_sync_data().await {
+                            Ok((activated_accounts, validators)) => {
+                                let mut state = sync_state.write().await;
+                                match state.sync_activated_accounts(activated_accounts) {
+                                    Ok(sync) => {
+                                        state.mark_web2_sync_success();
+                                        if !validators.is_empty() {
+                                            state.replace_validators(validators);
+                                        }
+                                        if !bootstrap.is_empty() {
+                                            state.seed_bootstrap_validators(&bootstrap);
+                                        }
+                                        if sync.accounts_updated > 0 {
+                                            tracing::info!(
+                                                accounts_updated = sync.accounts_updated,
+                                                credited_ants = sync.credited_ants,
+                                                "applied periodic Web2 activation sync"
+                                            );
+                                        }
                                     }
-                                    if !bootstrap.is_empty() {
-                                        state.seed_bootstrap_validators(&bootstrap);
+                                    Err(error) => {
+                                        state.mark_web2_sync_failure(error.to_string());
+                                        tracing::warn!(
+                                            ?error,
+                                            "failed to apply periodic Web2 activation sync"
+                                        );
                                     }
-                                    if sync.accounts_updated > 0 {
+                                }
+                            }
+                            Err(error) => {
+                                let mut state = sync_state.write().await;
+                                state.mark_web2_sync_failure(error.to_string());
+                                if !bootstrap.is_empty() {
+                                    state.seed_bootstrap_validators(&bootstrap);
+                                }
+                                tracing::warn!(?error, "failed to load PostgreSQL sync data");
+                            }
+                        }
+
+                        // On-chain session-progress commitment ("both" model):
+                        // seal a Merkle root over EVERY miner's completed-session
+                        // count — including sub-threshold miners — so the full
+                        // mining ledger is committed on-chain and independently
+                        // provable. Throttled to its own (slower) cadence so it
+                        // does not force a new block every sync tick: 6-hour
+                        // sessions make a few minutes of commitment latency
+                        // irrelevant, and this keeps block production lean
+                        // (important for lightweight/mobile followers). Loaded
+                        // outside the state lock; mint-neutral; non-fatal on
+                        // error so it can never disrupt activation sync.
+                        let due = last_session_commit
+                            .map(|at| {
+                                at.elapsed() >= Duration::from_secs(session_commit_interval)
+                            })
+                            .unwrap_or(true);
+                        if due {
+                            last_session_commit = Some(std::time::Instant::now());
+                            match load_session_progress_data().await {
+                                Ok(session_entries) => {
+                                    let mut state = sync_state.write().await;
+                                    if let Some(root) =
+                                        state.commit_session_progress(session_entries, Utc::now())
+                                    {
                                         tracing::info!(
-                                            accounts_updated = sync.accounts_updated,
-                                            credited_ants = sync.credited_ants,
-                                            "applied periodic Web2 activation sync"
+                                            root = %root,
+                                            "sealed on-chain session-progress commitment"
                                         );
                                     }
                                 }
                                 Err(error) => {
-                                    state.mark_web2_sync_failure(error.to_string());
                                     tracing::warn!(
                                         ?error,
-                                        "failed to apply periodic Web2 activation sync"
+                                        "failed to load session progress for on-chain commitment"
                                     );
                                 }
                             }
                         }
-                        Err(error) => {
-                            let mut state = sync_state.write().await;
-                            state.mark_web2_sync_failure(error.to_string());
-                            if !bootstrap.is_empty() {
-                                state.seed_bootstrap_validators(&bootstrap);
-                            }
-                            tracing::warn!(?error, "failed to load PostgreSQL sync data");
-                        }
                     }
-
-                    // On-chain session-progress commitment ("both" model): seal
-                    // a Merkle root over EVERY miner's completed-session count
-                    // — including sub-threshold miners — so the full mining
-                    // ledger is committed on-chain and independently provable.
-                    // Throttled to its own (slower) cadence so it does not force
-                    // a new block every sync tick: 6-hour sessions make a few
-                    // minutes of commitment latency irrelevant, and this keeps
-                    // block production lean (important for lightweight/mobile
-                    // followers). Loaded outside the state lock; mint-neutral;
-                    // non-fatal on error so it can never disrupt activation sync.
-                    let due = last_session_commit
-                        .map(|at| at.elapsed() >= Duration::from_secs(session_commit_interval))
-                        .unwrap_or(true);
-                    if due {
-                        last_session_commit = Some(std::time::Instant::now());
-                        match load_session_progress_data().await {
-                            Ok(session_entries) => {
-                                let mut state = sync_state.write().await;
-                                if let Some(root) =
-                                    state.commit_session_progress(session_entries, Utc::now())
-                                {
-                                    tracing::info!(
-                                        root = %root,
-                                        "sealed on-chain session-progress commitment"
-                                    );
-                                }
-                            }
-                            Err(error) => {
-                                tracing::warn!(
-                                    ?error,
-                                    "failed to load session progress for on-chain commitment"
-                                );
-                            }
-                        }
-                    }
-                }
-            });
+                });
+            }
+        } else {
+            tracing::warn!(
+                "Web2 activation sync disabled (consensus off); this node will not query PostgreSQL. Run a standby as --follow-peer instead."
+            );
         }
 
         let bind_addr = resolve_bind_addr(cli.bind)?;
