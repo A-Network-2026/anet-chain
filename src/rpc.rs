@@ -154,6 +154,7 @@ struct Web2AccountResponse {
     sessions: u64,
     ants_balance: u64,
     is_eligible: bool,
+    referrals: u64,
 }
 
 #[derive(Debug, Serialize)]
@@ -4029,6 +4030,7 @@ async fn get_web2_account(
                 sessions: account.sessions,
                 ants_balance: account.ants_balance,
                 is_eligible: account.is_eligible,
+                referrals: account.referrals,
             })
         })
         .ok_or_else(|| not_found(format!("Ant Ledger account {address} not found")))
@@ -4056,6 +4058,7 @@ async fn get_full_account(
                 sessions: web2.sessions,
                 ants_balance: web2.ants_balance,
                 is_eligible: web2.is_eligible,
+                referrals: web2.referrals,
             },
             status: "ACTIVATED",
         })),
@@ -4067,6 +4070,7 @@ async fn get_full_account(
                 sessions: web2.sessions,
                 ants_balance: web2.ants_balance,
                 is_eligible: web2.is_eligible,
+                referrals: web2.referrals,
             },
             status: "NOT_ACTIVATED",
         })),
@@ -4080,6 +4084,7 @@ async fn get_full_account(
                 sessions: 0,
                 ants_balance: 0,
                 is_eligible: false,
+                referrals: 0,
             },
             status: "ACTIVATED",
         })),

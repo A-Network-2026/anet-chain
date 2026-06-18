@@ -27,6 +27,9 @@ pub struct Web2AccountRow {
     pub sessions: u64,
     pub ants_balance: u64,
     pub is_eligible: bool,
+    /// Direct referrals: how many other accounts list this wallet's user id as
+    /// their `referred_by`. 0 when the schema has no `referred_by` column.
+    pub referrals: u64,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -121,6 +124,7 @@ struct LedgerCapabilities {
     has_ms_is_flagged: bool,
     has_successful_sessions: bool,
     has_total_sessions: bool,
+    has_referred_by: bool,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -378,6 +382,16 @@ pub async fn load_all_session_progress(client: &Client) -> Result<Vec<(String, u
 
 pub async fn load_web2_account(client: &Client, address: &str) -> Result<Option<Web2AccountRow>> {
     let capabilities = ledger_capabilities(client).await?;
+    // Count direct referrals (other users whose `referred_by` points at this
+    // wallet's user id). Scoped to the single matched ledger row by the
+    // `WHERE wallet_address = $1` filter, so the correlated subquery runs once
+    // per lookup, not across the whole user base. Falls back to 0 on schemas
+    // without a `referred_by` column.
+    let referrals_expr = if capabilities.has_referred_by {
+        "(SELECT COUNT(*) FROM users r WHERE r.referred_by = ledger.id)::bigint"
+    } else {
+        "0::bigint"
+    };
     let query = build_ledger_query(
         &capabilities,
         &format!(
@@ -386,12 +400,14 @@ pub async fn load_web2_account(client: &Client, address: &str) -> Result<Option<
             wallet_address,
             effective_sessions AS sessions,
             GREATEST(stored_ants_balance, effective_sessions * {ants_per_session}::bigint) AS ants_balance,
-            (is_deleted = false AND is_banned = false AND is_flagged = false AND effective_sessions >= {min_sessions}::bigint) AS is_eligible
+            (is_deleted = false AND is_banned = false AND is_flagged = false AND effective_sessions >= {min_sessions}::bigint) AS is_eligible,
+            {referrals_expr} AS referrals
         FROM ledger
         WHERE wallet_address = $1
         "#,
             ants_per_session = crate::activation::ANTS_PER_SESSION,
             min_sessions = MIN_SESSIONS_FOR_ANET,
+            referrals_expr = referrals_expr,
         ),
     );
 
@@ -403,11 +419,13 @@ pub async fn load_web2_account(client: &Client, address: &str) -> Result<Option<
     Ok(row.map(|row| {
         let sessions = row.get::<_, i64>(1).max(0) as u64;
         let ants_balance = row.get::<_, i64>(2).max(0) as u64;
+        let referrals = row.get::<_, i64>(4).max(0) as u64;
         Web2AccountRow {
             address: row.get::<_, String>(0),
             sessions,
             ants_balance,
             is_eligible: row.get::<_, bool>(3),
+            referrals,
         }
     }))
 }
@@ -918,6 +936,7 @@ async fn ledger_capabilities(client: &Client) -> Result<LedgerCapabilities> {
                 has_successful_sessions: table_has_column(client, "users", "successful_sessions")
                     .await?,
                 has_total_sessions: table_has_column(client, "users", "total_sessions").await?,
+                has_referred_by: table_has_column(client, "users", "referred_by").await?,
             })
         })
         .await?;
