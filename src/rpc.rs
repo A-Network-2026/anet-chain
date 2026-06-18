@@ -6362,6 +6362,13 @@ fn explorer_dashboard_soft_timeout() -> Duration {
         .filter(|value| *value > 0)
         .map(Duration::from_millis)
         .unwrap_or_else(explorer_dashboard_db_timeout)
+        // Floor at the dashboard DB budget (>=8s) so a stale/low env override
+        // (e.g. a 2500ms value left over from a past incident) cannot force the
+        // soft timeout below the metrics query's real multi-second cost, which
+        // would cancel every cache-miss query before it completes and prevent
+        // the 30s cache from ever warming (the "metrics skipped after soft
+        // timeout" flood). The env var can still raise it for very large networks.
+        .max(explorer_dashboard_db_timeout())
 }
 
 fn explorer_dashboard_backoff_duration() -> Duration {
@@ -6784,8 +6791,24 @@ fn explorer_community_snapshot_cache_ttl() -> Duration {
         .unwrap_or_else(|| Duration::from_secs(30))
 }
 
+/// Minimum soft timeout for the explorer community + network-stats snapshot
+/// aggregates. In production these queries cost a few seconds under DB load, so
+/// a soft timeout below that cancels every cache-miss query before it can
+/// finish — the snapshot caches then never warm and each refresh re-emits a
+/// "... snapshot timed out" WARN. Flooring here makes them robust to a stale or
+/// too-low env override. The snapshots are fetched in parallel (tokio::join!)
+/// with — and dominated by — the dashboard-metrics query, and are cached, so the
+/// floor adds no critical-path latency.
+const EXPLORER_SNAPSHOT_SOFT_TIMEOUT_FLOOR_MS: u64 = 5000;
+
 fn explorer_network_stats_soft_timeout() -> Duration {
-    Duration::from_millis(1800)
+    std::env::var("ANET_EXPLORER_NETWORK_STATS_SOFT_TIMEOUT_MS")
+        .ok()
+        .and_then(|value| value.trim().parse::<u64>().ok())
+        .filter(|value| *value > 0)
+        .map(Duration::from_millis)
+        .unwrap_or_else(|| Duration::from_millis(EXPLORER_SNAPSHOT_SOFT_TIMEOUT_FLOOR_MS))
+        .max(Duration::from_millis(EXPLORER_SNAPSHOT_SOFT_TIMEOUT_FLOOR_MS))
 }
 
 fn explorer_community_soft_timeout() -> Duration {
@@ -6794,7 +6817,8 @@ fn explorer_community_soft_timeout() -> Duration {
         .and_then(|value| value.trim().parse::<u64>().ok())
         .filter(|value| *value > 0)
         .map(Duration::from_millis)
-        .unwrap_or_else(|| explorer_db_timeout().max(Duration::from_millis(2200)))
+        .unwrap_or_else(explorer_db_timeout)
+        .max(Duration::from_millis(EXPLORER_SNAPSHOT_SOFT_TIMEOUT_FLOOR_MS))
 }
 
 async fn try_load_network_stats_snapshot_fast() -> Option<db::NetworkStatsSnapshot> {
