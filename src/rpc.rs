@@ -229,6 +229,44 @@ struct BlocksQuery {
     position: bool,
 }
 
+#[derive(Debug, Deserialize, Default)]
+struct AccountActivityQuery {
+    limit: Option<usize>,
+    offset: Option<usize>,
+}
+
+/// A wallet's activity is derived from immutable blocks plus the current
+/// mempool. It is intentionally not a separate mutable ledger, so reinstalling
+/// or upgrading a client can always reconstruct the same account history.
+#[derive(Debug, Serialize)]
+struct AccountActivityItem {
+    transaction_type: &'static str,
+    direction: &'static str,
+    amount: u64,
+    fee_ants: u64,
+    total_debit_ants: u64,
+    from_address: String,
+    to_address: String,
+    description: String,
+    status: &'static str,
+    tx_hash: String,
+    block_number: Option<u64>,
+    block_hash: Option<String>,
+    confirmations: u64,
+    created_at: String,
+    confirmed_at: Option<String>,
+}
+
+#[derive(Debug, Serialize)]
+struct AccountActivityResponse {
+    address: String,
+    source: &'static str,
+    next_nonce: u64,
+    count: usize,
+    total: usize,
+    history: Vec<AccountActivityItem>,
+}
+
 #[derive(Debug, Deserialize)]
 struct AdminBridgeEvmCreditRequest {
     /// Must match ANET_DEX_ADMIN_KEY env var.
@@ -800,6 +838,7 @@ pub async fn run_server(state: SharedState, bind_addr: SocketAddr) -> Result<()>
         .route("/blocks/height/:height", get(get_block_by_height))
         .route("/sync/head", get(get_sync_head))
         .route("/accounts/:address", get(get_account))
+        .route("/accounts/:address/activity", get(get_account_activity))
         .route("/transactions", post(post_transaction))
         .route("/transaction", post(post_transaction))
         .route("/dex/pools", get(get_dex_pools))
@@ -840,6 +879,10 @@ pub async fn run_server(state: SharedState, bind_addr: SocketAddr) -> Result<()>
         .route(
             "/wallet/migrate-legacy/:legacy_address",
             get(get_wallet_migrate_status),
+        )
+        .route(
+            "/wallet/migrations/stranded",
+            get(get_stranded_migrations),
         )
         .route(
             "/admin/wallet/migrate-legacy/cancel",
@@ -1913,6 +1956,127 @@ async fn get_account(
         .map(Json)
         .map(IntoResponse::into_response)
         .ok_or_else(|| not_found(format!("account {address} not found")))
+}
+
+async fn get_account_activity(
+    Path(address): Path<String>,
+    Query(query): Query<AccountActivityQuery>,
+    AxumState(context): AxumState<RpcContext>,
+) -> Result<impl IntoResponse, (StatusCode, Json<ApiError>)> {
+    let address = address.trim().to_uppercase();
+    if !crate::transaction::is_valid_anet_wallet(&address) {
+        return Err(bad_request("invalid ANET wallet address"));
+    }
+
+    let limit = query.limit.unwrap_or(100).clamp(1, 500);
+    let offset = query.offset.unwrap_or(0);
+    let state = context.state.read().await;
+    let tip_height = state.blocks.last().map(|block| block.block_height);
+    let mut next_nonce = state
+        .account_nonces
+        .get(&address)
+        .copied()
+        .unwrap_or(0)
+        .saturating_add(1);
+    let mut pending_nonces = state
+        .mempool
+        .iter()
+        .filter(|tx| tx.from == address)
+        .map(|tx| tx.nonce)
+        .collect::<Vec<_>>();
+    pending_nonces.sort_unstable();
+    for pending in pending_nonces {
+        if pending == next_nonce {
+            next_nonce = next_nonce.saturating_add(1);
+        }
+    }
+    let mut activity = Vec::new();
+
+    // Pending items are newest and remain visible until a validator seals them.
+    for tx in state.mempool.iter().rev() {
+        if tx.from != address && tx.to != address {
+            continue;
+        }
+        let outgoing = tx.from == address;
+        activity.push(AccountActivityItem {
+            transaction_type: "wallet_transfer",
+            direction: if outgoing { "outgoing" } else { "incoming" },
+            amount: tx.amount_ants,
+            fee_ants: tx.fee_ants,
+            total_debit_ants: if outgoing {
+                tx.amount_ants.saturating_add(tx.fee_ants)
+            } else {
+                tx.amount_ants
+            },
+            from_address: tx.from.clone(),
+            to_address: tx.to.clone(),
+            description: if tx.memo.trim().is_empty() {
+                "Signed P2P transfer awaiting validator block inclusion".to_owned()
+            } else {
+                tx.memo.clone()
+            },
+            status: "queued",
+            tx_hash: tx.id().unwrap_or_default(),
+            block_number: None,
+            block_hash: None,
+            confirmations: 0,
+            created_at: tx.timestamp.to_rfc3339(),
+            confirmed_at: None,
+        });
+    }
+
+    // Walking the canonical chain backwards gives deterministic newest-first
+    // history and retains every transfer for the lifetime of the chain.
+    for block in state.blocks.iter().rev() {
+        for tx in block.transactions.iter().rev() {
+            if tx.from != address && tx.to != address {
+                continue;
+            }
+            let outgoing = tx.from == address;
+            let confirmations = tip_height
+                .map(|tip| tip.saturating_sub(block.block_height).saturating_add(1))
+                .unwrap_or(0);
+            activity.push(AccountActivityItem {
+                transaction_type: "wallet_transfer",
+                direction: if outgoing { "outgoing" } else { "incoming" },
+                amount: tx.amount_ants,
+                fee_ants: tx.fee_ants,
+                total_debit_ants: if outgoing {
+                    tx.amount_ants.saturating_add(tx.fee_ants)
+                } else {
+                    tx.amount_ants
+                },
+                from_address: tx.from.clone(),
+                to_address: tx.to.clone(),
+                description: if tx.memo.trim().is_empty() {
+                    format!(
+                        "Confirmed P2P transfer sealed by validators in block #{}",
+                        block.block_height
+                    )
+                } else {
+                    tx.memo.clone()
+                },
+                status: "confirmed",
+                tx_hash: tx.id().unwrap_or_default(),
+                block_number: Some(block.block_height),
+                block_hash: Some(block.hash.clone()),
+                confirmations,
+                created_at: tx.timestamp.to_rfc3339(),
+                confirmed_at: Some(block.epoch_end.to_rfc3339()),
+            });
+        }
+    }
+
+    let total = activity.len();
+    let history = activity.into_iter().skip(offset).take(limit).collect::<Vec<_>>();
+    Ok(Json(AccountActivityResponse {
+        address,
+        source: "anet_l1_blocks_and_mempool",
+        next_nonce,
+        count: history.len(),
+        total,
+        history,
+    }))
 }
 
 async fn post_transaction(
@@ -3327,6 +3491,68 @@ async fn get_wallet_migrate_status(
 // commit → reveal flow with a fresh nonce. Never operates on 'revealed'
 // rows. Gated by env var ANET_MIGRATION_ADMIN_KEY (falls back to the
 // DEX admin key for operational simplicity if unset).
+#[derive(Debug, Deserialize)]
+struct StrandedQuery {
+    #[serde(default)]
+    admin_key: String,
+}
+
+/// Read-only diagnostic: list every migrated (`revealed`) wallet whose LEGACY
+/// address still holds an on-chain balance. These are funds credited to the
+/// legacy address *after* it was migrated (e.g. a wANET bridge credit), which
+/// the one-shot migration flow cannot move, so they are currently stranded.
+/// Moves nothing. Admin-key gated to avoid publicly enumerating the
+/// legacy-to-secp wallet mapping of every user.
+async fn get_stranded_migrations(
+    AxumState(context): AxumState<RpcContext>,
+    Query(query): Query<StrandedQuery>,
+) -> Result<impl IntoResponse, (StatusCode, Json<ApiError>)> {
+    let expected_key = migration_admin_key_required()?;
+    if !constant_time_key_eq(query.admin_key.trim(), &expected_key) {
+        return Err(unauthorized("invalid admin key".to_owned()));
+    }
+
+    let chain_db = {
+        let state = context.state.read().await;
+        state.chain_db.clone()
+    };
+    let rows = db::list_revealed_wallet_migrations(chain_db.as_ref())
+        .await
+        .map_err(service_unavailable)?;
+
+    let state = context.state.read().await;
+    let mut wallets = Vec::new();
+    let mut total_stranded_ants: u128 = 0;
+    for row in &rows {
+        let legacy = row.legacy_address.trim().to_uppercase();
+        let view = state.account_view(&legacy);
+        let ants = view.as_ref().map(|v| v.ants_balance).unwrap_or(0);
+        if ants > 0 {
+            let sessions = view.as_ref().map(|v| v.sessions).unwrap_or(0);
+            total_stranded_ants += u128::from(ants);
+            wallets.push(serde_json::json!({
+                "legacy_address": legacy,
+                "secp_address": row.secp_address,
+                "stranded_ants": ants,
+                "stranded_anet": state::format_anet_fixed(ants),
+                "legacy_sessions": sessions,
+                "ants_migrated": row.ants_migrated,
+                "revealed_at": row.revealed_at,
+            }));
+        }
+    }
+    drop(state);
+
+    let total_anet = state::format_anet_fixed(u64::try_from(total_stranded_ants).unwrap_or(u64::MAX));
+    Ok(Json(serde_json::json!({
+        "revealed_migrations": rows.len(),
+        "stranded_wallets": wallets.len(),
+        "total_stranded_ants": total_stranded_ants.to_string(),
+        "total_stranded_anet": total_anet,
+        "wallets": wallets,
+    })))
+}
+
 #[derive(Debug, Deserialize)]
 struct AdminWalletMigrateCancelRequest {
     legacy_address: String,

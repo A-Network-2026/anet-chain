@@ -1544,6 +1544,26 @@ pub async fn get_wallet_migration(
     Ok(row.as_ref().map(row_to_wallet_migration))
 }
 
+/// Read-only: list every migration that has completed (`revealed`). Used by the
+/// stranded-funds diagnostic to find wallets whose legacy address was credited
+/// again after migration (those funds cannot be re-migrated and need a sweep).
+pub async fn list_revealed_wallet_migrations(client: &Client) -> Result<Vec<WalletMigrationRow>> {
+    let rows = client
+        .query(
+            r#"
+            SELECT legacy_address, secp_address, commit_hash, status,
+                   ants_migrated, sessions_migrated, committed_at, revealed_at
+              FROM wallet_migrations
+             WHERE status = 'revealed'
+             ORDER BY revealed_at
+            "#,
+            &[],
+        )
+        .await
+        .context("failed to list revealed wallet_migrations")?;
+    Ok(rows.iter().map(row_to_wallet_migration).collect())
+}
+
 pub async fn insert_wallet_migration_commit(
     client: &Client,
     legacy_address: &str,
