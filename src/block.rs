@@ -7,7 +7,7 @@ use std::collections::{HashMap, HashSet};
 use crate::{
     dex::DexPool,
     events::ChainEvent,
-    state::{AccountState, BRIDGE_CREDIT_MEMO_PREFIX, BRIDGE_TREASURY_ADDRESS},
+    state::{AccountState, BRIDGE_CREDIT_MEMO_PREFIX, BRIDGE_TREASURY_ADDRESS, MIGRATION_SWEEP_MEMO_PREFIX},
     token::Anrc20Token,
     transaction::{canonical_json_string, Transaction},
 };
@@ -471,8 +471,17 @@ fn is_allowed_system_transaction(transaction: &Transaction) -> bool {
         && transaction.nonce == 0
         && transaction.amount_ants == 1
         && transaction.fee_ants == crate::transaction::MIN_FEE_ANTS;
+    // Durable legacy -> secp migration re-sweep (recovers funds credited to a
+    // legacy address after it was migrated). Only ever produced by the
+    // admin-gated resweep path; external callers cannot inject unsigned txs
+    // (mempool admission rejects them), so authorizing this shape is safe.
+    let migration_sweep = transaction.tx_type == "migration_sweep"
+        && transaction.memo.starts_with(MIGRATION_SWEEP_MEMO_PREFIX)
+        && transaction.nonce == 0
+        && transaction.amount_ants > 0
+        && transaction.fee_ants == crate::transaction::MIN_FEE_ANTS;
 
-    bridge_credit || pi_settlement
+    bridge_credit || pi_settlement || migration_sweep
 }
 
 fn reject_legacy_hashes() -> bool {
