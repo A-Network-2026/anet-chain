@@ -367,6 +367,12 @@ pub struct NodeState {
     pub last_session_root: Option<String>,
     /// When the in-memory `session_commitment` was last built.
     pub session_committed_at: Option<DateTime<Utc>>,
+    /// Legacy -> secp map for completed (revealed) wallet migrations. Lets the
+    /// node forward any later credit (e.g. a bridge credit) addressed to an
+    /// already-migrated legacy address to its signable secp wallet, so funds
+    /// can never strand again on an address that cannot sign. Loaded from the
+    /// `wallet_migrations` table on startup and updated as migrations complete.
+    pub migrated_secp: HashMap<String, String>,
 }
 
 impl NodeState {
@@ -419,6 +425,30 @@ impl NodeState {
         // in-memory tree.
         let last_session_root = collect_last_session_root(&blocks);
 
+        // Load the completed (revealed) migration map so credits to an
+        // already-migrated legacy address are forwarded to its signable secp
+        // wallet. Degrade gracefully if the lookup fails — forwarding simply
+        // stays inactive until the next restart rather than blocking startup.
+        let migrated_secp = match db::list_revealed_wallet_migrations(chain_db.as_ref()).await {
+            Ok(rows) => rows
+                .into_iter()
+                .map(|row| {
+                    (
+                        row.legacy_address.trim().to_uppercase(),
+                        row.secp_address.trim().to_uppercase(),
+                    )
+                })
+                .filter(|(legacy, secp)| legacy != secp)
+                .collect(),
+            Err(error) => {
+                tracing::warn!(
+                    ?error,
+                    "failed to load wallet migration map; bridge credit forwarding inactive until restart"
+                );
+                HashMap::new()
+            }
+        };
+
         Ok(Self {
             chain_id: genesis.chain_id,
             genesis_time: genesis.genesis_time,
@@ -449,6 +479,7 @@ impl NodeState {
             session_commitment: None,
             last_session_root,
             session_committed_at: None,
+            migrated_secp,
         })
     }
 
@@ -1427,12 +1458,28 @@ impl NodeState {
             return Err(anyhow!("bridge credit amount must be greater than zero"));
         }
 
-        let recipient_norm = recipient.trim().to_uppercase();
-        if !crate::transaction::is_valid_anet_wallet(&recipient_norm) {
+        let requested_recipient = recipient.trim().to_uppercase();
+        if !crate::transaction::is_valid_anet_wallet(&requested_recipient) {
             return Err(anyhow!(
                 "bridge credit recipient must be a valid ANET wallet"
             ));
         }
+        // If the recipient is an already-migrated legacy address, forward the
+        // credit to its signable secp wallet so the funds land somewhere the
+        // owner can actually spend from, instead of stranding on a legacy
+        // address that can never sign. Durable: the resulting bridge_credit
+        // transaction records the secp as its recipient.
+        let recipient_norm = match resolve_forwarded_recipient(&self.migrated_secp, &requested_recipient) {
+            Some(secp) => {
+                tracing::info!(
+                    legacy = %requested_recipient,
+                    secp = %secp,
+                    "bridge credit forwarded from migrated legacy to secp wallet"
+                );
+                secp
+            }
+            None => requested_recipient,
+        };
         if recipient_norm == BRIDGE_TREASURY_ADDRESS {
             return Err(anyhow!("bridge credit recipient must not be the treasury"));
         }
@@ -1678,6 +1725,19 @@ impl NodeState {
         ));
         self.pending_state_commit = true;
         Ok((ants_moved, sessions_moved, total_activated_moved))
+    }
+
+    /// Record a completed legacy -> secp migration so any later credit to the
+    /// legacy address is forwarded to the signable secp wallet. Idempotent.
+    pub fn register_migrated_secp(&mut self, legacy: &str, secp: &str) {
+        let legacy_norm = legacy.trim().to_uppercase();
+        let secp_norm = secp.trim().to_uppercase();
+        if crate::transaction::is_valid_anet_wallet(&legacy_norm)
+            && crate::transaction::is_valid_anet_wallet(&secp_norm)
+            && legacy_norm != secp_norm
+        {
+            self.migrated_secp.insert(legacy_norm, secp_norm);
+        }
     }
 
     /// Durably sweep the *current* ANTS balance of an already-migrated legacy
@@ -2886,6 +2946,16 @@ fn collect_bridge_funded_accounts(blocks: &[Block]) -> HashSet<String> {
     funded
 }
 
+/// Resolve a bridge credit recipient through the completed-migration map: if
+/// `requested` is an already-migrated legacy address, returns its secp wallet;
+/// otherwise returns `None` (the requested address is used unchanged).
+fn resolve_forwarded_recipient(
+    migrated_secp: &HashMap<String, String>,
+    requested: &str,
+) -> Option<String> {
+    migrated_secp.get(requested).cloned()
+}
+
 /// True when `transaction` is a durable legacy -> secp migration re-sweep (see
 /// [`NodeState::sweep_legacy_balance_to_secp`]). The destination (`to`) of such
 /// a transaction holds recovered paid-for ANET and inherits the bridge-funded
@@ -3824,6 +3894,22 @@ mod tests {
         let mut nonced = sweep_tx(legacy, secp, 10_000);
         nonced.nonce = 5;
         assert!(!super::is_migration_sweep_tx(&nonced));
+    }
+
+    #[test]
+    fn bridge_credit_forwards_to_migrated_secp() {
+        let legacy = "ANETE53B24FD164529753D5B2CEA1251D616C923".to_owned();
+        let secp = "ANET467DB4EEB1513402D5ACA10A3177FD669CAA".to_owned();
+        let mut map = HashMap::new();
+        map.insert(legacy.clone(), secp.clone());
+
+        // A migrated legacy address forwards to its secp wallet.
+        assert_eq!(super::resolve_forwarded_recipient(&map, &legacy), Some(secp));
+        // A non-migrated address is left unchanged (None => caller keeps it).
+        assert_eq!(
+            super::resolve_forwarded_recipient(&map, "ANET1111111111111111111111111111111111AA"),
+            None
+        );
     }
 
     #[test]

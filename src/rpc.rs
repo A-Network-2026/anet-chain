@@ -3430,9 +3430,12 @@ async fn post_wallet_migrate_reveal(
     // All checks passed — atomic state mutation.
     let (ants_moved, sessions_moved, _total_activated_moved) = {
         let mut state = context.state.write().await;
-        state
+        let moved = state
             .migrate_legacy_to_secp(&legacy, &secp)
-            .map_err(bad_request)?
+            .map_err(bad_request)?;
+        // Forward any future credit for this legacy address to the secp wallet.
+        state.register_migrated_secp(&legacy, &secp);
+        moved
     };
 
     // Persist completion record.
