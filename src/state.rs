@@ -39,6 +39,12 @@ pub const BRIDGE_TREASURY_ADDRESS: &str = "ANET000000000000000000000000000000000
 /// rebuild the idempotency dedup set from durable block history on startup.
 pub const BRIDGE_CREDIT_MEMO_PREFIX: &str = "bridge:evm:";
 
+/// Memo prefix that marks a block transaction as a legacy -> secp migration
+/// re-sweep: recovery of funds credited to a legacy address *after* it was
+/// already migrated. Used to rebuild the bridge-funded spend exemption for the
+/// destination secp wallet from durable block history on startup.
+pub const MIGRATION_SWEEP_MEMO_PREFIX: &str = "migration:resweep:";
+
 pub type SharedState = Arc<RwLock<NodeState>>;
 
 /// Derive the active validator set from on-chain account state alone.
@@ -1674,6 +1680,84 @@ impl NodeState {
         Ok((ants_moved, sessions_moved, total_activated_moved))
     }
 
+    /// Durably sweep the *current* ANTS balance of an already-migrated legacy
+    /// address to its bound secp address.
+    ///
+    /// Unlike [`NodeState::migrate_legacy_to_secp`] — which mutates account
+    /// state in memory only and is therefore lost on replay — this records a
+    /// real block transaction, exactly like [`NodeState::queue_bridge_credit`],
+    /// so the move is reproduced deterministically on every restart. It exists
+    /// to recover funds credited to a legacy address *after* it was migrated
+    /// (e.g. a wANET bridge credit), which the one-shot reveal flow cannot move.
+    ///
+    /// The destination is the secp recorded in the proven (revealed) migration
+    /// row, so funds can only ever land on the wallet that already proved
+    /// ownership of this legacy address. The secp is marked bridge-funded so the
+    /// recovered (paid-for) ANET stays spendable without the session gate. The
+    /// `fee_ants` minimum is paid from the swept balance to block producers, as
+    /// with any transaction. Returns the ANTS amount credited to the secp.
+    pub fn sweep_legacy_balance_to_secp(&mut self, legacy: &str, secp: &str) -> Result<u64> {
+        let legacy_norm = legacy.trim().to_uppercase();
+        let secp_norm = secp.trim().to_uppercase();
+        if legacy_norm == secp_norm {
+            return Err(anyhow!("legacy and secp addresses must differ"));
+        }
+        if !crate::transaction::is_valid_anet_wallet(&legacy_norm)
+            || !crate::transaction::is_valid_anet_wallet(&secp_norm)
+        {
+            return Err(anyhow!(
+                "legacy and secp addresses must be valid ANET wallets"
+            ));
+        }
+
+        let balance = self
+            .accounts
+            .get(&legacy_norm)
+            .map(|account| account.ants_balance)
+            .unwrap_or(0);
+        let fee_ants = crate::transaction::MIN_FEE_ANTS;
+        if balance <= fee_ants {
+            return Err(anyhow!(
+                "legacy balance ({balance} ANTS) is not greater than the minimum fee ({fee_ants}); nothing to sweep"
+            ));
+        }
+        let amount_ants = balance - fee_ants;
+
+        // A legacy (unsigned) transaction, identical in shape to a bridge
+        // credit: `Transaction::validate` accepts it on `validate_basic` alone
+        // and `rebuild_account_nonces` skips `nonce == 0`. On replay the
+        // earlier bridge-credit transaction re-funds the legacy first, then
+        // this debits it, so live and replay state stay byte-identical.
+        let memo = format!("{MIGRATION_SWEEP_MEMO_PREFIX}{legacy_norm}");
+        let sweep_tx = Transaction {
+            tx_type: "migration_sweep".to_owned(),
+            from: legacy_norm.clone(),
+            to: secp_norm.clone(),
+            amount_ants,
+            fee_ants,
+            nonce: 0,
+            memo,
+            timestamp: Utc::now(),
+            chain_id: self.chain_id.clone(),
+            payload: serde_json::Value::Object(serde_json::Map::new()),
+            signature: String::new(),
+            tx_hash: String::new(),
+        };
+        self.mempool.push(sweep_tx);
+
+        // The recovered balance is paid-for value (it originated from a bridge
+        // credit), so keep it spendable on the secp side without the session
+        // gate. Durable across restarts via `collect_bridge_funded_accounts`.
+        self.bridge_funded_accounts.insert(secp_norm.clone());
+
+        self.pending_block_event = Some(format!(
+            "WalletMigrationResweep: {legacy_norm} -> {secp_norm} ants={amount_ants}"
+        ));
+        self.pending_state_commit = true;
+
+        Ok(amount_ants)
+    }
+
     pub fn dex_create_pool(
         &mut self,
         provider: &str,
@@ -2791,13 +2875,33 @@ fn collect_bridge_funded_accounts(blocks: &[Block]) -> HashSet<String> {
     let mut funded = HashSet::new();
     for block in blocks {
         for transaction in &block.transactions {
-            if canonical_bridge_credit_hash(transaction).is_some() {
+            if canonical_bridge_credit_hash(transaction).is_some()
+                || is_migration_sweep_tx(transaction)
+            {
                 let recipient = transaction.to.trim().to_uppercase();
                 funded.insert(recipient);
             }
         }
     }
     funded
+}
+
+/// True when `transaction` is a durable legacy -> secp migration re-sweep (see
+/// [`NodeState::sweep_legacy_balance_to_secp`]). The destination (`to`) of such
+/// a transaction holds recovered paid-for ANET and inherits the bridge-funded
+/// spend exemption, just like a direct bridge credit.
+fn is_migration_sweep_tx(transaction: &Transaction) -> bool {
+    transaction.tx_type == "migration_sweep"
+        && transaction.nonce == 0
+        && transaction.fee_ants == crate::transaction::MIN_FEE_ANTS
+        && transaction.amount_ants > 0
+        && transaction.is_legacy_unsigned()
+        && crate::transaction::is_valid_anet_wallet(&transaction.from)
+        && crate::transaction::is_valid_anet_wallet(&transaction.to)
+        && transaction
+            .memo
+            .strip_prefix(MIGRATION_SWEEP_MEMO_PREFIX)
+            .is_some()
 }
 
 fn canonical_bridge_credit_hash(transaction: &Transaction) -> Option<String> {
@@ -3661,6 +3765,115 @@ mod tests {
             state_root: String::new(),
             proof_root: String::new(),
         }
+    }
+
+    fn sweep_tx(legacy: &str, secp: &str, amount: u64) -> Transaction {
+        Transaction {
+            tx_type: "migration_sweep".to_owned(),
+            from: legacy.to_owned(),
+            to: secp.to_owned(),
+            amount_ants: amount,
+            fee_ants: crate::transaction::MIN_FEE_ANTS,
+            nonce: 0,
+            memo: format!("{}{}", super::MIGRATION_SWEEP_MEMO_PREFIX, legacy),
+            timestamp: Utc.timestamp_opt(1_000, 0).single().expect("valid timestamp"),
+            chain_id: "anet-mainnet".to_owned(),
+            payload: Value::Object(serde_json::Map::new()),
+            signature: String::new(),
+            tx_hash: String::new(),
+        }
+    }
+
+    #[test]
+    fn migration_resweep_marks_secp_bridge_funded_on_replay() {
+        let legacy = "ANETE53B24FD164529753D5B2CEA1251D616C923";
+        let secp = "ANET467DB4EEB1513402D5ACA10A3177FD669CAA";
+        let transaction = sweep_tx(legacy, secp, 10_000);
+        assert!(super::is_migration_sweep_tx(&transaction));
+
+        let block = historical_block(1, "genesis", vec![transaction]);
+        let funded = collect_bridge_funded_accounts(std::slice::from_ref(&block));
+        assert!(
+            funded.contains(secp),
+            "swept secp must inherit the bridge-funded spend exemption on restart"
+        );
+        assert!(!funded.contains(legacy));
+        // A re-sweep is NOT a bridge credit, so it must not pollute the bridge
+        // idempotency dedup set.
+        assert!(collect_processed_bridge_hashes(std::slice::from_ref(&block)).is_empty());
+    }
+
+    #[test]
+    fn migration_resweep_recognizer_rejects_malformed() {
+        let legacy = "ANETE53B24FD164529753D5B2CEA1251D616C923";
+        let secp = "ANET467DB4EEB1513402D5ACA10A3177FD669CAA";
+
+        let mut signed = sweep_tx(legacy, secp, 10_000);
+        signed.signature = "deadbeef".to_owned();
+        signed.tx_hash = "abc".to_owned();
+        assert!(!super::is_migration_sweep_tx(&signed), "signed tx must be rejected");
+
+        let mut wrong_type = sweep_tx(legacy, secp, 10_000);
+        wrong_type.tx_type = "transfer".to_owned();
+        assert!(!super::is_migration_sweep_tx(&wrong_type));
+
+        let mut bad_memo = sweep_tx(legacy, secp, 10_000);
+        bad_memo.memo = "bridge:evm:abc".to_owned();
+        assert!(!super::is_migration_sweep_tx(&bad_memo));
+
+        let mut nonced = sweep_tx(legacy, secp, 10_000);
+        nonced.nonce = 5;
+        assert!(!super::is_migration_sweep_tx(&nonced));
+    }
+
+    #[test]
+    fn migration_resweep_apply_conserves_supply() {
+        let legacy = "ANETE53B24FD164529753D5B2CEA1251D616C923".to_owned();
+        let secp = "ANET467DB4EEB1513402D5ACA10A3177FD669CAA".to_owned();
+        let miner = "ANET1111111111111111111111111111111111AA".to_owned();
+        let balance = 10_230_799_007_u64; // 102.30799007 ANET
+        let fee = crate::transaction::MIN_FEE_ANTS;
+        let amount = balance - fee;
+
+        let mut accounts: HashMap<String, AccountState> = HashMap::new();
+        accounts.insert(
+            legacy.clone(),
+            AccountState {
+                address: legacy.clone(),
+                ants_balance: balance,
+                activated_ants: 0,
+                total_activated_ants: 0,
+                sessions: 1_000,
+                asset_balances: HashMap::new(),
+            },
+        );
+
+        let mut block = historical_block(1, "genesis", vec![sweep_tx(&legacy, &secp, amount)]);
+        block.miners = vec![miner.clone()];
+        block.total_fees_ants = fee;
+        block.fee_per_miner = fee;
+
+        let total_before: u64 = accounts.values().map(|a| a.ants_balance).sum();
+        super::apply_block(&mut accounts, &block).expect("apply_block ok");
+        let total_after: u64 = accounts.values().map(|a| a.ants_balance).sum();
+
+        assert_eq!(
+            accounts.get(&legacy).map(|a| a.ants_balance),
+            Some(0),
+            "legacy fully drained"
+        );
+        assert_eq!(
+            accounts.get(&secp).map(|a| a.ants_balance),
+            Some(amount),
+            "secp credited the balance net of the producer fee"
+        );
+        assert_eq!(
+            accounts.get(&miner).map(|a| a.ants_balance),
+            Some(fee),
+            "the fee is redistributed to the block producer (not burned)"
+        );
+        assert_eq!(total_before, total_after, "total supply is conserved");
+        assert_eq!(total_after, balance);
     }
 
     #[test]

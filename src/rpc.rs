@@ -888,6 +888,10 @@ pub async fn run_server(state: SharedState, bind_addr: SocketAddr) -> Result<()>
             "/admin/wallet/migrate-legacy/cancel",
             post(post_admin_wallet_migrate_cancel),
         )
+        .route(
+            "/admin/wallet/migrate-legacy/resweep",
+            post(post_admin_wallet_migrate_resweep),
+        )
         .route("/dex/wrap", post(post_dex_wrap))
         .route("/dex/unwrap", post(post_dex_unwrap))
         .route("/dex/pools/create", post(post_dex_create_pool))
@@ -3551,6 +3555,82 @@ async fn get_stranded_migrations(
         "total_stranded_anet": total_anet,
         "wallets": wallets,
     })))
+}
+
+#[derive(Debug, Deserialize)]
+struct AdminWalletMigrateResweepRequest {
+    legacy_address: String,
+    admin_key: String,
+}
+
+#[derive(Debug, Serialize)]
+struct AdminWalletMigrateResweepResponse {
+    legacy_address: String,
+    secp_address: String,
+    swept_ants: u64,
+    swept_anet: String,
+    status: &'static str,
+}
+
+/// Admin-only recovery for funds credited to a legacy address *after* it was
+/// already migrated (which the one-shot reveal flow cannot move). Moves the
+/// legacy's current balance to the secp recorded in the proven `revealed`
+/// migration row — the destination comes from that row, never from the
+/// request, so funds can only reach the wallet that already proved ownership of
+/// this legacy address. Durable: emits a real block transaction reproduced on
+/// replay, and marks the secp bridge-funded so the recovered ANET is spendable.
+async fn post_admin_wallet_migrate_resweep(
+    headers: HeaderMap,
+    AxumState(context): AxumState<RpcContext>,
+    Json(request): Json<AdminWalletMigrateResweepRequest>,
+) -> Result<(StatusCode, Json<AdminWalletMigrateResweepResponse>), (StatusCode, Json<ApiError>)> {
+    migration_enabled()?;
+    if request_prefers_html(&headers) {
+        return Err(bad_request(
+            "HTML requests are not supported for this endpoint",
+        ));
+    }
+    let expected_key = migration_admin_key_required()?;
+    if !constant_time_key_eq(request.admin_key.trim(), &expected_key) {
+        return Err(unauthorized("invalid admin key".to_owned()));
+    }
+
+    let legacy = normalize_anet_addr(&request.legacy_address);
+    let chain_db = {
+        let state = context.state.read().await;
+        state.chain_db.clone()
+    };
+    let row = db::get_wallet_migration(chain_db.as_ref(), &legacy)
+        .await
+        .map_err(service_unavailable)?
+        .ok_or_else(|| bad_request("no migration row for this legacy_address".to_owned()))?;
+    if row.status != "revealed" {
+        return Err(bad_request(format!(
+            "legacy migration is not in 'revealed' status (status={})",
+            row.status
+        )));
+    }
+    let secp = normalize_anet_addr(&row.secp_address);
+
+    let swept_ants = {
+        let mut state = context.state.write().await;
+        state
+            .sweep_legacy_balance_to_secp(&legacy, &secp)
+            .map_err(bad_request)?
+    };
+
+    tracing::info!(legacy = %legacy, secp = %secp, swept_ants, "wallet migration re-sweep queued");
+
+    Ok((
+        StatusCode::OK,
+        Json(AdminWalletMigrateResweepResponse {
+            swept_anet: state::format_anet_fixed(swept_ants),
+            legacy_address: legacy,
+            secp_address: secp,
+            swept_ants,
+            status: "swept",
+        }),
+    ))
 }
 
 #[derive(Debug, Deserialize)]
