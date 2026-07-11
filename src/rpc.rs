@@ -894,6 +894,15 @@ pub async fn run_server(state: SharedState, bind_addr: SocketAddr) -> Result<()>
         )
         .route("/dex/wrap", post(post_dex_wrap))
         .route("/dex/unwrap", post(post_dex_unwrap))
+        .route("/bridge/x/lock", post(post_bridge_portal_lock))
+        .route("/bridge/x/pending-locks", get(get_bridge_portal_pending_locks))
+        .route(
+            "/bridge/x/locks/:id/attestations",
+            get(get_bridge_portal_lock_attestations).post(post_bridge_portal_lock_attestation),
+        )
+        .route("/bridge/x/locks/:id/minted", post(post_bridge_portal_lock_minted))
+        .route("/bridge/x/mint-credit", post(post_bridge_portal_mint_credit))
+        .route("/bridge/x/reconciliation", get(get_bridge_portal_reconciliation))
         .route("/dex/pools/create", post(post_dex_create_pool))
         .route("/dex/pools/add-liquidity", post(post_dex_add_liquidity))
         .route(
@@ -4399,6 +4408,412 @@ async fn get_full_account(
         })),
         (None, None) => Err(not_found("account not found".to_owned())),
     }
+}
+
+// ═════════════════════════════════════════════════════════════════════════
+// Multi-chain mint/burn portal (L1 hub ⇆ EVM spokes) — P3-L1
+//
+// L1 → spoke: post_bridge_portal_lock burns native ANET on L1 (same debit as
+//   bridge_burn) and records a lock; signer daemons attest the spoke-side
+//   BridgeIn; the spoke portal verifies M-of-N on-chain and mints wANET.
+// spoke → L1: post_bridge_portal_mint_credit CREDITS (mints) native ANET after
+//   M-of-N native-ANET signer attestations of a spoke BridgeOut. This mints
+//   real ANET, so it is GATED behind ANET_PORTAL_CREDIT_ENABLED (default OFF)
+//   and reuses the audited queue_bridge_credit + per-(chain,out_id) dedup.
+// ═════════════════════════════════════════════════════════════════════════
+
+const PORTAL_ANTS_TO_WEI: u128 = 10_000_000_000; // 1 ANTS (8dp) == 1e10 wei (18dp)
+
+fn portal_credit_enabled() -> bool {
+    std::env::var("ANET_PORTAL_CREDIT_ENABLED")
+        .map(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "true" | "yes" | "on"))
+        .unwrap_or(false)
+}
+
+fn portal_signer_set() -> Vec<String> {
+    std::env::var("ANET_PORTAL_SIGNERS")
+        .ok()
+        .map(|v| {
+            v.split(',')
+                .map(|s| s.trim().to_uppercase())
+                .filter(|s| !s.is_empty())
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+fn portal_threshold() -> i64 {
+    std::env::var("ANET_PORTAL_THRESHOLD")
+        .ok()
+        .and_then(|v| v.trim().parse::<i64>().ok())
+        .filter(|v| *v > 0)
+        .unwrap_or(2)
+}
+
+fn portal_max_per_lock_ants() -> u64 {
+    let anet = std::env::var("ANET_PORTAL_MAX_PER_TX_ANET")
+        .ok()
+        .and_then(|v| v.trim().parse::<u64>().ok())
+        .unwrap_or(10_000);
+    anet.saturating_mul(crate::activation::ANTS_PER_ANET)
+}
+
+#[derive(Debug, Deserialize)]
+struct PortalLockRequest {
+    sender: String,
+    dst_chain_id: i64,
+    dst_recipient: String,
+    amount_ants: u64,
+    auth: SignedActionAuthorization,
+}
+
+#[derive(Debug, Serialize)]
+struct PortalLockView {
+    lock_id: i64,
+    dst_chain_id: i64,
+    dst_recipient: String,
+    amount_ants: u64,
+    amount_wei: String,
+    l1_tx_id: String,
+    deadline: i64,
+    status: String,
+}
+
+fn portal_lock_view(row: &db::PortalLockRow) -> PortalLockView {
+    let wei = (row.ants as u128).saturating_mul(PORTAL_ANTS_TO_WEI);
+    PortalLockView {
+        lock_id: row.lock_id,
+        dst_chain_id: row.dst_chain_id,
+        dst_recipient: row.dst_recipient.clone(),
+        amount_ants: row.ants as u64,
+        amount_wei: wei.to_string(),
+        l1_tx_id: format!("portal-lock-{}", row.lock_id),
+        deadline: row.deadline,
+        status: row.status.clone(),
+    }
+}
+
+async fn post_bridge_portal_lock(
+    headers: HeaderMap,
+    AxumState(context): AxumState<RpcContext>,
+    Json(request): Json<PortalLockRequest>,
+) -> Result<impl IntoResponse, (StatusCode, Json<ApiError>)> {
+    bridge_burn_enabled()?;
+    if request_prefers_html(&headers) {
+        return Err(bad_request("HTML requests are not supported for this endpoint"));
+    }
+
+    let sender = request.sender.trim().to_uppercase();
+    let dst_recipient = request.dst_recipient.trim().to_lowercase();
+    if !is_valid_bsc_address(&dst_recipient) {
+        return Err(bad_request(
+            "dst_recipient must be a 0x-prefixed 40-hex EVM address",
+        ));
+    }
+    if request.dst_chain_id <= 0 {
+        return Err(bad_request("dst_chain_id must be positive"));
+    }
+    if request.amount_ants == 0 {
+        return Err(bad_request("amount_ants must be greater than zero"));
+    }
+    if request.amount_ants > portal_max_per_lock_ants() {
+        return Err(bad_request("lock exceeds per-tx cap"));
+    }
+
+    let auth_wallet = verify_bound_action(
+        &context,
+        "portal_lock",
+        &request.auth,
+        serde_json::json!({
+            "route": "portal_lock",
+            "sender": sender.clone(),
+            "dst_chain_id": request.dst_chain_id,
+            "dst_recipient": dst_recipient.clone(),
+            "amount_ants": request.amount_ants,
+        }),
+    )
+    .await?;
+    if auth_wallet != sender {
+        return Err(unauthorized("auth wallet does not match sender".to_owned()));
+    }
+
+    let chain_db = {
+        let state = context.state.read().await;
+        state.chain_db.clone()
+    };
+
+    // Burn native ANET on L1 (atomic in-memory), with rollback if the durable
+    // insert fails so the debit is never orphaned.
+    let (accounts_before, block_event_before, state_commit_before) = {
+        let mut state = context.state.write().await;
+        let ab = state.accounts.clone();
+        let be = state.pending_block_event.clone();
+        let sc = state.pending_state_commit;
+        state
+            .bridge_burn_anet(&sender, request.amount_ants)
+            .map_err(bad_request)?;
+        (ab, be, sc)
+    };
+
+    let deadline_secs: i64 = std::env::var("BRIDGE_DEADLINE_SECS")
+        .ok()
+        .and_then(|v| v.trim().parse::<i64>().ok())
+        .filter(|v| *v > 0 && *v <= 30 * 24 * 3600)
+        .unwrap_or(86_400);
+    let deadline = chrono::Utc::now().timestamp().saturating_add(deadline_secs);
+
+    let row = match db::insert_portal_lock(
+        chain_db.as_ref(),
+        &sender,
+        request.dst_chain_id,
+        &dst_recipient,
+        request.amount_ants,
+        deadline,
+    )
+    .await
+    {
+        Ok(r) => r,
+        Err(e) => {
+            let mut state = context.state.write().await;
+            state.accounts = accounts_before;
+            state.pending_block_event = block_event_before;
+            state.pending_state_commit = state_commit_before;
+            return Err(service_unavailable(format!(
+                "portal lock could not be recorded: {e}"
+            )));
+        }
+    };
+
+    Ok((StatusCode::OK, Json(portal_lock_view(&row))))
+}
+
+async fn get_bridge_portal_pending_locks(
+    AxumState(context): AxumState<RpcContext>,
+) -> Result<Json<Vec<PortalLockView>>, (StatusCode, Json<ApiError>)> {
+    let chain_db = {
+        let state = context.state.read().await;
+        state.chain_db.clone()
+    };
+    let rows = db::list_pending_portal_locks(chain_db.as_ref(), 0, 200)
+        .await
+        .map_err(service_unavailable)?;
+    Ok(Json(rows.iter().map(portal_lock_view).collect()))
+}
+
+#[derive(Debug, Deserialize)]
+struct PortalAttestationRequest {
+    signer: String,
+    sig: String,
+}
+
+async fn post_bridge_portal_lock_attestation(
+    AxumState(context): AxumState<RpcContext>,
+    Path(lock_id): Path<i64>,
+    Json(req): Json<PortalAttestationRequest>,
+) -> Result<impl IntoResponse, (StatusCode, Json<ApiError>)> {
+    let chain_db = {
+        let state = context.state.read().await;
+        state.chain_db.clone()
+    };
+    if db::get_portal_lock(chain_db.as_ref(), lock_id)
+        .await
+        .map_err(service_unavailable)?
+        .is_none()
+    {
+        return Err(not_found(format!("lock {lock_id} not found")));
+    }
+    let signer = req.signer.trim().to_string();
+    let sig = req.sig.trim().to_string();
+    if signer.is_empty() || sig.is_empty() {
+        return Err(bad_request("signer and sig are required"));
+    }
+    db::insert_portal_lock_signature(chain_db.as_ref(), lock_id, &signer, &sig)
+        .await
+        .map_err(service_unavailable)?;
+    Ok((StatusCode::OK, Json(serde_json::json!({ "ok": true }))))
+}
+
+async fn get_bridge_portal_lock_attestations(
+    AxumState(context): AxumState<RpcContext>,
+    Path(lock_id): Path<i64>,
+) -> Result<impl IntoResponse, (StatusCode, Json<ApiError>)> {
+    let chain_db = {
+        let state = context.state.read().await;
+        state.chain_db.clone()
+    };
+    let sigs = db::list_portal_lock_signatures(chain_db.as_ref(), lock_id)
+        .await
+        .map_err(service_unavailable)?;
+    Ok(Json(serde_json::json!({ "signatures": sigs })))
+}
+
+#[derive(Debug, Deserialize)]
+struct PortalMintedRequest {
+    spoke_tx_hash: String,
+    message_id: String,
+}
+
+async fn post_bridge_portal_lock_minted(
+    AxumState(context): AxumState<RpcContext>,
+    Path(lock_id): Path<i64>,
+    Json(req): Json<PortalMintedRequest>,
+) -> Result<impl IntoResponse, (StatusCode, Json<ApiError>)> {
+    let chain_db = {
+        let state = context.state.read().await;
+        state.chain_db.clone()
+    };
+    let updated = db::mark_portal_lock_minted(
+        chain_db.as_ref(),
+        lock_id,
+        req.spoke_tx_hash.trim(),
+        req.message_id.trim(),
+    )
+    .await
+    .map_err(service_unavailable)?;
+    match updated {
+        Some(row) => Ok(Json(portal_lock_view(&row))),
+        None => Err(not_found(format!("lock {lock_id} not pending"))),
+    }
+}
+
+#[derive(Debug, Deserialize)]
+struct PortalMintCreditRequest {
+    spoke_chain_id: i64,
+    spoke_tx_hash: String,
+    out_id: String,
+    l1_recipient: String,
+    amount_ants: u64,
+    auth: SignedActionAuthorization,
+}
+
+async fn post_bridge_portal_mint_credit(
+    AxumState(context): AxumState<RpcContext>,
+    Json(request): Json<PortalMintCreditRequest>,
+) -> Result<impl IntoResponse, (StatusCode, Json<ApiError>)> {
+    if !portal_credit_enabled() {
+        return Err(service_unavailable(
+            "ANET_PORTAL_CREDIT_ENABLED is not set",
+        ));
+    }
+    if request.amount_ants == 0 {
+        return Err(bad_request("amount_ants must be greater than zero"));
+    }
+    let l1_recipient = request.l1_recipient.trim().to_uppercase();
+    if !crate::transaction::is_valid_anet_wallet(&l1_recipient) {
+        return Err(bad_request("l1_recipient must be a valid ANET wallet"));
+    }
+    let out_id = request.out_id.trim().to_string();
+    if out_id.is_empty() || out_id.len() > 128 {
+        return Err(bad_request("out_id is required (<=128 chars)"));
+    }
+    let spoke_tx_hash = request.spoke_tx_hash.trim().to_lowercase();
+
+    // Authenticate the attesting signer via native ANET action signature.
+    let signer = verify_bound_action(
+        &context,
+        "portal_mint_credit",
+        &request.auth,
+        serde_json::json!({
+            "route": "portal_mint_credit",
+            "spoke_chain_id": request.spoke_chain_id,
+            "spoke_tx_hash": spoke_tx_hash.clone(),
+            "out_id": out_id.clone(),
+            "l1_recipient": l1_recipient.clone(),
+            "amount_ants": request.amount_ants,
+        }),
+    )
+    .await?;
+    if !portal_signer_set().iter().any(|s| s == &signer) {
+        return Err(unauthorized(
+            "signer is not in the configured portal signer set".to_owned(),
+        ));
+    }
+
+    let chain_db = {
+        let state = context.state.read().await;
+        state.chain_db.clone()
+    };
+
+    if db::portal_credit_exists(chain_db.as_ref(), request.spoke_chain_id, &out_id)
+        .await
+        .map_err(service_unavailable)?
+    {
+        return Ok(Json(serde_json::json!({ "status": "credited", "already": true })));
+    }
+
+    let count = db::record_portal_credit_signature(
+        chain_db.as_ref(),
+        request.spoke_chain_id,
+        &out_id,
+        &signer,
+        request.amount_ants,
+        &l1_recipient,
+    )
+    .await
+    .map_err(service_unavailable)?;
+
+    let threshold = portal_threshold();
+    if count < threshold {
+        return Ok(Json(serde_json::json!({
+            "status": "pending",
+            "signatures": count,
+            "threshold": threshold,
+        })));
+    }
+
+    // Threshold reached — perform the credit exactly once. The portal_credits
+    // UNIQUE(spoke_chain_id, out_id) plus queue_bridge_credit's own dedup make
+    // double-credit impossible even under concurrency.
+    let credit_ref = format!("portal:{}:{}", request.spoke_chain_id, out_id);
+    let inserted = db::insert_portal_credit(
+        chain_db.as_ref(),
+        request.spoke_chain_id,
+        &spoke_tx_hash,
+        &out_id,
+        &l1_recipient,
+        request.amount_ants,
+        &credit_ref,
+    )
+    .await
+    .map_err(service_unavailable)?;
+    if !inserted {
+        return Ok(Json(serde_json::json!({ "status": "credited", "already": true })));
+    }
+
+    let ants_balance = {
+        let mut state = context.state.write().await;
+        let bal = state
+            .queue_bridge_credit(&l1_recipient, request.amount_ants, &credit_ref)
+            .map_err(bad_request)?;
+        state.processed_evm_bridge_hashes.insert(credit_ref.clone());
+        bal
+    };
+
+    Ok(Json(serde_json::json!({
+        "status": "credited",
+        "l1_recipient": l1_recipient,
+        "amount_ants": request.amount_ants,
+        "ants_balance": ants_balance,
+    })))
+}
+
+async fn get_bridge_portal_reconciliation(
+    AxumState(context): AxumState<RpcContext>,
+) -> Result<impl IntoResponse, (StatusCode, Json<ApiError>)> {
+    let (chain_id, chain_db) = {
+        let state = context.state.read().await;
+        (state.chain_id.clone(), state.chain_db.clone())
+    };
+    let locked = db::portal_locked_net_ants(chain_db.as_ref())
+        .await
+        .map_err(service_unavailable)?;
+    let max_supply_ants: u64 = 21_000_000u64.saturating_mul(crate::activation::ANTS_PER_ANET);
+    Ok(Json(serde_json::json!({
+        "chain_id": chain_id,
+        "locked_ants": locked,
+        "max_supply_ants": max_supply_ants,
+        "portal_credit_enabled": portal_credit_enabled(),
+    })))
 }
 
 async fn get_investor_metrics(

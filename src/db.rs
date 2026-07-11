@@ -1245,6 +1245,70 @@ pub async fn ensure_blockchain_tables(client: &Client) -> Result<()> {
             );
             CREATE INDEX IF NOT EXISTS wallet_migrations_secp_idx
                 ON wallet_migrations (secp_address);
+
+            -- ── Multi-chain mint/burn portal (L1 hub ⇆ EVM spokes) ──────────
+            -- DISTINCT from bridge_burns (legacy BSC-vault flow) so cross-chain
+            -- supply reconciliation stays unambiguous.
+            --
+            -- portal_locks: L1 → spoke. Native ANET is BURNED on L1 (debit is
+            -- atomic with the insert, same as bridge_burns) and the relayer
+            -- mints the SAME value of wANET on the destination spoke. Backing
+            -- for spoke wANET = Σ(portal_locks) − Σ(portal_credits).
+            CREATE TABLE IF NOT EXISTS portal_locks (
+                lock_id       BIGSERIAL   PRIMARY KEY,
+                l1_sender     TEXT        NOT NULL,
+                dst_chain_id  BIGINT      NOT NULL,
+                dst_recipient TEXT        NOT NULL,
+                ants          BIGINT      NOT NULL CHECK (ants > 0),
+                status        TEXT        NOT NULL DEFAULT 'pending',
+                message_id    TEXT,
+                spoke_tx_hash TEXT,
+                deadline      BIGINT      NOT NULL,
+                created_at    TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+                minted_at     TIMESTAMPTZ
+            );
+            CREATE INDEX IF NOT EXISTS portal_locks_status_idx
+                ON portal_locks (status, lock_id);
+
+            -- Off-chain M-of-N signer attestations of a lock's spoke-side
+            -- BridgeIn (EIP-712). L1 only stores them; the spoke portal does
+            -- the cryptographic verification on-chain.
+            CREATE TABLE IF NOT EXISTS portal_lock_signatures (
+                lock_id    BIGINT      NOT NULL REFERENCES portal_locks(lock_id),
+                signer     TEXT        NOT NULL,
+                signature  TEXT        NOT NULL,
+                created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+                PRIMARY KEY (lock_id, signer)
+            );
+
+            -- portal_credits: spoke → L1. A spoke BridgeOut burned wANET; L1
+            -- credits (unlocks) the same value of native ANET. UNIQUE
+            -- (spoke_chain_id, out_id) is the dedup ledger that makes
+            -- double-credit impossible.
+            CREATE TABLE IF NOT EXISTS portal_credits (
+                id             BIGSERIAL   PRIMARY KEY,
+                spoke_chain_id BIGINT      NOT NULL,
+                spoke_tx_hash  TEXT        NOT NULL,
+                out_id         TEXT        NOT NULL,
+                l1_recipient   TEXT        NOT NULL,
+                ants           BIGINT      NOT NULL CHECK (ants > 0),
+                l1_tx_id       TEXT,
+                created_at     TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+                UNIQUE (spoke_chain_id, out_id)
+            );
+
+            -- M-of-N native-ANET signer attestations for a spoke→L1 credit.
+            -- The credit executes once threshold distinct configured signers
+            -- have attested the exact same (chain, tx, out_id, recipient, amt).
+            CREATE TABLE IF NOT EXISTS portal_credit_signatures (
+                spoke_chain_id BIGINT      NOT NULL,
+                out_id         TEXT        NOT NULL,
+                signer         TEXT        NOT NULL,
+                ants           BIGINT      NOT NULL,
+                l1_recipient   TEXT        NOT NULL,
+                created_at     TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+                PRIMARY KEY (spoke_chain_id, out_id, signer)
+            );
             "#,
         )
         .await
@@ -1494,6 +1558,256 @@ pub async fn list_bridge_burn_signatures(
         .await
         .context("failed to query bridge_burn_signatures")?;
     Ok(rows.iter().map(row_to_bridge_sig).collect())
+}
+
+// ── Multi-chain mint/burn portal helpers ───────────────────────────────────
+
+#[derive(Debug, Clone, Serialize)]
+pub struct PortalLockRow {
+    pub lock_id: i64,
+    pub l1_sender: String,
+    pub dst_chain_id: i64,
+    pub dst_recipient: String,
+    pub ants: i64,
+    pub status: String,
+    pub message_id: Option<String>,
+    pub spoke_tx_hash: Option<String>,
+    pub deadline: i64,
+    pub created_at: String,
+    pub minted_at: Option<String>,
+}
+
+fn row_to_portal_lock(row: &tokio_postgres::Row) -> PortalLockRow {
+    PortalLockRow {
+        lock_id: row.get::<_, i64>(0),
+        l1_sender: row.get::<_, String>(1),
+        dst_chain_id: row.get::<_, i64>(2),
+        dst_recipient: row.get::<_, String>(3),
+        ants: row.get::<_, i64>(4),
+        status: row.get::<_, String>(5),
+        message_id: row.get::<_, Option<String>>(6),
+        spoke_tx_hash: row.get::<_, Option<String>>(7),
+        deadline: row.get::<_, i64>(8),
+        created_at: row.get::<_, DateTime<Utc>>(9).to_rfc3339(),
+        minted_at: row.get::<_, Option<DateTime<Utc>>>(10).map(|t| t.to_rfc3339()),
+    }
+}
+
+const PORTAL_LOCK_COLS: &str =
+    "lock_id, l1_sender, dst_chain_id, dst_recipient, ants, status, message_id, spoke_tx_hash, deadline, created_at, minted_at";
+
+pub async fn insert_portal_lock(
+    client: &Client,
+    l1_sender: &str,
+    dst_chain_id: i64,
+    dst_recipient: &str,
+    ants: u64,
+    deadline_unix: i64,
+) -> Result<PortalLockRow> {
+    let ants_i64 =
+        i64::try_from(ants).with_context(|| format!("lock amount {ants} does not fit BIGINT"))?;
+    let row = client
+        .query_one(
+            &format!(
+                "INSERT INTO portal_locks (l1_sender, dst_chain_id, dst_recipient, ants, deadline) \
+                 VALUES ($1, $2, $3, $4, $5) RETURNING {PORTAL_LOCK_COLS}"
+            ),
+            &[&l1_sender, &dst_chain_id, &dst_recipient, &ants_i64, &deadline_unix],
+        )
+        .await
+        .context("failed to insert portal_locks row")?;
+    Ok(row_to_portal_lock(&row))
+}
+
+pub async fn list_pending_portal_locks(
+    client: &Client,
+    since: i64,
+    limit: i64,
+) -> Result<Vec<PortalLockRow>> {
+    let rows = client
+        .query(
+            &format!(
+                "SELECT {PORTAL_LOCK_COLS} FROM portal_locks \
+                 WHERE lock_id > $1 AND status = 'pending' ORDER BY lock_id ASC LIMIT $2"
+            ),
+            &[&since, &limit],
+        )
+        .await
+        .context("failed to query pending portal_locks")?;
+    Ok(rows.iter().map(row_to_portal_lock).collect())
+}
+
+pub async fn get_portal_lock(client: &Client, lock_id: i64) -> Result<Option<PortalLockRow>> {
+    let row = client
+        .query_opt(
+            &format!("SELECT {PORTAL_LOCK_COLS} FROM portal_locks WHERE lock_id = $1"),
+            &[&lock_id],
+        )
+        .await
+        .context("failed to query portal_lock by id")?;
+    Ok(row.map(|r| row_to_portal_lock(&r)))
+}
+
+pub async fn mark_portal_lock_minted(
+    client: &Client,
+    lock_id: i64,
+    spoke_tx_hash: &str,
+    message_id: &str,
+) -> Result<Option<PortalLockRow>> {
+    let row = client
+        .query_opt(
+            &format!(
+                "UPDATE portal_locks SET status = 'minted', spoke_tx_hash = $2, \
+                 message_id = $3, minted_at = NOW() WHERE lock_id = $1 AND status = 'pending' \
+                 RETURNING {PORTAL_LOCK_COLS}"
+            ),
+            &[&lock_id, &spoke_tx_hash, &message_id],
+        )
+        .await
+        .context("failed to mark portal_lock minted")?;
+    Ok(row.map(|r| row_to_portal_lock(&r)))
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct PortalSigRow {
+    pub signer: String,
+    #[serde(rename = "sig")]
+    pub signature: String,
+}
+
+pub async fn insert_portal_lock_signature(
+    client: &Client,
+    lock_id: i64,
+    signer: &str,
+    signature: &str,
+) -> Result<()> {
+    client
+        .execute(
+            r#"
+            INSERT INTO portal_lock_signatures (lock_id, signer, signature)
+            VALUES ($1, $2, $3)
+            ON CONFLICT (lock_id, signer) DO UPDATE
+                SET signature = EXCLUDED.signature, created_at = NOW()
+            "#,
+            &[&lock_id, &signer, &signature],
+        )
+        .await
+        .context("failed to insert portal_lock_signatures row")?;
+    Ok(())
+}
+
+pub async fn list_portal_lock_signatures(
+    client: &Client,
+    lock_id: i64,
+) -> Result<Vec<PortalSigRow>> {
+    let rows = client
+        .query(
+            "SELECT signer, signature FROM portal_lock_signatures WHERE lock_id = $1 ORDER BY signer ASC",
+            &[&lock_id],
+        )
+        .await
+        .context("failed to query portal_lock_signatures")?;
+    Ok(rows
+        .iter()
+        .map(|r| PortalSigRow {
+            signer: r.get::<_, String>(0),
+            signature: r.get::<_, String>(1),
+        })
+        .collect())
+}
+
+/// True if a credit for this spoke BridgeOut has already been recorded.
+pub async fn portal_credit_exists(
+    client: &Client,
+    spoke_chain_id: i64,
+    out_id: &str,
+) -> Result<bool> {
+    let row = client
+        .query_opt(
+            "SELECT 1 FROM portal_credits WHERE spoke_chain_id = $1 AND out_id = $2",
+            &[&spoke_chain_id, &out_id],
+        )
+        .await
+        .context("failed to check portal_credit existence")?;
+    Ok(row.is_some())
+}
+
+/// Record a credit. Returns false if it already existed (dedup — no double credit).
+pub async fn insert_portal_credit(
+    client: &Client,
+    spoke_chain_id: i64,
+    spoke_tx_hash: &str,
+    out_id: &str,
+    l1_recipient: &str,
+    ants: u64,
+    l1_tx_id: &str,
+) -> Result<bool> {
+    let ants_i64 =
+        i64::try_from(ants).with_context(|| format!("credit amount {ants} does not fit BIGINT"))?;
+    let n = client
+        .execute(
+            r#"
+            INSERT INTO portal_credits (spoke_chain_id, spoke_tx_hash, out_id, l1_recipient, ants, l1_tx_id)
+            VALUES ($1, $2, $3, $4, $5, $6)
+            ON CONFLICT (spoke_chain_id, out_id) DO NOTHING
+            "#,
+            &[&spoke_chain_id, &spoke_tx_hash, &out_id, &l1_recipient, &ants_i64, &l1_tx_id],
+        )
+        .await
+        .context("failed to insert portal_credit")?;
+    Ok(n == 1)
+}
+
+/// Record a distinct signer attestation for a spoke→L1 credit, bound to the
+/// exact (ants, l1_recipient). Returns the count of DISTINCT signers that
+/// attested this SAME (chain, out_id, ants, recipient) — so signers who
+/// disagree on the amount/recipient never combine toward the threshold.
+pub async fn record_portal_credit_signature(
+    client: &Client,
+    spoke_chain_id: i64,
+    out_id: &str,
+    signer: &str,
+    ants: u64,
+    l1_recipient: &str,
+) -> Result<i64> {
+    let ants_i64 = i64::try_from(ants)
+        .with_context(|| format!("credit amount {ants} does not fit BIGINT"))?;
+    client
+        .execute(
+            r#"
+            INSERT INTO portal_credit_signatures (spoke_chain_id, out_id, signer, ants, l1_recipient)
+            VALUES ($1, $2, $3, $4, $5)
+            ON CONFLICT (spoke_chain_id, out_id, signer) DO NOTHING
+            "#,
+            &[&spoke_chain_id, &out_id, &signer, &ants_i64, &l1_recipient],
+        )
+        .await
+        .context("failed to insert portal_credit_signature")?;
+    let row = client
+        .query_one(
+            "SELECT COUNT(*)::BIGINT FROM portal_credit_signatures \
+             WHERE spoke_chain_id = $1 AND out_id = $2 AND ants = $3 AND l1_recipient = $4",
+            &[&spoke_chain_id, &out_id, &ants_i64, &l1_recipient],
+        )
+        .await
+        .context("failed to count portal_credit_signatures")?;
+    Ok(row.get::<_, i64>(0))
+}
+
+/// Σ(portal_locks.ants) − Σ(portal_credits.ants) = native ANET currently
+/// backing spoke wANET. The core reconciliation figure.
+pub async fn portal_locked_net_ants(client: &Client) -> Result<i64> {
+    let locked = client
+        .query_one("SELECT COALESCE(SUM(ants),0)::BIGINT FROM portal_locks", &[])
+        .await
+        .context("failed to sum portal_locks")?
+        .get::<_, i64>(0);
+    let credited = client
+        .query_one("SELECT COALESCE(SUM(ants),0)::BIGINT FROM portal_credits", &[])
+        .await
+        .context("failed to sum portal_credits")?
+        .get::<_, i64>(0);
+    Ok(locked.saturating_sub(credited))
 }
 
 // ── Wallet migration helpers (legacy → secp) ───────────────────────────────
