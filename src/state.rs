@@ -184,6 +184,7 @@ pub struct AccountView {
     pub address: String,
     pub ants_balance: u64,
     pub anet_balance: String,
+    pub asset_balances: HashMap<String, u64>,
     pub sessions: u64,
     /// Block-derived count of accepted TPoW mining proofs by this wallet,
     /// independently re-verified from chain history alone (no oracle/admin).
@@ -1172,6 +1173,7 @@ impl NodeState {
             address: account.address.clone(),
             ants_balance: account.ants_balance,
             anet_balance: format_anet_fixed(account.ants_balance),
+            asset_balances: account.asset_balances.clone(),
             sessions: account.sessions,
             mined_proofs: self.mined_proof_counts.get(address).copied().unwrap_or(0),
             is_validator: self.eligible_miners.iter().any(|miner| miner == address),
@@ -1897,6 +1899,7 @@ impl NodeState {
         let mut account = self.ensure_eligible_account(&wallet)?.clone();
         debit_anet(&mut account, amount_ants)?;
         credit_asset(&mut account, WANET_SYMBOL, amount_ants)?;
+        credit_wanet_registry_balance(&mut self.token_registry, &wallet, amount_ants)?;
         let wanet_balance = account
             .asset_balances
             .get(WANET_SYMBOL)
@@ -1917,6 +1920,7 @@ impl NodeState {
         let wallet = wallet.trim().to_uppercase();
         let mut account = self.ensure_eligible_account(&wallet)?.clone();
         debit_asset(&mut account, WANET_SYMBOL, amount_units)?;
+        debit_wanet_registry_balance(&mut self.token_registry, &wallet, amount_units)?;
         credit_anet(&mut account, amount_units)?;
         let anet_balance = account.ants_balance;
         self.accounts.insert(wallet, account);
@@ -3753,6 +3757,66 @@ fn move_token_registry_balance(
     Ok(())
 }
 
+fn ensure_wanet_token(token_registry: &mut HashMap<String, Anrc20Token>) -> &mut Anrc20Token {
+    token_registry
+        .entry(WANET_SYMBOL.to_owned())
+        .or_insert_with(|| Anrc20Token {
+            symbol: WANET_SYMBOL.to_owned(),
+            name: "Wrapped ANET".to_owned(),
+            decimals: 8,
+            total_supply: 0,
+            owner: BRIDGE_TREASURY_ADDRESS.to_owned(),
+            mintable: false,
+            balances: HashMap::new(),
+        })
+}
+
+fn credit_wanet_registry_balance(
+    token_registry: &mut HashMap<String, Anrc20Token>,
+    to: &str,
+    amount: u64,
+) -> Result<()> {
+    if amount == 0 {
+        return Err(anyhow!("WANET wrap amount must be greater than zero"));
+    }
+    let token = ensure_wanet_token(token_registry);
+    let current_balance = token.balances.get(to).copied().unwrap_or(0);
+    let next_total_supply = token
+        .total_supply
+        .checked_add(amount)
+        .ok_or_else(|| anyhow!("WANET total supply overflowed"))?;
+    let next_balance = current_balance
+        .checked_add(amount)
+        .ok_or_else(|| anyhow!("WANET balance overflowed"))?;
+    token.total_supply = next_total_supply;
+    token.balances.insert(to.to_owned(), next_balance);
+    Ok(())
+}
+
+fn debit_wanet_registry_balance(
+    token_registry: &mut HashMap<String, Anrc20Token>,
+    from: &str,
+    amount: u64,
+) -> Result<()> {
+    if amount == 0 {
+        return Err(anyhow!("WANET unwrap amount must be greater than zero"));
+    }
+    let token = token_registry
+        .get_mut(WANET_SYMBOL)
+        .ok_or_else(|| anyhow!("WANET registry is missing"))?;
+    let current_balance = token.balances.get(from).copied().unwrap_or(0);
+    if current_balance < amount {
+        return Err(anyhow!("insufficient registered WANET balance"));
+    }
+    let next_total_supply = token
+        .total_supply
+        .checked_sub(amount)
+        .ok_or_else(|| anyhow!("WANET total supply underflowed"))?;
+    token.total_supply = next_total_supply;
+    token.balances.insert(from.to_owned(), current_balance - amount);
+    Ok(())
+}
+
 fn credit_asset(account: &mut AccountState, symbol: &str, amount: u64) -> Result<()> {
     let balance = account.asset_balances.get(symbol).copied().unwrap_or(0);
     let next = balance
@@ -3771,10 +3835,11 @@ mod tests {
 
     use super::{
         build_dex_pool_audit, collect_bridge_funded_accounts, collect_processed_bridge_hashes,
-        detect_session_milestones, dex_pool_escrow_account, rebuild_account_nonces, replay_blocks,
-        session_activation_event, sort_transactions_for_block, validate_block_sequence,
-        AccountState, BRIDGE_CREDIT_MEMO_PREFIX, BRIDGE_TREASURY_ADDRESS,
-        SYSTEM_FEE_RESERVE_ADDRESS,
+        credit_wanet_registry_balance, debit_wanet_registry_balance, detect_session_milestones,
+        dex_pool_escrow_account, move_token_registry_balance, rebuild_account_nonces,
+        replay_blocks, session_activation_event, sort_transactions_for_block,
+        validate_block_sequence, AccountState, BRIDGE_CREDIT_MEMO_PREFIX,
+        BRIDGE_TREASURY_ADDRESS, SYSTEM_FEE_RESERVE_ADDRESS, WANET_SYMBOL,
     };
     use crate::block::Block;
     use crate::dex::DexPool;
@@ -4461,6 +4526,81 @@ mod tests {
         assert!(audit.token_pool_escrow_matches_reserve);
         assert!(audit.suitable_for_l1_price_discovery);
         assert!(!audit.suitable_for_external_price_discovery);
+        assert_eq!(audit.status, "l1_price_discovery");
+    }
+
+    #[test]
+    fn wanet_registry_tracks_wrap_and_unwrap_supply() {
+        let provider = "ANETAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA";
+        let mut registry = HashMap::new();
+
+        credit_wanet_registry_balance(&mut registry, provider, 1_000)
+            .expect("wrap should register WANET");
+        credit_wanet_registry_balance(&mut registry, provider, 500)
+            .expect("second wrap should add supply");
+
+        let token = registry.get(WANET_SYMBOL).expect("WANET token exists");
+        assert_eq!(token.symbol, WANET_SYMBOL);
+        assert_eq!(token.decimals, 8);
+        assert_eq!(token.total_supply, 1_500);
+        assert_eq!(token.balances.get(provider).copied(), Some(1_500));
+
+        debit_wanet_registry_balance(&mut registry, provider, 600)
+            .expect("unwrap should burn registered WANET");
+        let token = registry.get(WANET_SYMBOL).expect("WANET token remains");
+        assert_eq!(token.total_supply, 900);
+        assert_eq!(token.balances.get(provider).copied(), Some(900));
+
+        let error = debit_wanet_registry_balance(&mut registry, provider, 901)
+            .expect_err("cannot unwrap more registered WANET than held");
+        assert!(error
+            .to_string()
+            .contains("insufficient registered WANET balance"));
+    }
+
+    #[test]
+    fn pool_audit_accepts_wallet_wrapped_wanet_l1_market() {
+        let provider = "ANETAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA";
+        let pool = DexPool {
+            pair_id: "ANET-WANET".to_owned(),
+            token_symbol: WANET_SYMBOL.to_owned(),
+            anet_reserve_ants: 1_000_000_000,
+            token_reserve_units: 1_000_000_000,
+            total_lp_units: 1_000_000_000,
+            fee_bps: 30,
+            lp_positions: HashMap::from([(provider.to_owned(), 1_000_000_000)]),
+            updated_at: Utc.timestamp_opt(100, 0).single().expect("timestamp"),
+        };
+        let mut registry = HashMap::new();
+        credit_wanet_registry_balance(&mut registry, provider, pool.token_reserve_units as u64)
+            .expect("provider wraps ANET into WANET");
+        move_token_registry_balance(
+            &mut registry,
+            WANET_SYMBOL,
+            provider,
+            &dex_pool_escrow_account(&pool.pair_id),
+            pool.token_reserve_units as u64,
+        )
+        .expect("pool escrow receives registered WANET");
+
+        let token = registry.get(WANET_SYMBOL).expect("WANET token exists");
+        let mut created = historical_block(0, "GENESIS", Vec::new());
+        created.block_event = Some("DEX: Create Pool".to_owned());
+        created.dex_pools.insert(pool.pair_id.clone(), pool.clone());
+        created
+            .token_registry
+            .insert(WANET_SYMBOL.to_owned(), token.clone());
+
+        let audit = build_dex_pool_audit(&pool, Some(token), &[created]);
+
+        assert_eq!(audit.creation_source, "wallet_debited");
+        assert!(audit.token_registered);
+        assert_eq!(
+            audit.token_pool_escrow_units,
+            Some(pool.token_reserve_units as u64)
+        );
+        assert!(audit.token_pool_escrow_matches_reserve);
+        assert!(audit.suitable_for_l1_price_discovery);
         assert_eq!(audit.status, "l1_price_discovery");
     }
 

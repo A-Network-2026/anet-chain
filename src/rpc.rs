@@ -409,6 +409,34 @@ fn is_terminal_burn_status(status: &str) -> bool {
 }
 
 #[derive(Debug, Deserialize)]
+#[serde(transparent)]
+struct JsonU64Amount(serde_json::Value);
+
+impl JsonU64Amount {
+    fn as_u64(&self, field: &str) -> Result<u64> {
+        match &self.0 {
+            serde_json::Value::Number(number) => number
+                .as_u64()
+                .ok_or_else(|| anyhow::anyhow!("{field} must be an unsigned integer")),
+            serde_json::Value::String(value) => {
+                let trimmed = value.trim();
+                if trimmed.is_empty() {
+                    return Err(anyhow::anyhow!("{field} must not be empty"));
+                }
+                trimmed
+                    .parse::<u64>()
+                    .map_err(|_| anyhow::anyhow!("{field} must be a u64 string"))
+            }
+            _ => Err(anyhow::anyhow!("{field} must be a u64 or u64 string")),
+        }
+    }
+
+    fn payload_value(&self) -> serde_json::Value {
+        self.0.clone()
+    }
+}
+
+#[derive(Debug, Deserialize)]
 struct BridgeBurnReleaseRequest {
     bsc_tx_hash: String,
     admin_key: String,
@@ -425,8 +453,8 @@ struct DexCreatePoolRequest {
     provider: String,
     auth: SignedActionAuthorization,
     token_symbol: String,
-    anet_amount_ants: u64,
-    token_amount_units: u64,
+    anet_amount_ants: JsonU64Amount,
+    token_amount_units: JsonU64Amount,
     fee_bps: Option<u16>,
 }
 
@@ -435,8 +463,8 @@ struct DexAddLiquidityRequest {
     provider: String,
     auth: SignedActionAuthorization,
     token_symbol: String,
-    anet_amount_ants: u64,
-    token_amount_units: u64,
+    anet_amount_ants: JsonU64Amount,
+    token_amount_units: JsonU64Amount,
 }
 
 #[derive(Debug, Deserialize)]
@@ -450,7 +478,7 @@ struct DexRemoveLiquidityRequest {
 #[derive(Debug, Deserialize)]
 struct DexSwapQuoteRequest {
     token_symbol: String,
-    amount_in: u64,
+    amount_in: JsonU64Amount,
     anet_to_token: bool,
 }
 
@@ -459,9 +487,9 @@ struct DexSwapExecuteRequest {
     trader: String,
     auth: SignedActionAuthorization,
     token_symbol: String,
-    amount_in: u64,
+    amount_in: JsonU64Amount,
     anet_to_token: bool,
-    min_amount_out: Option<u64>,
+    min_amount_out: Option<JsonU64Amount>,
     deadline_block: Option<u64>,
 }
 
@@ -469,14 +497,14 @@ struct DexSwapExecuteRequest {
 struct DexWrapRequest {
     wallet: String,
     auth: SignedActionAuthorization,
-    amount_ants: u64,
+    amount_ants: JsonU64Amount,
 }
 
 #[derive(Debug, Deserialize)]
 struct DexUnwrapRequest {
     wallet: String,
     auth: SignedActionAuthorization,
-    amount_units: u64,
+    amount_units: JsonU64Amount,
 }
 
 #[derive(Debug, Serialize)]
@@ -3760,6 +3788,14 @@ async fn post_dex_create_pool(
 
     let token_symbol =
         crate::dex::normalize_token_symbol(&request.token_symbol).map_err(bad_request)?;
+    let anet_amount_ants = request
+        .anet_amount_ants
+        .as_u64("anet_amount_ants")
+        .map_err(bad_request)?;
+    let token_amount_units = request
+        .token_amount_units
+        .as_u64("token_amount_units")
+        .map_err(bad_request)?;
     let auth_wallet = verify_bound_action(
         &context,
         "dex_create_pool",
@@ -3768,8 +3804,8 @@ async fn post_dex_create_pool(
             "route": "dex_create_pool",
             "provider": request.provider.trim().to_uppercase(),
             "token_symbol": token_symbol.clone(),
-            "anet_amount_ants": request.anet_amount_ants,
-            "token_amount_units": request.token_amount_units,
+            "anet_amount_ants": request.anet_amount_ants.payload_value(),
+            "token_amount_units": request.token_amount_units.payload_value(),
             "fee_bps": request.fee_bps,
         }),
     )
@@ -3785,8 +3821,8 @@ async fn post_dex_create_pool(
         .dex_create_pool(
             &request.provider,
             &token_symbol,
-            request.anet_amount_ants,
-            request.token_amount_units,
+            anet_amount_ants,
+            token_amount_units,
             request.fee_bps,
         )
         .map_err(bad_request)?;
@@ -3810,6 +3846,10 @@ async fn post_dex_wrap(
     }
 
     let wallet = request.wallet.trim().to_uppercase();
+    let amount_ants = request
+        .amount_ants
+        .as_u64("amount_ants")
+        .map_err(bad_request)?;
     let auth_wallet = verify_bound_action(
         &context,
         "dex_wrap",
@@ -3817,7 +3857,7 @@ async fn post_dex_wrap(
         serde_json::json!({
             "route": "dex_wrap",
             "wallet": wallet.clone(),
-            "amount_ants": request.amount_ants,
+            "amount_ants": request.amount_ants.payload_value(),
         }),
     )
     .await?;
@@ -3829,7 +3869,7 @@ async fn post_dex_wrap(
 
     let mut state = context.state.write().await;
     let wanet_balance = state
-        .dex_wrap_anet(&wallet, request.amount_ants)
+        .dex_wrap_anet(&wallet, amount_ants)
         .map_err(bad_request)?;
     let anet_balance = state
         .account_view(&wallet)
@@ -3841,7 +3881,7 @@ async fn post_dex_wrap(
         Json(DexWrapResponse {
             wallet,
             wrapped_symbol: state::WANET_SYMBOL.to_owned(),
-            amount_ants: request.amount_ants,
+            amount_ants,
             wanet_balance,
             anet_balance,
         }),
@@ -3865,6 +3905,10 @@ async fn post_dex_unwrap(
     }
 
     let wallet = request.wallet.trim().to_uppercase();
+    let amount_units = request
+        .amount_units
+        .as_u64("amount_units")
+        .map_err(bad_request)?;
     let auth_wallet = verify_bound_action(
         &context,
         "dex_unwrap",
@@ -3872,7 +3916,7 @@ async fn post_dex_unwrap(
         serde_json::json!({
             "route": "dex_unwrap",
             "wallet": wallet.clone(),
-            "amount_units": request.amount_units,
+            "amount_units": request.amount_units.payload_value(),
         }),
     )
     .await?;
@@ -3884,7 +3928,7 @@ async fn post_dex_unwrap(
 
     let mut state = context.state.write().await;
     let anet_raw_balance = state
-        .dex_unwrap_wanet(&wallet, request.amount_units)
+        .dex_unwrap_wanet(&wallet, amount_units)
         .map_err(bad_request)?;
     let wanet_balance = state
         .accounts
@@ -3897,7 +3941,7 @@ async fn post_dex_unwrap(
         Json(DexUnwrapResponse {
             wallet,
             wrapped_symbol: state::WANET_SYMBOL.to_owned(),
-            amount_units: request.amount_units,
+            amount_units,
             wanet_balance,
             anet_balance: state::format_anet_fixed(anet_raw_balance),
         }),
@@ -3922,6 +3966,14 @@ async fn post_dex_add_liquidity(
 
     let token_symbol =
         crate::dex::normalize_token_symbol(&request.token_symbol).map_err(bad_request)?;
+    let anet_amount_ants = request
+        .anet_amount_ants
+        .as_u64("anet_amount_ants")
+        .map_err(bad_request)?;
+    let token_amount_units = request
+        .token_amount_units
+        .as_u64("token_amount_units")
+        .map_err(bad_request)?;
     let auth_wallet = verify_bound_action(
         &context,
         "dex_add_liquidity",
@@ -3930,8 +3982,8 @@ async fn post_dex_add_liquidity(
             "route": "dex_add_liquidity",
             "provider": request.provider.trim().to_uppercase(),
             "token_symbol": token_symbol.clone(),
-            "anet_amount_ants": request.anet_amount_ants,
-            "token_amount_units": request.token_amount_units,
+            "anet_amount_ants": request.anet_amount_ants.payload_value(),
+            "token_amount_units": request.token_amount_units.payload_value(),
         }),
     )
     .await?;
@@ -3946,8 +3998,8 @@ async fn post_dex_add_liquidity(
         .dex_add_liquidity(
             &request.provider,
             &token_symbol,
-            request.anet_amount_ants,
-            request.token_amount_units,
+            anet_amount_ants,
+            token_amount_units,
         )
         .map_err(bad_request)?;
 
@@ -4007,13 +4059,10 @@ async fn post_dex_swap_quote(
     AxumState(context): AxumState<RpcContext>,
     Json(request): Json<DexSwapQuoteRequest>,
 ) -> Result<impl IntoResponse, (StatusCode, Json<ApiError>)> {
+    let amount_in = request.amount_in.as_u64("amount_in").map_err(bad_request)?;
     let state = context.state.read().await;
     let quote = state
-        .dex_quote(
-            &request.token_symbol,
-            request.amount_in,
-            request.anet_to_token,
-        )
+        .dex_quote(&request.token_symbol, amount_in, request.anet_to_token)
         .map_err(bad_request)?;
 
     Ok((StatusCode::OK, Json(quote)).into_response())
@@ -4036,6 +4085,18 @@ async fn post_dex_swap_execute(
 
     let token_symbol =
         crate::dex::normalize_token_symbol(&request.token_symbol).map_err(bad_request)?;
+    let amount_in = request.amount_in.as_u64("amount_in").map_err(bad_request)?;
+    let min_amount_out = request
+        .min_amount_out
+        .as_ref()
+        .map(|amount| amount.as_u64("min_amount_out"))
+        .transpose()
+        .map_err(bad_request)?;
+    let min_amount_out_payload = request
+        .min_amount_out
+        .as_ref()
+        .map(JsonU64Amount::payload_value)
+        .unwrap_or(serde_json::Value::Null);
     let auth_wallet = verify_bound_action(
         &context,
         "dex_swap",
@@ -4044,9 +4105,9 @@ async fn post_dex_swap_execute(
             "route": "dex_swap",
             "trader": request.trader.trim().to_uppercase(),
             "token_symbol": token_symbol.clone(),
-            "amount_in": request.amount_in,
+            "amount_in": request.amount_in.payload_value(),
             "anet_to_token": request.anet_to_token,
-            "min_amount_out": request.min_amount_out,
+            "min_amount_out": min_amount_out_payload,
             "deadline_block": request.deadline_block,
         }),
     )
@@ -4062,9 +4123,9 @@ async fn post_dex_swap_execute(
         .dex_swap(
             &request.trader,
             &token_symbol,
-            request.amount_in,
+            amount_in,
             request.anet_to_token,
-            request.min_amount_out,
+            min_amount_out,
             request.deadline_block,
         )
         .map_err(bad_request)?;
@@ -6270,6 +6331,7 @@ async fn explorer_api(AxumState(context): AxumState<RpcContext>) -> Html<String>
                 address: address.clone(),
                 ants_balance: 0,
                 anet_balance: state::format_anet_fixed(0),
+                asset_balances: std::collections::HashMap::new(),
                 sessions: 0,
                 mined_proofs: 0,
                 is_validator: false,
