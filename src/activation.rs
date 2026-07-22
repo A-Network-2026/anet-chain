@@ -227,6 +227,204 @@ pub fn write_genesis(path: &Path, genesis: &GenesisConfig) -> Result<()> {
     Ok(())
 }
 
+// ─────────────────────────────────────────────────────────────────────────────
+// Asset unlock tiers — transparent, code-enforced status (read-only reporting)
+// ─────────────────────────────────────────────────────────────────────────────
+//
+// Purpose: give users (and the app UI) a clear, honest answer to "what can I
+// do with my ANET right now, and why" WITHOUT changing any existing spend
+// enforcement. The actual gate that blocks P2P transfers and native-DEX swaps
+// today is `NodeState::ensure_eligible_account` (sessions >= MIN_SESSIONS_FOR_ANET,
+// or bridge-funded). This module is a pure, side-effect-free function that
+// mirrors that SAME rule for P2P/Swap (so reported status can never drift
+// from real enforcement), and adds a SEPARATE, independently-tunable Bridge
+// tier because bridging out to an external network is a network-readiness
+// decision, not a per-wallet session count — the live node already disables
+// the L1 burn/bridge-out endpoint network-wide (`BRIDGE_BURN_ENABLED`), so
+// defaulting the Bridge tier to "not yet announced" matches current reality
+// exactly. Every threshold defaults to today's existing behavior; operators
+// can raise `ANET_SWAP_MIN_SESSIONS` above the P2P threshold, or flip
+// `ANET_BRIDGE_UNLOCK_ANNOUNCED=true`, later WITHOUT a code change — a
+// transparent config knob, not a manual per-user approval.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AssetLockTier {
+    /// Mining balance is visible on-chain but cannot be transferred, swapped,
+    /// or bridged. Reached below `MIN_SESSIONS_FOR_ANET` and not bridge-funded.
+    Locked,
+    /// Eligible for internal Layer 1 peer-to-peer transfers only.
+    P2pEnabled,
+    /// Eligible for P2P transfers AND the internal native-DEX.
+    SwapEnabled,
+    /// Eligible for P2P, swap, AND bridging to a supported external network.
+    BridgeEnabled,
+    /// All currently-defined utility functions are available.
+    FullyUnlocked,
+}
+
+impl AssetLockTier {
+    /// Reserved canonical API: a stable string form for callers that want the
+    /// tier outside of JSON (e.g. logging). The JSON wire format already gets
+    /// the same string via `#[serde(rename_all = "snake_case")]`.
+    #[allow(dead_code)]
+    pub fn label(self) -> &'static str {
+        match self {
+            AssetLockTier::Locked => "locked",
+            AssetLockTier::P2pEnabled => "p2p_enabled",
+            AssetLockTier::SwapEnabled => "swap_enabled",
+            AssetLockTier::BridgeEnabled => "bridge_enabled",
+            AssetLockTier::FullyUnlocked => "fully_unlocked",
+        }
+    }
+}
+
+/// Minimum completed sessions required for the Swap tier. Defaults to the
+/// SAME value as `MIN_SESSIONS_FOR_ANET` (today's actual DEX gate), so this is
+/// a reporting-only knob until an operator deliberately raises it above the
+/// P2P threshold via env — no existing behavior changes by default.
+pub fn swap_min_sessions() -> u64 {
+    std::env::var("ANET_SWAP_MIN_SESSIONS")
+        .ok()
+        .and_then(|value| value.trim().parse::<u64>().ok())
+        .map(|value| value.max(MIN_SESSIONS_FOR_ANET))
+        .unwrap_or(MIN_SESSIONS_FOR_ANET)
+}
+
+/// Whether official Bridge-tier unlock conditions have been announced. Off by
+/// default — matches the live node, which already disables the bridge-out
+/// endpoint network-wide regardless of any individual wallet's session count.
+pub fn bridge_unlock_announced() -> bool {
+    matches!(
+        std::env::var("ANET_BRIDGE_UNLOCK_ANNOUNCED")
+            .unwrap_or_default()
+            .trim()
+            .to_ascii_lowercase()
+            .as_str(),
+        "1" | "true" | "yes" | "on"
+    )
+}
+
+/// Human-readable description of what still gates the Bridge tier. Purely
+/// informational — shown to users so "why is this locked" is never a mystery.
+pub fn bridge_unlock_condition_label() -> String {
+    std::env::var("ANET_BRIDGE_UNLOCK_CONDITION")
+        .ok()
+        .filter(|value| !value.trim().is_empty())
+        .unwrap_or_else(|| {
+            "Bridging to external networks awaits an official mainnet unlock announcement."
+                .to_string()
+        })
+}
+
+/// Transparent, per-wallet unlock status. Every field is derived from
+/// already-enforced chain rules (see module docs) — nothing here can grant an
+/// action the real gates would refuse, and nothing here can refuse an action
+/// the real gates would allow.
+#[derive(Debug, Clone, Serialize)]
+pub struct AssetUnlockStatus {
+    pub tier: AssetLockTier,
+    pub sessions: u64,
+    pub sessions_required_for_p2p: u64,
+    pub sessions_required_for_swap: u64,
+    pub bridge_funded: bool,
+    pub p2p_enabled: bool,
+    pub swap_enabled: bool,
+    pub bridge_enabled: bool,
+    pub bridge_unlock_condition: String,
+    pub reason: String,
+    pub sessions_remaining_for_p2p: u64,
+    pub sessions_remaining_for_swap: u64,
+    pub available_actions: Vec<&'static str>,
+    pub unavailable_actions: Vec<&'static str>,
+}
+
+/// Computes the transparent unlock status for a wallet. `ants_balance` is
+/// accepted (rather than derived here) so the caller can pass the SAME value
+/// already returned by `/accounts/:address`, keeping the two responses
+/// consistent by construction.
+pub fn compute_asset_unlock_status(
+    sessions: u64,
+    bridge_funded: bool,
+    ants_balance: u64,
+) -> AssetUnlockStatus {
+    let p2p_required = MIN_SESSIONS_FOR_ANET;
+    let swap_required = swap_min_sessions();
+    // Mirrors `NodeState::ensure_eligible_account` exactly: bridge-funded
+    // wallets paid real value and are exempt from the mined-ANTS session gate.
+    let p2p_enabled = bridge_funded || sessions >= p2p_required;
+    let swap_enabled = bridge_funded || sessions >= swap_required;
+    let bridge_enabled = swap_enabled && bridge_unlock_announced();
+
+    let tier = if bridge_enabled {
+        // Reserved for when a distinct "fully unlocked" milestone (beyond
+        // bridge access) is defined; today Bridge implies Fully Unlocked.
+        AssetLockTier::FullyUnlocked
+    } else if swap_enabled {
+        AssetLockTier::SwapEnabled
+    } else if p2p_enabled {
+        AssetLockTier::P2pEnabled
+    } else {
+        AssetLockTier::Locked
+    };
+
+    let mut available = Vec::new();
+    let mut unavailable = Vec::new();
+    available.push("view_balance");
+    if p2p_enabled {
+        available.push("p2p_transfer");
+    } else {
+        unavailable.push("p2p_transfer");
+    }
+    if swap_enabled {
+        available.push("native_dex_swap");
+    } else {
+        unavailable.push("native_dex_swap");
+    }
+    if bridge_enabled {
+        available.push("bridge_to_external_network");
+    } else {
+        unavailable.push("bridge_to_external_network");
+    }
+
+    let reason = if bridge_funded {
+        "Wallet received a backed bridge credit and is exempt from the mining session gate."
+            .to_string()
+    } else if tier == AssetLockTier::Locked {
+        format!(
+            "This wallet has completed {sessions} of the {p2p_required} sessions required to unlock transfers. \
+             Mined ANTS remain visible but cannot be transferred, swapped, or bridged until then."
+        )
+    } else if tier == AssetLockTier::P2pEnabled {
+        format!(
+            "P2P transfers are unlocked ({sessions} sessions completed). \
+             {} more session(s) are required to unlock the native DEX.",
+            swap_required.saturating_sub(sessions)
+        )
+    } else {
+        "P2P transfers and the native DEX are unlocked. Bridging to external networks awaits an official unlock."
+            .to_string()
+    };
+
+    let _ = ants_balance; // reserved for a future "locked balance visibility" nuance
+
+    AssetUnlockStatus {
+        tier,
+        sessions,
+        sessions_required_for_p2p: p2p_required,
+        sessions_required_for_swap: swap_required,
+        bridge_funded,
+        p2p_enabled,
+        swap_enabled,
+        bridge_enabled,
+        bridge_unlock_condition: bridge_unlock_condition_label(),
+        reason,
+        sessions_remaining_for_p2p: p2p_required.saturating_sub(sessions),
+        sessions_remaining_for_swap: swap_required.saturating_sub(sessions),
+        available_actions: available,
+        unavailable_actions: unavailable,
+    }
+}
+
 #[cfg(test)]
 mod emission_tests {
     use super::*;
@@ -327,6 +525,64 @@ mod emission_tests {
         assert_eq!(capped_session_reward_ants(0, MAX_SUPPLY_ANTS + 1), 0);
         // Below the cap, the clamp is a no-op on the normal schedule.
         assert_eq!(capped_session_reward_ants(0, 0), LAUNCH_REWARD_ANTS);
+    }
+}
+
+#[cfg(test)]
+mod asset_unlock_status_tests {
+    use super::*;
+
+    // NOTE: intentionally does not set ANET_SWAP_MIN_SESSIONS /
+    // ANET_BRIDGE_UNLOCK_ANNOUNCED — cargo test runs in one process, so
+    // mutating shared env vars would be flaky under parallel tests. These
+    // tests exercise the documented DEFAULTS only.
+
+    #[test]
+    fn below_threshold_is_locked_with_no_actions() {
+        let status = compute_asset_unlock_status(999, false, 0);
+        assert_eq!(status.tier, AssetLockTier::Locked);
+        assert!(!status.p2p_enabled);
+        assert!(!status.swap_enabled);
+        assert!(!status.bridge_enabled);
+        assert_eq!(status.sessions_remaining_for_p2p, 1);
+        assert!(status.available_actions.contains(&"view_balance"));
+        assert!(!status.available_actions.contains(&"p2p_transfer"));
+        assert!(status.unavailable_actions.contains(&"p2p_transfer"));
+        assert!(status.unavailable_actions.contains(&"native_dex_swap"));
+        assert!(status.unavailable_actions.contains(&"bridge_to_external_network"));
+    }
+
+    #[test]
+    fn min_sessions_unlocks_p2p_and_swap_by_default() {
+        // Default swap threshold == MIN_SESSIONS_FOR_ANET, matching today's
+        // single `ensure_eligible_account` gate exactly (no behavior change).
+        let status = compute_asset_unlock_status(MIN_SESSIONS_FOR_ANET, false, 0);
+        assert_eq!(status.tier, AssetLockTier::SwapEnabled);
+        assert!(status.p2p_enabled);
+        assert!(status.swap_enabled);
+        // Bridge stays locked by default even once P2P/Swap unlock — matches
+        // the live node's network-wide bridge-out disable.
+        assert!(!status.bridge_enabled);
+        assert!(status.available_actions.contains(&"native_dex_swap"));
+        assert!(status.unavailable_actions.contains(&"bridge_to_external_network"));
+    }
+
+    #[test]
+    fn bridge_funded_wallet_is_exempt_from_session_gate() {
+        let status = compute_asset_unlock_status(0, true, 500_000);
+        assert!(status.bridge_funded);
+        assert!(status.p2p_enabled);
+        assert!(status.swap_enabled);
+        assert_eq!(status.tier, AssetLockTier::SwapEnabled);
+    }
+
+    #[test]
+    fn tier_labels_are_stable_strings() {
+        assert_eq!(AssetLockTier::Locked.label(), "locked");
+        assert_eq!(AssetLockTier::P2pEnabled.label(), "p2p_enabled");
+        assert_eq!(AssetLockTier::SwapEnabled.label(), "swap_enabled");
+        assert_eq!(AssetLockTier::BridgeEnabled.label(), "bridge_enabled");
+        assert_eq!(AssetLockTier::FullyUnlocked.label(), "fully_unlocked");
     }
 }
 

@@ -322,6 +322,36 @@ struct AdminEvmActivityResponse {
     new_block_triggered: bool,
 }
 
+/// Request body for POST /admin/protocol/update.
+/// Seals a protocol/whitepaper update's document hash into a block event, so
+/// "version X.Y was published with hash Z" becomes an independently verifiable
+/// historical fact rather than only a claim on a website. Records no balance
+/// change and moves no funds.
+#[derive(Debug, Deserialize)]
+struct AdminProtocolUpdateRequest {
+    /// Must match ANET_DEX_ADMIN_KEY env var.
+    admin_key: String,
+    /// Human version label, e.g. "4.2".
+    version: String,
+    /// Short title of the update.
+    title: String,
+    /// SHA-256 hex digest of the published document this update refers to
+    /// (e.g. the whitepaper.html source at publish time).
+    document_sha256: String,
+}
+
+#[derive(Debug, Serialize)]
+struct AdminProtocolUpdateResponse {
+    ok: bool,
+    version: String,
+    document_sha256: String,
+    /// L1 block event label recorded.
+    block_event: String,
+    /// Whether a new block was triggered (false if this document hash was
+    /// already sealed this session).
+    new_block_triggered: bool,
+}
+
 /// Response for GET /bridge/evm/credit/:evm_tx_hash (public lookup).
 #[derive(Debug, Serialize)]
 struct BridgeEvmCreditLookupResponse {
@@ -867,6 +897,10 @@ pub async fn run_server(state: SharedState, bind_addr: SocketAddr) -> Result<()>
         .route("/sync/head", get(get_sync_head))
         .route("/accounts/:address", get(get_account))
         .route("/accounts/:address/activity", get(get_account_activity))
+        .route(
+            "/accounts/:address/unlock-status",
+            get(get_account_unlock_status),
+        )
         .route("/transactions", post(post_transaction))
         .route("/transaction", post(post_transaction))
         .route("/dex/pools", get(get_dex_pools))
@@ -877,6 +911,7 @@ pub async fn run_server(state: SharedState, bind_addr: SocketAddr) -> Result<()>
             post(post_admin_bridge_evm_credit),
         )
         .route("/admin/evm/activity", post(post_admin_evm_activity))
+        .route("/admin/protocol/update", post(post_admin_protocol_update))
         .route(
             "/bridge/evm/credit/:evm_tx_hash",
             get(get_bridge_evm_credit_lookup),
@@ -1999,6 +2034,33 @@ async fn get_account(
         .ok_or_else(|| not_found(format!("account {address} not found")))
 }
 
+/// GET /accounts/:address/unlock-status — transparent, code-enforced asset
+/// lock tier (Locked / P2P-enabled / Swap-enabled / Bridge-enabled / Fully
+/// unlocked). Pure reporting: mirrors `NodeState::ensure_eligible_account`
+/// exactly, so this can never say "unlocked" for a wallet the chain would
+/// still refuse, or vice versa. See `activation::compute_asset_unlock_status`.
+async fn get_account_unlock_status(
+    Path(address): Path<String>,
+    AxumState(context): AxumState<RpcContext>,
+) -> Result<impl IntoResponse, (StatusCode, Json<ApiError>)> {
+    let address = address.trim().to_uppercase();
+    if !crate::transaction::is_valid_anet_wallet(&address) {
+        return Err(bad_request("invalid ANET wallet address"));
+    }
+
+    let state = context.state.read().await;
+    let view = state
+        .account_view(&address)
+        .ok_or_else(|| not_found(format!("account {address} not found")))?;
+    let bridge_funded = state.bridge_funded_accounts.contains(&address);
+    let status = crate::activation::compute_asset_unlock_status(
+        view.sessions,
+        bridge_funded,
+        view.ants_balance,
+    );
+    Ok(Json(status).into_response())
+}
+
 async fn get_account_activity(
     Path(address): Path<String>,
     Query(query): Query<AccountActivityQuery>,
@@ -2608,6 +2670,107 @@ async fn post_admin_evm_activity(
             ok: true,
             activity_type,
             evm_tx_hash: evm_tx_hash_normalized,
+            block_event: event_label,
+            new_block_triggered: true,
+        }),
+    ))
+}
+
+/// POST /admin/protocol/update — Seals a protocol/whitepaper update's document
+/// hash into a block event on the ANET L1 chain. Guarded by `ANET_DEX_ADMIN_KEY`.
+/// This moves no funds and changes no balance; it is the same lightweight
+/// block-event pattern as `/admin/evm/activity`, used here to make published
+/// protocol/whitepaper versions independently verifiable against chain
+/// history instead of only a claim on a website.
+async fn post_admin_protocol_update(
+    headers: HeaderMap,
+    AxumState(context): AxumState<RpcContext>,
+    Json(request): Json<AdminProtocolUpdateRequest>,
+) -> Result<impl IntoResponse, (StatusCode, Json<ApiError>)> {
+    if request_prefers_html(&headers) {
+        return Err(bad_request(anyhow::anyhow!(
+            "HTML requests are not supported for this endpoint"
+        )));
+    }
+
+    let expected_key = dex_admin_key_required()?;
+    if !constant_time_key_eq(request.admin_key.trim(), &expected_key) {
+        record_app_activity(
+            &context,
+            "protocol_update_rejected_invalid_admin_key",
+            None,
+            Some("/admin/protocol/update"),
+        )
+        .await;
+        return Err(unauthorized("invalid admin key".to_owned()));
+    }
+
+    let version = request.version.trim();
+    if version.is_empty() || version.chars().count() > 16 {
+        return Err(bad_request(anyhow::anyhow!(
+            "version must be 1-16 characters"
+        )));
+    }
+    let title: String = request.title.trim().chars().take(120).collect();
+    if title.is_empty() {
+        return Err(bad_request(anyhow::anyhow!("title is required")));
+    }
+    let document_sha256 = request.document_sha256.trim().to_lowercase();
+    let hash_valid = document_sha256.len() == 64
+        && document_sha256.chars().all(|c| c.is_ascii_hexdigit());
+    if !hash_valid {
+        return Err(bad_request(anyhow::anyhow!(
+            "document_sha256 must be a 64-character hex SHA-256 digest"
+        )));
+    }
+
+    let mut state = context.state.write().await;
+
+    // Idempotency: sealing the SAME document hash twice records only one
+    // block event this session (mirrors post_admin_evm_activity's dedup).
+    if state
+        .processed_protocol_update_hashes
+        .contains(&document_sha256)
+    {
+        let event_label = format!(
+            "Protocol: v{version} \"{title}\" (sha256 {})",
+            &document_sha256[..16]
+        );
+        return Ok((
+            StatusCode::OK,
+            Json(AdminProtocolUpdateResponse {
+                ok: true,
+                version: version.to_owned(),
+                document_sha256,
+                block_event: event_label,
+                new_block_triggered: false,
+            }),
+        ));
+    }
+
+    let event_label = format!(
+        "Protocol: v{version} \"{title}\" (sha256 {})",
+        &document_sha256[..16]
+    );
+    state.pending_block_event = Some(event_label.clone());
+    state.pending_state_commit = true;
+
+    state
+        .processed_protocol_update_hashes
+        .insert(document_sha256.clone());
+
+    state.record_app_activity_event(
+        "protocol_update_block_event",
+        None,
+        Some(&format!("v{version}: {title}")),
+    );
+
+    Ok((
+        StatusCode::OK,
+        Json(AdminProtocolUpdateResponse {
+            ok: true,
+            version: version.to_owned(),
+            document_sha256,
             block_event: event_label,
             new_block_triggered: true,
         }),

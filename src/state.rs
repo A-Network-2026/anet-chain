@@ -341,6 +341,12 @@ pub struct NodeState {
     /// In-memory dedup set for EVM wallet activity events (send/swap) — prevents
     /// duplicate block events for the same BSC tx hash within a server session.
     pub processed_evm_activity_hashes: HashSet<String>,
+    /// In-memory dedup set for protocol/whitepaper update attestations — prevents
+    /// duplicate block events for the same document hash within a server session.
+    /// See `/admin/protocol/update` — sealing a version's document hash into a
+    /// block makes "whitepaper vX.Y was published with hash Z at block N" an
+    /// independently verifiable historical fact, not just a claim on a website.
+    pub processed_protocol_update_hashes: HashSet<String>,
     /// Addresses that have received at least one EVM bridge credit. These
     /// holders paid real value (USDC/BNB) for their ANET, so — unlike mined
     /// ANTS — their balance is NOT subject to the `MIN_SESSIONS_FOR_ANET`
@@ -475,6 +481,7 @@ impl NodeState {
             pending_mining_proofs: Vec::new(),
             processed_evm_bridge_hashes,
             processed_evm_activity_hashes: HashSet::new(),
+            processed_protocol_update_hashes: HashSet::new(),
             bridge_funded_accounts,
             mined_proof_counts,
             session_commitment: None,
