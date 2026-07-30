@@ -28,6 +28,7 @@ use tower_http::{
 
 use crate::{
     bridge_vault, db,
+    events::ChainEvent,
     state::{self, AccountView, SharedState},
     token::Anrc20TokenView,
     transaction::{
@@ -238,10 +239,15 @@ struct AccountActivityQuery {
 /// A wallet's activity is derived from immutable blocks plus the current
 /// mempool. It is intentionally not a separate mutable ledger, so reinstalling
 /// or upgrading a client can always reconstruct the same account history.
+///
+/// `transaction_type` / `direction` are plain `String` (not `&'static str`)
+/// because DEX activity (swaps, liquidity, pool creation, app activity) is
+/// merged in from `ChainEvent`s alongside plain wallet transfers; those event
+/// types are read at runtime from `event.event_type`.
 #[derive(Debug, Serialize)]
 struct AccountActivityItem {
-    transaction_type: &'static str,
-    direction: &'static str,
+    transaction_type: String,
+    direction: String,
     amount: u64,
     fee_ants: u64,
     total_debit_ants: u64,
@@ -255,6 +261,10 @@ struct AccountActivityItem {
     confirmations: u64,
     created_at: String,
     confirmed_at: Option<String>,
+    /// Raw on-chain event attributes (present only for DEX/app-activity
+    /// items), exposed as-is for full transparency/verifiability.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    event_attributes: Option<std::collections::BTreeMap<String, String>>,
 }
 
 #[derive(Debug, Serialize)]
@@ -2061,6 +2071,107 @@ async fn get_account_unlock_status(
     Ok(Json(status).into_response())
 }
 
+/// Attribute key that identifies "the wallet this event is about", per
+/// `ChainEvent::event_type`. Only event types relevant to a wallet's DEX /
+/// asset activity are considered here — consensus/session bookkeeping events
+/// (SessionMilestone, SessionActivation, ...) are intentionally excluded from
+/// wallet-facing history.
+fn chain_event_wallet_match(event: &ChainEvent, address: &str) -> bool {
+    match event.event_type.as_str() {
+        "SwapExecuted" => event.attributes.get("trader").map(String::as_str) == Some(address),
+        "LiquidityAdded" | "LiquidityRemoved" | "PoolCreated" => {
+            event.attributes.get("provider").map(String::as_str) == Some(address)
+        }
+        "AppActivity" => event.attributes.get("wallet").map(String::as_str) == Some(address),
+        "TokenTransferred" => {
+            event.attributes.get("from").map(String::as_str) == Some(address)
+                || event.attributes.get("to").map(String::as_str) == Some(address)
+        }
+        _ => false,
+    }
+}
+
+/// Builds (description, direction, from_address, to_address) for a
+/// wallet-relevant chain event. The raw attributes are still attached
+/// separately (`event_attributes`) so anyone can verify exactly what the
+/// chain recorded, independent of this description text.
+fn describe_chain_event(event: &ChainEvent, address: &str) -> (String, String, String, String) {
+    let get = |k: &str| event.attributes.get(k).cloned().unwrap_or_default();
+    match event.event_type.as_str() {
+        "SwapExecuted" => (
+            format!(
+                "DEX swap {} on pool {} (in {}, out {})",
+                get("direction"),
+                get("pair_id"),
+                get("amount_in"),
+                get("amount_out")
+            ),
+            "activity".to_owned(),
+            get("trader"),
+            String::new(),
+        ),
+        "LiquidityAdded" => (
+            format!(
+                "Added liquidity to {} pool (+{} LP units)",
+                get("pair_id"),
+                get("lp_minted")
+            ),
+            "activity".to_owned(),
+            get("provider"),
+            String::new(),
+        ),
+        "LiquidityRemoved" => (
+            format!(
+                "Removed liquidity from {} pool (-{} LP units, received {} ANTS + {} token units)",
+                get("pair_id"),
+                get("lp_burned"),
+                get("anet_amount_ants"),
+                get("token_amount_units")
+            ),
+            "activity".to_owned(),
+            get("provider"),
+            String::new(),
+        ),
+        "PoolCreated" => (
+            format!("Created new {} pool ({})", get("pair_id"), get("token_symbol")),
+            "activity".to_owned(),
+            get("provider"),
+            String::new(),
+        ),
+        "TokenTransferred" => {
+            let from = get("from");
+            let to = get("to");
+            let outgoing = from == address;
+            (
+                format!("{} {} token transfer", get("amount"), get("symbol")),
+                (if outgoing { "outgoing" } else { "incoming" }).to_owned(),
+                from,
+                to,
+            )
+        }
+        "AppActivity" => {
+            let action = get("action");
+            let detail = get("detail");
+            (
+                if detail.is_empty() {
+                    format!("App activity: {action}")
+                } else {
+                    format!("App activity: {action} ({detail})")
+                },
+                "activity".to_owned(),
+                get("wallet"),
+                String::new(),
+            )
+        }
+        other => (
+            format!("Chain event: {other}"),
+            "activity".to_owned(),
+            String::new(),
+            String::new(),
+        ),
+    }
+}
+
 async fn get_account_activity(
     Path(address): Path<String>,
     Query(query): Query<AccountActivityQuery>,
@@ -2102,8 +2213,8 @@ async fn get_account_activity(
         }
         let outgoing = tx.from == address;
         activity.push(AccountActivityItem {
-            transaction_type: "wallet_transfer",
-            direction: if outgoing { "outgoing" } else { "incoming" },
+            transaction_type: "wallet_transfer".to_owned(),
+            direction: (if outgoing { "outgoing" } else { "incoming" }).to_owned(),
             amount: tx.amount_ants,
             fee_ants: tx.fee_ants,
             total_debit_ants: if outgoing {
@@ -2125,23 +2236,55 @@ async fn get_account_activity(
             confirmations: 0,
             created_at: tx.timestamp.to_rfc3339(),
             confirmed_at: None,
+            event_attributes: None,
+        });
+    }
+
+    // DEX swaps / liquidity / pool-create / app activity are recorded as
+    // ChainEvents rather than Transactions, so they need a separate merge.
+    // Pending ones sit in `pending_events` until the next block seals them
+    // (mirrors the mempool "queued" treatment above).
+    for event in state.pending_events.iter().rev() {
+        if !chain_event_wallet_match(event, &address) {
+            continue;
+        }
+        let (description, direction, from_address, to_address) =
+            describe_chain_event(event, &address);
+        activity.push(AccountActivityItem {
+            transaction_type: event.event_type.clone(),
+            direction,
+            amount: 0,
+            fee_ants: 0,
+            total_debit_ants: 0,
+            from_address,
+            to_address,
+            description,
+            status: "queued",
+            tx_hash: event.tx_hash.clone().unwrap_or_default(),
+            block_number: None,
+            block_hash: None,
+            confirmations: 0,
+            created_at: event.timestamp.to_rfc3339(),
+            confirmed_at: None,
+            event_attributes: Some(event.attributes.clone()),
         });
     }
 
     // Walking the canonical chain backwards gives deterministic newest-first
     // history and retains every transfer for the lifetime of the chain.
     for block in state.blocks.iter().rev() {
+        let confirmations = tip_height
+            .map(|tip| tip.saturating_sub(block.block_height).saturating_add(1))
+            .unwrap_or(0);
+
         for tx in block.transactions.iter().rev() {
             if tx.from != address && tx.to != address {
                 continue;
             }
             let outgoing = tx.from == address;
-            let confirmations = tip_height
-                .map(|tip| tip.saturating_sub(block.block_height).saturating_add(1))
-                .unwrap_or(0);
             activity.push(AccountActivityItem {
-                transaction_type: "wallet_transfer",
-                direction: if outgoing { "outgoing" } else { "incoming" },
+                transaction_type: "wallet_transfer".to_owned(),
+                direction: (if outgoing { "outgoing" } else { "incoming" }).to_owned(),
                 amount: tx.amount_ants,
                 fee_ants: tx.fee_ants,
                 total_debit_ants: if outgoing {
@@ -2166,6 +2309,33 @@ async fn get_account_activity(
                 confirmations,
                 created_at: tx.timestamp.to_rfc3339(),
                 confirmed_at: Some(block.epoch_end.to_rfc3339()),
+                event_attributes: None,
+            });
+        }
+
+        for event in block.events.iter().rev() {
+            if !chain_event_wallet_match(event, &address) {
+                continue;
+            }
+            let (description, direction, from_address, to_address) =
+                describe_chain_event(event, &address);
+            activity.push(AccountActivityItem {
+                transaction_type: event.event_type.clone(),
+                direction,
+                amount: 0,
+                fee_ants: 0,
+                total_debit_ants: 0,
+                from_address,
+                to_address,
+                description,
+                status: "confirmed",
+                tx_hash: event.tx_hash.clone().unwrap_or_default(),
+                block_number: Some(block.block_height),
+                block_hash: Some(block.hash.clone()),
+                confirmations,
+                created_at: event.timestamp.to_rfc3339(),
+                confirmed_at: Some(block.epoch_end.to_rfc3339()),
+                event_attributes: Some(event.attributes.clone()),
             });
         }
     }
@@ -8589,4 +8759,89 @@ PY</pre>
         signature = signature,
     );
     Html(body)
+}
+
+#[cfg(test)]
+mod account_activity_tests {
+    use super::{chain_event_wallet_match, describe_chain_event, ChainEvent};
+
+    fn event(event_type: &str, attrs: &[(&str, &str)]) -> ChainEvent {
+        let mut e = ChainEvent::new(event_type);
+        for (k, v) in attrs {
+            e = e.attr(k, v.to_string());
+        }
+        e
+    }
+
+    #[test]
+    fn swap_executed_matches_only_the_trader() {
+        let e = event("SwapExecuted", &[("trader", "ANETAAAA"), ("pair_id", "ANET/USDT")]);
+        assert!(chain_event_wallet_match(&e, "ANETAAAA"));
+        assert!(!chain_event_wallet_match(&e, "ANETBBBB"));
+    }
+
+    #[test]
+    fn liquidity_and_pool_events_match_provider() {
+        for kind in ["LiquidityAdded", "LiquidityRemoved", "PoolCreated"] {
+            let e = event(kind, &[("provider", "ANETPROVIDER"), ("pair_id", "ANET/USDC")]);
+            assert!(chain_event_wallet_match(&e, "ANETPROVIDER"), "{kind} should match provider");
+            assert!(!chain_event_wallet_match(&e, "ANETOTHER"), "{kind} should not match unrelated wallet");
+        }
+    }
+
+    #[test]
+    fn app_activity_matches_wallet_attribute() {
+        let e = event("AppActivity", &[("action", "web_dex_swap"), ("wallet", "ANETUSER")]);
+        assert!(chain_event_wallet_match(&e, "ANETUSER"));
+        assert!(!chain_event_wallet_match(&e, "ANETSOMEONEELSE"));
+    }
+
+    #[test]
+    fn token_transferred_matches_either_side() {
+        let e = event("TokenTransferred", &[("symbol", "USDT"), ("from", "ANETSENDER"), ("to", "ANETRECEIVER"), ("amount", "500")]);
+        assert!(chain_event_wallet_match(&e, "ANETSENDER"));
+        assert!(chain_event_wallet_match(&e, "ANETRECEIVER"));
+        assert!(!chain_event_wallet_match(&e, "ANETBYSTANDER"));
+    }
+
+    #[test]
+    fn unrelated_event_types_never_match() {
+        let e = event("SessionMilestone", &[("wallet", "ANETUSER")]);
+        assert!(!chain_event_wallet_match(&e, "ANETUSER"));
+    }
+
+    #[test]
+    fn describe_swap_executed_reads_direction_and_amounts() {
+        let e = event(
+            "SwapExecuted",
+            &[
+                ("trader", "ANETTRADER"),
+                ("pair_id", "ANET/USDT"),
+                ("direction", "ANET->USDT"),
+                ("amount_in", "100000000"),
+                ("amount_out", "99000000"),
+            ],
+        );
+        let (description, direction, from, to) = describe_chain_event(&e, "ANETTRADER");
+        assert!(description.contains("ANET/USDT"));
+        assert!(description.contains("ANET->USDT"));
+        assert_eq!(direction, "activity");
+        assert_eq!(from, "ANETTRADER");
+        assert_eq!(to, "");
+    }
+
+    #[test]
+    fn describe_token_transferred_sets_outgoing_incoming_by_perspective() {
+        let e = event(
+            "TokenTransferred",
+            &[("symbol", "USDC"), ("from", "ANETSENDER"), ("to", "ANETRECEIVER"), ("amount", "42")],
+        );
+        let (_desc, direction_as_sender, from, to) = describe_chain_event(&e, "ANETSENDER");
+        assert_eq!(direction_as_sender, "outgoing");
+        assert_eq!(from, "ANETSENDER");
+        assert_eq!(to, "ANETRECEIVER");
+
+        let (_desc, direction_as_receiver, _, _) = describe_chain_event(&e, "ANETRECEIVER");
+        assert_eq!(direction_as_receiver, "incoming");
+    }
 }
