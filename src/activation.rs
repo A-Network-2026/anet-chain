@@ -163,6 +163,67 @@ pub fn lifetime_emission_ants() -> u64 {
     launch.saturating_add(post)
 }
 
+// ─────────────────────────────────────────────────────────────────────────────
+// Mined-coin vesting schedule (value-protection for wANET swaps)
+// ─────────────────────────────────────────────────────────────────────────────
+//
+// Mined (activated) ANET becomes P2P-transferable as soon as the wallet is
+// eligible, but swapping it OUT of the L1 economy (bridge burn to wANET on
+// BSC, or wrapping to WANET on the native DEX) unlocks gradually:
+//
+//   - 6-month cliff from the wallet's FIRST on-chain activation, then
+//   - 25% of the wallet's total activated coins per 3 months:
+//     6mo → 25%, 9mo → 50%, 12mo → 75%, 15mo → 100%.
+//
+// The anchor is the timestamp of the wallet's first sealed `SessionActivation`
+// credit event — an immutable on-chain record — so any node derives the same
+// unlock state from block history alone. Bridge-purchased coins (paid-for,
+// not mined) are never vested; only the mined `total_activated_ants` are.
+
+/// Milliseconds in one 30-day month (the schedule's fixed unit).
+const VESTING_MONTH_MS: i64 = 30 * 24 * 60 * 60 * 1000;
+
+/// Cliff before the first tranche unlocks: 6 months from first activation.
+pub const VESTING_CLIFF_MS: i64 = 6 * VESTING_MONTH_MS;
+
+/// Interval between tranches after the cliff: 3 months each.
+pub const VESTING_TRANCHE_MS: i64 = 3 * VESTING_MONTH_MS;
+
+/// Fraction unlocked per tranche, in basis points (25%).
+pub const VESTING_TRANCHE_BPS: u64 = 2_500;
+
+/// Fraction (basis points, 0..=10_000) of a wallet's mined coins that may be
+/// swapped to wANET, given its first-activation anchor and the current time.
+pub fn vested_fraction_bps(anchor_ms: i64, now_ms: i64) -> u64 {
+    let elapsed = now_ms.saturating_sub(anchor_ms);
+    if elapsed < VESTING_CLIFF_MS {
+        return 0;
+    }
+    let tranches = 1 + ((elapsed - VESTING_CLIFF_MS) / VESTING_TRANCHE_MS) as u64;
+    (tranches.saturating_mul(VESTING_TRANCHE_BPS)).min(10_000)
+}
+
+/// ANTS still locked for wANET swaps: the unvested share of the wallet's
+/// mined (activated) total. `None` anchor means the wallet was activated
+/// before any anchor was sealed on-chain — treated as fully unvested until
+/// its first post-upgrade activation event seals an anchor, EXCEPT when it
+/// has no mined coins at all (bridge-only wallets are never locked).
+pub fn unvested_activated_ants(
+    total_activated_ants: u64,
+    anchor_ms: Option<i64>,
+    now_ms: i64,
+) -> u64 {
+    if total_activated_ants == 0 {
+        return 0;
+    }
+    let vested_bps = match anchor_ms {
+        Some(anchor) => vested_fraction_bps(anchor, now_ms),
+        None => 0,
+    };
+    let vested = ((total_activated_ants as u128) * (vested_bps as u128) / 10_000) as u64;
+    total_activated_ants.saturating_sub(vested)
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct GenesisAccount {
     pub address: String,
@@ -583,6 +644,77 @@ mod asset_unlock_status_tests {
         assert_eq!(AssetLockTier::SwapEnabled.label(), "swap_enabled");
         assert_eq!(AssetLockTier::BridgeEnabled.label(), "bridge_enabled");
         assert_eq!(AssetLockTier::FullyUnlocked.label(), "fully_unlocked");
+    }
+}
+
+#[cfg(test)]
+mod vesting_tests {
+    use super::*;
+
+    const DAY_MS: i64 = 24 * 60 * 60 * 1000;
+
+    #[test]
+    fn nothing_vests_before_the_six_month_cliff() {
+        assert_eq!(vested_fraction_bps(0, 0), 0);
+        assert_eq!(vested_fraction_bps(0, VESTING_CLIFF_MS - 1), 0);
+        assert_eq!(vested_fraction_bps(0, 179 * DAY_MS), 0);
+    }
+
+    #[test]
+    fn tranches_unlock_25_percent_every_three_months() {
+        assert_eq!(vested_fraction_bps(0, VESTING_CLIFF_MS), 2_500);
+        assert_eq!(
+            vested_fraction_bps(0, VESTING_CLIFF_MS + VESTING_TRANCHE_MS - 1),
+            2_500
+        );
+        assert_eq!(
+            vested_fraction_bps(0, VESTING_CLIFF_MS + VESTING_TRANCHE_MS),
+            5_000
+        );
+        assert_eq!(
+            vested_fraction_bps(0, VESTING_CLIFF_MS + 2 * VESTING_TRANCHE_MS),
+            7_500
+        );
+        assert_eq!(
+            vested_fraction_bps(0, VESTING_CLIFF_MS + 3 * VESTING_TRANCHE_MS),
+            10_000
+        );
+        // Never exceeds 100%, even years later.
+        assert_eq!(vested_fraction_bps(0, 10 * 365 * DAY_MS), 10_000);
+    }
+
+    #[test]
+    fn clock_skew_before_the_anchor_stays_fully_locked() {
+        assert_eq!(vested_fraction_bps(1_000_000, 500_000), 0);
+    }
+
+    #[test]
+    fn unvested_amount_follows_the_schedule() {
+        let total = 1_000_000_u64;
+        // During the cliff: everything locked.
+        assert_eq!(unvested_activated_ants(total, Some(0), 100), total);
+        // First tranche: 75% locked.
+        assert_eq!(
+            unvested_activated_ants(total, Some(0), VESTING_CLIFF_MS),
+            750_000
+        );
+        // Fully vested after the final tranche.
+        assert_eq!(
+            unvested_activated_ants(
+                total,
+                Some(0),
+                VESTING_CLIFF_MS + 3 * VESTING_TRANCHE_MS
+            ),
+            0
+        );
+    }
+
+    #[test]
+    fn wallets_without_an_anchor_stay_locked_but_bridge_only_wallets_do_not() {
+        // Mined coins with no sealed anchor: fully locked until one seals.
+        assert_eq!(unvested_activated_ants(500, None, i64::MAX), 500);
+        // No mined coins at all (bridge-only wallet): never locked.
+        assert_eq!(unvested_activated_ants(0, None, 0), 0);
     }
 }
 

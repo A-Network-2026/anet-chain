@@ -6668,6 +6668,10 @@ async fn explorer_api(AxumState(context): AxumState<RpcContext>) -> Html<String>
                 sessions: 0,
                 mined_proofs: 0,
                 is_validator: false,
+                total_activated_ants: 0,
+                vesting_anchor_ms: None,
+                swap_vested_bps: 0,
+                swap_locked_ants: 0,
             })
         })
         .unwrap_or_else(|| {

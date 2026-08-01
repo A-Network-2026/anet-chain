@@ -190,6 +190,17 @@ pub struct AccountView {
     /// independently re-verified from chain history alone (no oracle/admin).
     pub mined_proofs: u64,
     pub is_validator: bool,
+    /// Lifetime mined (activated) ANTS credited to this wallet.
+    pub total_activated_ants: u64,
+    /// First-activation timestamp (ms) anchoring the wANET vesting schedule,
+    /// derived from sealed `SessionActivation` block events.
+    pub vesting_anchor_ms: Option<i64>,
+    /// Basis points (0..=10000) of mined coins currently vested for wANET
+    /// swap-out: 0 during the 6-month cliff, then +2500 every 3 months.
+    pub swap_vested_bps: u64,
+    /// ANTS in this wallet that cannot leave via bridge burn / DEX wrap /
+    /// ANET-out swaps yet. P2P transfers are unaffected.
+    pub swap_locked_ants: u64,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -362,6 +373,13 @@ pub struct NodeState {
     /// of mining work — the foundation for deriving issuance from on-chain
     /// history rather than a trusted Web2 feed.
     pub mined_proof_counts: HashMap<String, u64>,
+    /// Per-wallet vesting anchor for mined coins: the millisecond timestamp of
+    /// the wallet's FIRST sealed `SessionActivation` credit event. Drives the
+    /// wANET swap-out vesting schedule (6-month cliff, then 25% per 3 months —
+    /// see `activation::vested_fraction_bps`). Rebuilt purely from block
+    /// history on startup (`collect_activation_anchors`), so the schedule is
+    /// an immutable function of the chain's own records.
+    pub activation_anchors: HashMap<String, i64>,
     /// Latest in-memory session-progress commitment (a Merkle tree over EVERY
     /// miner's completed-session count, including sub-threshold miners). The
     /// root is sealed on-chain as a `SessionProgressRoot` event each time it
@@ -427,6 +445,10 @@ impl NodeState {
         // Rebuild the trustless, block-derived TPoW mining ledger by
         // re-verifying every proof sealed in block history. No DB/oracle input.
         let mined_proof_counts = collect_mining_accrual_from_blocks(&blocks, &genesis.chain_id);
+        // Rebuild each wallet's first-activation vesting anchor from the
+        // sealed SessionActivation events, so the wANET vesting schedule is
+        // derived from immutable chain history alone.
+        let activation_anchors = collect_activation_anchors(&blocks);
         // Restore the last sealed session-progress root so a restart does not
         // re-emit an identical commitment before the next sync rebuilds the
         // in-memory tree.
@@ -484,6 +506,7 @@ impl NodeState {
             processed_protocol_update_hashes: HashSet::new(),
             bridge_funded_accounts,
             mined_proof_counts,
+            activation_anchors,
             session_commitment: None,
             last_session_root,
             session_committed_at: None,
@@ -1021,14 +1044,26 @@ impl NodeState {
             }
 
             if sessions_delta > 0 || credited_delta > 0 {
-                session_events.push(session_activation_event(
+                // First credited activation seals this wallet's vesting anchor.
+                let now_ms = Utc::now().timestamp_millis();
+                if credited_delta > 0 {
+                    self.activation_anchors
+                        .entry(activated.address.clone())
+                        .or_insert(now_ms);
+                }
+                let anchor_ms = self.activation_anchors.get(&activated.address).copied();
+                let mut event = session_activation_event(
                     &activated.address,
                     entry.sessions,
                     sessions_delta,
                     credited_delta,
                     entry.total_activated_ants,
                     "web2_sync",
-                ));
+                );
+                if let Some(anchor) = anchor_ms {
+                    event = event.attr("vesting_anchor_ms", anchor);
+                }
+                session_events.push(event);
             }
         }
 
@@ -1176,14 +1211,31 @@ impl NodeState {
     }
 
     pub fn account_view(&self, address: &str) -> Option<AccountView> {
-        self.accounts.get(address).map(|account| AccountView {
-            address: account.address.clone(),
-            ants_balance: account.ants_balance,
-            anet_balance: format_anet_fixed(account.ants_balance),
-            asset_balances: account.asset_balances.clone(),
-            sessions: account.sessions,
-            mined_proofs: self.mined_proof_counts.get(address).copied().unwrap_or(0),
-            is_validator: self.eligible_miners.iter().any(|miner| miner == address),
+        self.accounts.get(address).map(|account| {
+            let now_ms = Utc::now().timestamp_millis();
+            let anchor_ms = self.activation_anchors.get(address).copied();
+            let unvested = crate::activation::unvested_activated_ants(
+                account.total_activated_ants,
+                anchor_ms,
+                now_ms,
+            );
+            let vested_bps = match anchor_ms {
+                Some(anchor) => crate::activation::vested_fraction_bps(anchor, now_ms),
+                None => 0,
+            };
+            AccountView {
+                address: account.address.clone(),
+                ants_balance: account.ants_balance,
+                anet_balance: format_anet_fixed(account.ants_balance),
+                asset_balances: account.asset_balances.clone(),
+                sessions: account.sessions,
+                mined_proofs: self.mined_proof_counts.get(address).copied().unwrap_or(0),
+                is_validator: self.eligible_miners.iter().any(|miner| miner == address),
+                total_activated_ants: account.total_activated_ants,
+                vesting_anchor_ms: anchor_ms,
+                swap_vested_bps: vested_bps,
+                swap_locked_ants: unvested.min(account.ants_balance),
+            }
         })
     }
 
@@ -1579,6 +1631,8 @@ impl NodeState {
         if !crate::transaction::is_valid_anet_wallet(&normalized) {
             return Err(anyhow!("burn sender must be a valid ANET wallet"));
         }
+        // Bridging out to wANET honors the mined-coin vesting schedule.
+        self.ensure_vested_for_swap_out(&normalized, total_debit)?;
 
         // Snapshot validator set before mutable account borrows.
         let validators: Vec<String> = self.eligible_miners.clone();
@@ -1903,6 +1957,9 @@ impl NodeState {
         }
 
         let wallet = wallet.trim().to_uppercase();
+        // Wrapping is the on-ramp for swapping mined coins out to wANET, so
+        // it honors the mined-coin vesting schedule.
+        self.ensure_vested_for_swap_out(&wallet, amount_ants)?;
         let mut account = self.ensure_eligible_account(&wallet)?.clone();
         debit_anet(&mut account, amount_ants)?;
         credit_asset(&mut account, WANET_SYMBOL, amount_ants)?;
@@ -2218,6 +2275,10 @@ impl NodeState {
         let pair_id = market_pool.pair_id.clone();
         if amount_in == 0 {
             return Err(anyhow!("swap amount must be greater than zero"));
+        }
+        if anet_to_token {
+            // Swapping mined ANET into another asset honors the vesting schedule.
+            self.ensure_vested_for_swap_out(&trader, amount_in)?;
         }
 
         let (pool_token_symbol, pool_fee_bps, reserve_in, reserve_out, direction) = {
@@ -2681,6 +2742,46 @@ impl NodeState {
         Ok(account)
     }
 
+    /// Value-protection gate for moving mined coins OUT of the L1 economy
+    /// (bridge burn to wANET, DEX wrap to WANET, ANET-out swaps). The wallet's
+    /// balance after the debit must still cover the unvested share of its
+    /// mined (activated) coins: nothing unlocks for 6 months from first
+    /// activation, then 25% unlocks every 3 months. Bridge-purchased coins
+    /// are on top of the mined total and stay freely swappable; P2P transfers
+    /// are never gated by this rule.
+    fn ensure_vested_for_swap_out(&self, address: &str, debit_ants: u64) -> Result<()> {
+        let Some(account) = self.accounts.get(address) else {
+            return Ok(()); // no account -> the debit path reports its own error
+        };
+        if account.total_activated_ants == 0 {
+            return Ok(()); // bridge-only wallet: nothing mined, nothing vests
+        }
+        let now_ms = Utc::now().timestamp_millis();
+        let anchor_ms = self.activation_anchors.get(address).copied();
+        let unvested = crate::activation::unvested_activated_ants(
+            account.total_activated_ants,
+            anchor_ms,
+            now_ms,
+        )
+        .min(account.ants_balance);
+        let balance_after = account.ants_balance.saturating_sub(debit_ants);
+        if balance_after < unvested {
+            let locked_over = unvested.saturating_sub(balance_after);
+            let vested_bps = match anchor_ms {
+                Some(anchor) => crate::activation::vested_fraction_bps(anchor, now_ms),
+                None => 0,
+            };
+            return Err(anyhow!(
+                "mined coins are still vesting: this swap-out would move {} locked ANTS. \
+                 {}% of mined coins are unlocked today; the rest unlocks 25% every 3 months \
+                 after a 6-month cliff from first activation. P2P transfers are not affected.",
+                locked_over,
+                vested_bps / 100
+            ));
+        }
+        Ok(())
+    }
+
     fn emit_event(&mut self, event: ChainEvent) {
         self.pending_events.push(event);
     }
@@ -3048,6 +3149,44 @@ fn collect_mining_accrual_from_blocks(blocks: &[Block], chain_id: &str) -> HashM
         }
     }
     counts
+}
+
+/// Rebuild each wallet's first-activation vesting anchor from durable block
+/// history. The anchor is the timestamp of the wallet's FIRST sealed
+/// `SessionActivation` event that credited coins (`credited_ants > 0`);
+/// events that carry an explicit `vesting_anchor_ms` attribute use it
+/// verbatim. A pure function of the chain's own records — any node computes
+/// the same schedule from the same blocks.
+fn collect_activation_anchors(blocks: &[Block]) -> HashMap<String, i64> {
+    let mut anchors: HashMap<String, i64> = HashMap::new();
+    for block in blocks {
+        for event in &block.events {
+            if event.event_type != "SessionActivation" {
+                continue;
+            }
+            let credited = event
+                .attributes
+                .get("credited_ants")
+                .and_then(|value| value.parse::<u64>().ok())
+                .unwrap_or(0);
+            if credited == 0 {
+                continue;
+            }
+            let Some(address) = event.attributes.get("address") else {
+                continue;
+            };
+            let anchor = event
+                .attributes
+                .get("vesting_anchor_ms")
+                .and_then(|value| value.parse::<i64>().ok())
+                .unwrap_or_else(|| event.timestamp.timestamp_millis());
+            anchors
+                .entry(address.trim().to_uppercase())
+                .and_modify(|existing| *existing = (*existing).min(anchor))
+                .or_insert(anchor);
+        }
+    }
+    anchors
 }
 
 /// Recover the most recently sealed session-progress root from block history,
@@ -3943,6 +4082,37 @@ mod tests {
         // A re-sweep is NOT a bridge credit, so it must not pollute the bridge
         // idempotency dedup set.
         assert!(collect_processed_bridge_hashes(std::slice::from_ref(&block)).is_empty());
+    }
+
+    #[test]
+    fn activation_anchors_rebuild_from_sealed_events() {
+        let wallet = "ANETE53B24FD164529753D5B2CEA1251D616C923";
+        let mut first = historical_block(1, "genesis", Vec::new());
+        first.events.push(
+            crate::events::ChainEvent::new("SessionActivation")
+                .attr("address", wallet)
+                .attr("credited_ants", 5_000_u64)
+                .attr("vesting_anchor_ms", 111_i64),
+        );
+        // A later credit must NOT move the anchor.
+        let mut second = historical_block(2, "block-hash-1", Vec::new());
+        second.events.push(
+            crate::events::ChainEvent::new("SessionActivation")
+                .attr("address", wallet)
+                .attr("credited_ants", 9_000_u64)
+                .attr("vesting_anchor_ms", 999_999_i64),
+        );
+        // Session-only updates (credited_ants = 0) never seal an anchor.
+        let other = "ANET467DB4EEB1513402D5ACA10A3177FD669CAA";
+        second.events.push(
+            crate::events::ChainEvent::new("SessionActivation")
+                .attr("address", other)
+                .attr("credited_ants", 0_u64),
+        );
+
+        let anchors = super::collect_activation_anchors(&[first, second]);
+        assert_eq!(anchors.get(wallet).copied(), Some(111));
+        assert!(!anchors.contains_key(other));
     }
 
     #[test]
