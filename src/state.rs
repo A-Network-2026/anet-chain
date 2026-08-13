@@ -1515,6 +1515,22 @@ impl NodeState {
         amount_ants: u64,
         evm_tx_hash: &str,
     ) -> Result<u64> {
+        // ONE-WAY BRIDGE POLICY (protocol invariant, 2026-08-14, whitepaper
+        // v3.5): external deposits — BSC ANET/wANET, BNB, stablecoins, or any
+        // spoke-chain burn — can NEVER mint native L1 ANET again. Native ANET
+        // originates exclusively from the mining/activation schedule. Historical
+        // bridge_credit transactions already sealed in blocks remain valid and
+        // replay normally (replay applies block transactions directly and never
+        // calls this function). No env var, admin key, or signer set may bypass
+        // this refusal.
+        if one_way_bridge_in_active() {
+            return Err(anyhow!(
+                "one-way bridge policy: external deposits (wANET/BSC/spoke burns) can no \
+                 longer mint native L1 ANET. Native ANET originates only from mining. \
+                 Market-acquired wANET carries no redemption right against L1 supply."
+            ));
+        }
+
         if amount_ants == 0 {
             return Err(anyhow!("bridge credit amount must be greater than zero"));
         }
@@ -1631,78 +1647,36 @@ impl NodeState {
         if !crate::transaction::is_valid_anet_wallet(&normalized) {
             return Err(anyhow!("burn sender must be a valid ANET wallet"));
         }
+        // ONE-WAY BRIDGE POLICY: exports are reserved for eligible miners (or
+        // historical bridge-funded wallets). This closes the transfer-shuffle
+        // bypass — P2P-received coins cannot exit through a fresh wallet that
+        // never mined; the holder must reach eligibility first.
+        if !Self::allow_ineligible_wallet_test_mode() {
+            let sessions = self
+                .accounts
+                .get(&normalized)
+                .map(|a| a.sessions)
+                .unwrap_or(0);
+            if let Some(reason) = export_eligibility_error(
+                sessions,
+                self.bridge_funded_accounts.contains(&normalized),
+            ) {
+                return Err(anyhow!(reason));
+            }
+        }
         // Bridging out to wANET honors the mined-coin vesting schedule.
         self.ensure_vested_for_swap_out(&normalized, total_debit)?;
 
         // Snapshot validator set before mutable account borrows.
         let validators: Vec<String> = self.eligible_miners.clone();
-        let mut next_accounts = self.accounts.clone();
+        let new_balance = execute_bridge_burn(
+            &mut self.accounts,
+            &validators,
+            &normalized,
+            amount_ants,
+            fee_ants,
+        )?;
 
-        // Build the complete next account state off to the side so any fee
-        // credit overflow leaves the live state untouched.
-        let new_balance = {
-            let account = next_accounts
-                .get_mut(&normalized)
-                .ok_or_else(|| anyhow!("account not found"))?;
-            if account.ants_balance < total_debit {
-                return Err(anyhow!(
-                    "insufficient ANET balance: have {} ants, need {} ants \
-                     ({} bridge + {} validator fee)",
-                    account.ants_balance,
-                    total_debit,
-                    amount_ants,
-                    fee_ants
-                ));
-            }
-            debit_anet(account, total_debit)?;
-            account.ants_balance
-        };
-
-        // Distribute the validator fee. If there are no validators (genesis
-        // race or post-clawback empty set), the fee goes to the system fee
-        // reserve so it isn't lost.
-        if validators.is_empty() {
-            let reserve = next_accounts
-                .entry(SYSTEM_FEE_RESERVE_ADDRESS.to_owned())
-                .or_insert_with(|| empty_account_state(SYSTEM_FEE_RESERVE_ADDRESS.to_owned()));
-            reserve.ants_balance = reserve
-                .ants_balance
-                .checked_add(fee_ants)
-                .ok_or_else(|| anyhow!("fee reserve overflow"))?;
-        } else {
-            let n = validators.len() as u64;
-            let per = fee_ants / n;
-            let remainder = fee_ants % n;
-            if per > 0 {
-                for v in &validators {
-                    let acc = next_accounts
-                        .entry(v.clone())
-                        .or_insert_with(|| AccountState {
-                            address: v.clone(),
-                            ants_balance: 0,
-                            activated_ants: 0,
-                            total_activated_ants: 0,
-                            sessions: 0,
-                            asset_balances: HashMap::new(),
-                        });
-                    acc.ants_balance = acc
-                        .ants_balance
-                        .checked_add(per)
-                        .ok_or_else(|| anyhow!("validator fee credit overflow"))?;
-                }
-            }
-            if remainder > 0 {
-                let reserve = next_accounts
-                    .entry(SYSTEM_FEE_RESERVE_ADDRESS.to_owned())
-                    .or_insert_with(|| empty_account_state(SYSTEM_FEE_RESERVE_ADDRESS.to_owned()));
-                reserve.ants_balance = reserve
-                    .ants_balance
-                    .checked_add(remainder)
-                    .ok_or_else(|| anyhow!("fee reserve remainder overflow"))?;
-            }
-        }
-
-        self.accounts = next_accounts;
         self.pending_block_event = Some(format!(
             "Bridge: Burn {amount_ants} ants from {normalized} for BSC release \
              (+{fee_ants} ANTS validator fee, split across {} validators)",
@@ -3972,6 +3946,117 @@ fn credit_asset(account: &mut AccountState, symbol: &str, amount: u64) -> Result
     Ok(())
 }
 
+/// One-way bridge policy tripwire. `true` means every live wANET/EVM/spoke
+/// → native credit is refused at the state layer, with no env or admin
+/// override. Changing this to `false` is an intentional protocol change and
+/// must fail the accompanying invariant test.
+fn one_way_bridge_in_active() -> bool {
+    true
+}
+
+/// One-way bridge policy: native ANET may leave L1 only from an eligible
+/// miner wallet (≥ MIN_SESSIONS_FOR_ANET on-chain sessions) or a historical
+/// bridge-funded wallet. Returns the refusal reason, or None when allowed.
+/// Pure so the attack matrix is directly unit-testable.
+fn export_eligibility_error(sessions: u64, bridge_funded: bool) -> Option<String> {
+    if bridge_funded {
+        return None;
+    }
+    if sessions >= crate::activation::MIN_SESSIONS_FOR_ANET {
+        return None;
+    }
+    Some(format!(
+        "bridge export requires an eligible miner wallet: at least {} on-chain \
+         sessions are needed before native ANET can leave L1 (wallet has {})",
+        crate::activation::MIN_SESSIONS_FOR_ANET,
+        sessions
+    ))
+}
+
+/// Applies an L1 → external bridge burn to the account map: debits
+/// `amount_ants + fee_ants` from `normalized`, destroys `amount_ants` from
+/// L1 supply, and redistributes only the fee (validators, or the system fee
+/// reserve when the validator set is empty). All-or-nothing: failures leave
+/// `accounts` untouched. Free function so supply conservation is provable in
+/// unit tests without a live database.
+fn execute_bridge_burn(
+    accounts: &mut HashMap<String, AccountState>,
+    validators: &[String],
+    normalized: &str,
+    amount_ants: u64,
+    fee_ants: u64,
+) -> Result<u64> {
+    let total_debit = amount_ants
+        .checked_add(fee_ants)
+        .ok_or_else(|| anyhow!("burn amount + validator fee overflowed u64"))?;
+    let mut next_accounts = accounts.clone();
+
+    // Build the complete next account state off to the side so any fee
+    // credit overflow leaves the live state untouched.
+    let new_balance = {
+        let account = next_accounts
+            .get_mut(normalized)
+            .ok_or_else(|| anyhow!("account not found"))?;
+        if account.ants_balance < total_debit {
+            return Err(anyhow!(
+                "insufficient ANET balance: have {} ants, need {} ants \
+                 ({} bridge + {} validator fee)",
+                account.ants_balance,
+                total_debit,
+                amount_ants,
+                fee_ants
+            ));
+        }
+        debit_anet(account, total_debit)?;
+        account.ants_balance
+    };
+
+    // Distribute the validator fee. If there are no validators (genesis
+    // race or post-clawback empty set), the fee goes to the system fee
+    // reserve so it isn't lost.
+    if validators.is_empty() {
+        let reserve = next_accounts
+            .entry(SYSTEM_FEE_RESERVE_ADDRESS.to_owned())
+            .or_insert_with(|| empty_account_state(SYSTEM_FEE_RESERVE_ADDRESS.to_owned()));
+        reserve.ants_balance = reserve
+            .ants_balance
+            .checked_add(fee_ants)
+            .ok_or_else(|| anyhow!("fee reserve overflow"))?;
+    } else {
+        let n = validators.len() as u64;
+        let per = fee_ants / n;
+        let remainder = fee_ants % n;
+        if per > 0 {
+            for v in validators {
+                let acc = next_accounts.entry(v.clone()).or_insert_with(|| AccountState {
+                    address: v.clone(),
+                    ants_balance: 0,
+                    activated_ants: 0,
+                    total_activated_ants: 0,
+                    sessions: 0,
+                    asset_balances: HashMap::new(),
+                });
+                acc.ants_balance = acc
+                    .ants_balance
+                    .checked_add(per)
+                    .ok_or_else(|| anyhow!("validator fee credit overflow"))?;
+            }
+        }
+        if remainder > 0 {
+            let reserve = next_accounts
+                .entry(SYSTEM_FEE_RESERVE_ADDRESS.to_owned())
+                .or_insert_with(|| empty_account_state(SYSTEM_FEE_RESERVE_ADDRESS.to_owned()));
+            reserve.ants_balance = reserve
+                .ants_balance
+                .checked_add(remainder)
+                .ok_or_else(|| anyhow!("fee reserve remainder overflow"))?;
+        }
+    }
+
+    *accounts = next_accounts;
+    Ok(new_balance)
+}
+
 #[cfg(test)]
 mod tests {
     use std::collections::HashMap;
@@ -4151,6 +4236,110 @@ mod tests {
         assert_eq!(
             super::resolve_forwarded_recipient(&map, "ANET1111111111111111111111111111111111AA"),
             None
+        );
+    }
+
+    // ── One-way bridge policy: attack matrix ────────────────────────────
+
+    #[test]
+    fn one_way_bridge_in_policy_is_hardwired_on() {
+        // Tripwire: if someone flips the policy off, this fails loudly.
+        // Attacks 1/6/7/10 (buy wANET → request L1 credit, with or without
+        // 1,000 sessions, with or without the admin key) all funnel through
+        // queue_bridge_credit, whose first act is this refusal.
+        assert!(super::one_way_bridge_in_active());
+    }
+
+    #[test]
+    fn export_gate_blocks_ineligible_and_transfer_shuffled_wallets() {
+        let min = crate::activation::MIN_SESSIONS_FOR_ANET;
+        // Attack 2/5: buy or receive coins on a fresh wallet (or shuffle
+        // through many wallets) — none of them can export without mining.
+        assert!(super::export_eligibility_error(0, false).is_some());
+        assert!(super::export_eligibility_error(min - 1, false).is_some());
+        // Eligible miner exports (subject to vesting, tested separately).
+        assert!(super::export_eligibility_error(min, false).is_none());
+        // Historical bridge-funded wallets keep their export right.
+        assert!(super::export_eligibility_error(0, true).is_none());
+        // The refusal names the requirement so wallets can explain it.
+        let msg = super::export_eligibility_error(3, false).unwrap();
+        assert!(msg.contains(&min.to_string()));
+        assert!(msg.contains("wallet has 3"));
+    }
+
+    #[test]
+    fn bridge_burn_conserves_and_reduces_native_supply() {
+        let sender = "ANET1111111111111111111111111111111111AA".to_owned();
+        let v1 = "ANET2222222222222222222222222222222222BB".to_owned();
+        let v2 = "ANET3333333333333333333333333333333333CC".to_owned();
+        let amount = 5_0000_0000_u64; // 5 ANET
+        let fee = crate::transaction::MIN_FEE_ANTS;
+
+        let mut accounts: HashMap<String, AccountState> = HashMap::new();
+        accounts.insert(
+            sender.clone(),
+            AccountState {
+                address: sender.clone(),
+                ants_balance: amount + fee + 7,
+                activated_ants: 0,
+                total_activated_ants: 0,
+                sessions: 1_000,
+                asset_balances: HashMap::new(),
+            },
+        );
+        let total_before: u64 = accounts.values().map(|a| a.ants_balance).sum();
+
+        let new_balance = super::execute_bridge_burn(
+            &mut accounts,
+            &[v1.clone(), v2.clone()],
+            &sender,
+            amount,
+            fee,
+        )
+        .expect("burn ok");
+        assert_eq!(new_balance, 7);
+
+        // Attack 12: the exported value cannot stay spendable on L1. Exactly
+        // `amount` left native supply; only the fee was redistributed.
+        let total_after: u64 = accounts.values().map(|a| a.ants_balance).sum();
+        assert_eq!(total_before - amount, total_after);
+        assert_eq!(accounts.get(&v1).unwrap().ants_balance, fee / 2);
+        assert_eq!(accounts.get(&v2).unwrap().ants_balance, fee / 2);
+
+        // Insufficient balance is all-or-nothing: state stays untouched.
+        let snapshot = accounts.clone();
+        let err = super::execute_bridge_burn(&mut accounts, &[v1], &sender, 1_000_000, fee);
+        assert!(err.is_err());
+        assert_eq!(
+            accounts.get(&sender).unwrap().ants_balance,
+            snapshot.get(&sender).unwrap().ants_balance
+        );
+    }
+
+    #[test]
+    fn bridge_burn_fee_flows_to_reserve_without_validators() {
+        let sender = "ANET1111111111111111111111111111111111AA".to_owned();
+        let amount = 1_0000_0000_u64;
+        let fee = crate::transaction::MIN_FEE_ANTS;
+        let mut accounts: HashMap<String, AccountState> = HashMap::new();
+        accounts.insert(
+            sender.clone(),
+            AccountState {
+                address: sender.clone(),
+                ants_balance: amount + fee,
+                activated_ants: 0,
+                total_activated_ants: 0,
+                sessions: 1_000,
+                asset_balances: HashMap::new(),
+            },
+        );
+        let total_before: u64 = accounts.values().map(|a| a.ants_balance).sum();
+        super::execute_bridge_burn(&mut accounts, &[], &sender, amount, fee).expect("burn ok");
+        let total_after: u64 = accounts.values().map(|a| a.ants_balance).sum();
+        assert_eq!(total_before - amount, total_after);
+        assert_eq!(
+            accounts.get(SYSTEM_FEE_RESERVE_ADDRESS).unwrap().ants_balance,
+            fee
         );
     }
 

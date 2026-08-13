@@ -1267,7 +1267,6 @@ async fn get_network_consensus(AxumState(context): AxumState<RpcContext>) -> imp
             halving_basis: "cumulative_network_sessions",
             issuance_sources: vec![
                 "session_mining_activation",
-                "backed_1to1_evm_bridge_credit",
             ],
             admin_mint_path: "none_removed",
             session_activation_record: "immutable_on_chain_session_receipts_mint_neutral",
@@ -2547,6 +2546,31 @@ async fn post_admin_bridge_evm_credit(
         return Err(bad_request(anyhow::anyhow!(
             "HTML requests are not supported for this endpoint"
         )));
+    }
+
+    // ONE-WAY BRIDGE POLICY (2026-08-14, whitepaper v3.5): this route is
+    // permanently retired. External deposits can no longer mint native ANET,
+    // regardless of EVM_BRIDGE_CREDITS_ENABLED or the admin key — the refusal
+    // happens before any gate so no credential combination can bypass it.
+    // Historical credits remain sealed in blocks and replay normally.
+    let one_way_bridge_policy = true;
+    if one_way_bridge_policy {
+        record_app_activity(
+            &context,
+            "bridge_evm_credit_rejected_one_way_policy",
+            Some(&request.recipient),
+            Some("/admin/bridge/evm/credit"),
+        )
+        .await;
+        return Err((
+            StatusCode::GONE,
+            Json(ApiError {
+                error: "one-way bridge policy: BSC/EVM deposits can no longer mint native \
+                        L1 ANET. Native ANET originates only from mining. This route is \
+                        permanently disabled; historical credits remain on-chain."
+                    .to_owned(),
+            }),
+        ));
     }
 
     // Gate: EVM_BRIDGE_CREDITS_ENABLED must be true
@@ -4819,9 +4843,11 @@ async fn get_full_account(
 const PORTAL_ANTS_TO_WEI: u128 = 10_000_000_000; // 1 ANTS (8dp) == 1e10 wei (18dp)
 
 fn portal_credit_enabled() -> bool {
-    std::env::var("ANET_PORTAL_CREDIT_ENABLED")
-        .map(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "true" | "yes" | "on"))
-        .unwrap_or(false)
+    // ONE-WAY BRIDGE POLICY (2026-08-14, whitepaper v3.5): spoke→L1 credits
+    // are permanently disabled. ANET_PORTAL_CREDIT_ENABLED is intentionally
+    // ignored — wANET burned on a spoke chain no longer mints native ANET.
+    // state::queue_bridge_credit refuses as a second line of defense.
+    false
 }
 
 fn portal_signer_set() -> Vec<String> {
@@ -8763,6 +8789,19 @@ PY</pre>
         signature = signature,
     );
     Html(body)
+}
+
+#[cfg(test)]
+mod bridge_policy_tests {
+    #[test]
+    fn portal_spoke_to_l1_credit_is_permanently_disabled() {
+        // Attack 8/10: even with the legacy env flag set, the spoke → L1
+        // credit gate must stay closed. The env var is intentionally ignored.
+        std::env::set_var("ANET_PORTAL_CREDIT_ENABLED", "true");
+        assert!(!super::portal_credit_enabled());
+        std::env::remove_var("ANET_PORTAL_CREDIT_ENABLED");
+        assert!(!super::portal_credit_enabled());
+    }
 }
 
 #[cfg(test)]
