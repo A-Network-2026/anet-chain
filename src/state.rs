@@ -2503,6 +2503,7 @@ impl NodeState {
         mintable: bool,
     ) -> Result<Anrc20TokenView> {
         let symbol = dex::normalize_token_symbol(symbol)?;
+        ensure_public_anrc20_symbol_allowed(&symbol)?;
         if self.token_registry.contains_key(&symbol) {
             return Err(anyhow!("token already exists"));
         }
@@ -2573,6 +2574,7 @@ impl NodeState {
             return Err(anyhow!("mint amount must be greater than zero"));
         }
         let symbol = dex::normalize_token_symbol(symbol)?;
+        ensure_public_anrc20_symbol_allowed(&symbol)?;
         let caller = caller.trim().to_uppercase();
         let to = to.trim().to_uppercase();
         if !crate::transaction::is_valid_anet_wallet(&to) {
@@ -2639,6 +2641,7 @@ impl NodeState {
         }
 
         let symbol = dex::normalize_token_symbol(symbol)?;
+        ensure_public_anrc20_symbol_allowed(&symbol)?;
         let from = from.trim().to_uppercase();
         let to = to.trim().to_uppercase();
         if !crate::transaction::is_valid_anet_wallet(&to) {
@@ -3946,6 +3949,15 @@ fn credit_asset(account: &mut AccountState, symbol: &str, amount: u64) -> Result
     Ok(())
 }
 
+fn ensure_public_anrc20_symbol_allowed(symbol: &str) -> Result<()> {
+    if symbol == WANET_SYMBOL {
+        return Err(anyhow!(
+            "token symbol WANET is reserved for internal wrap/unwrap accounting"
+        ));
+    }
+    Ok(())
+}
+
 /// One-way bridge policy tripwire. `true` means every live wANET/EVM/spoke
 /// → native credit is refused at the state layer, with no env or admin
 /// override. Changing this to `false` is an intentional protocol change and
@@ -4922,6 +4934,18 @@ mod tests {
         assert!(error
             .to_string()
             .contains("insufficient registered WANET balance"));
+    }
+
+    #[test]
+    fn public_anrc20_operations_cannot_use_internal_wanet_symbol() {
+        let create_err = super::ensure_public_anrc20_symbol_allowed(WANET_SYMBOL)
+            .expect_err("WANET must stay reserved for internal accounting");
+        assert!(create_err
+            .to_string()
+            .contains("token symbol WANET is reserved"));
+
+        super::ensure_public_anrc20_symbol_allowed("USDC")
+            .expect("non-WANET symbols should remain available");
     }
 
     #[test]
