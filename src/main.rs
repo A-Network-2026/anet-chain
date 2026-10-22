@@ -201,7 +201,7 @@ async fn main() -> Result<()> {
         // operator-controlled set of addresses into the on-chain accounts
         // map at exactly MIN_SESSIONS_FOR_ANET sessions. They then qualify
         // under the same rule everyone else does. The seats sunset
-        // automatically: as soon as 2,100 organic accounts surpass the
+        // automatically: as soon as 21 organic validators reach the quorum
         // threshold, bootstrap seats fall out of the top-N and stop signing.
         let bootstrap_validators = parse_bootstrap_validators();
         if !bootstrap_validators.is_empty() {
