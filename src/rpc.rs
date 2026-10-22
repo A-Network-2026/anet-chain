@@ -39,6 +39,7 @@ use crate::{
 };
 
 const EXPLORER_CSS: &str = include_str!("explorer_assets/explorer.css");
+const EXPLORER_LOGO_PNG: &[u8] = include_bytes!("explorer_assets/logo.png");
 const EXPLORER_JS: &str = include_str!("explorer_assets/explorer.js");
 const EXPLORER_AUTH_COOKIE: &str = "anet_explorer_wallet";
 const L1_RESERVE_TREASURY_EVM_ADDRESS: &str = "0x9C7C1058fdc9b710f688ECb7562924D9AE771417";
@@ -1018,6 +1019,7 @@ pub async fn run_server(state: SharedState, bind_addr: SocketAddr) -> Result<()>
         .route("/explorer/logout", post(explorer_logout))
         .route("/explorer", get(explorer_dashboard))
         .route("/explorer/assets/explorer.css", get(explorer_stylesheet))
+        .route("/explorer/assets/logo.png", get(explorer_logo))
         .route("/explorer/assets/explorer.js", get(explorer_script))
         .route("/explorer/api", get(explorer_api))
         .route("/explorer/health", get(explorer_health))
@@ -1713,6 +1715,12 @@ async fn explorer_stylesheet() -> impl IntoResponse {
         HeaderValue::from_static("text/css; charset=utf-8"),
     );
     (headers, EXPLORER_CSS).into_response()
+}
+
+async fn explorer_logo() -> impl IntoResponse {
+    let mut headers = cache_control_header("public, max-age=86400, stale-while-revalidate=604800");
+    headers.insert(CONTENT_TYPE, HeaderValue::from_static("image/png"));
+    (headers, EXPLORER_LOGO_PNG).into_response()
 }
 
 async fn explorer_script() -> impl IntoResponse {
@@ -8137,7 +8145,8 @@ fn layout(title: &str, body: &str) -> String {
     <meta charset=\"utf-8\" />
     <meta name=\"viewport\" content=\"width=device-width, initial-scale=1\" />
     <title>{title}</title>
-    <link rel=\"icon\" type=\"image/svg+xml\" href=\"data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 64 64'%3E%3Cdefs%3E%3ClinearGradient id='g' x1='0%25' y1='0%25' x2='100%25' y2='100%25'%3E%3Cstop offset='0%25' stop-color='%2322e7b8'/%3E%3Cstop offset='100%25' stop-color='%2358c5ff'/%3E%3C/linearGradient%3E%3C/defs%3E%3Crect width='64' height='64' rx='18' fill='%23050b12'/%3E%3Crect x='4' y='4' width='56' height='56' rx='16' fill='url(%23g)' fill-opacity='0.18' stroke='url(%23g)' stroke-width='2'/%3E%3Ctext x='50%25' y='52%25' dominant-baseline='middle' text-anchor='middle' font-family='Orbitron,Arial,sans-serif' font-size='24' font-weight='800' fill='%23eff6ff'%3EAN%3C/text%3E%3C/svg%3E\" />
+    <meta name=\"theme-color\" content=\"#ffffff\" />
+    <link rel=\"icon\" type=\"image/png\" href=\"/explorer/assets/logo.png\" />
     <link rel=\"preconnect\" href=\"https://fonts.googleapis.com\" />
     <link rel=\"preconnect\" href=\"https://fonts.gstatic.com\" crossorigin />
     <link href=\"https://fonts.googleapis.com/css2?family=Orbitron:wght@500;700;800&family=Space+Grotesk:wght@400;500;600;700&family=JetBrains+Mono:wght@400;500&display=swap\" rel=\"stylesheet\" />
@@ -8150,7 +8159,7 @@ fn layout(title: &str, body: &str) -> String {
     <div class=\"viewport\">
         <aside class=\"sidebar\">
             <div class=\"brand-stack\">
-                <div class=\"brand-mark\">AN</div>
+                <img class=\"brand-mark\" src=\"/explorer/assets/logo.png\" alt=\"A Network\" width=\"54\" height=\"54\" />
                 <div class=\"brand-copy\">
                     <strong>A-Network</strong>
                     <span>Ant colony explorer</span>
@@ -8706,22 +8715,22 @@ async fn genesis_verification_page() -> impl IntoResponse {
 <title>Revelation Block 0 — A-Network Mainnet</title>
 <meta name="description" content="Public verification of the A-Network mainnet genesis. SHA-256 root, ed25519 signature, and downloadable artifacts.">
 <style>
-  :root {{ color-scheme: dark; }}
-  body {{ font-family: ui-monospace, SFMono-Regular, Menlo, monospace; background:#0a0a0a; color:#e6e6e6; margin:0; padding:32px 20px 80px; }}
+  :root {{ color-scheme: light; }}
+  body {{ font-family: ui-monospace, SFMono-Regular, Menlo, monospace; background:#f4f7fb; color:#1d2939; margin:0; padding:32px 20px 80px; }}
   .wrap {{ max-width: 880px; margin: 0 auto; }}
-  h1 {{ font-size: 26px; margin:0 0 6px; letter-spacing:.5px; color:#f5d76e; }}
-  h2 {{ font-size: 16px; margin:32px 0 10px; color:#f5d76e; border-bottom:1px solid #222; padding-bottom:6px; }}
-  .sub {{ color:#888; margin:0 0 20px; }}
-  .box {{ background:#111; border:1px solid #222; border-radius:8px; padding:14px 16px; margin:10px 0; overflow-x:auto; }}
-  .k {{ color:#888; }}
-  .v {{ color:#9ee493; word-break:break-all; }}
-  a {{ color:#7ec8ff; }}
-  code {{ color:#9ee493; }}
-  pre {{ background:#0d0d0d; border:1px solid #1c1c1c; border-radius:6px; padding:12px 14px; overflow-x:auto; color:#cfcfcf; }}
+  h1 {{ font-size: 26px; margin:0 0 6px; letter-spacing:.5px; color:#12263f; }}
+  h2 {{ font-size: 16px; margin:32px 0 10px; color:#12263f; border-bottom:1px solid #dce3eb; padding-bottom:6px; }}
+  .sub {{ color:#5d6b7c; margin:0 0 20px; }}
+  .box {{ background:#fff; border:1px solid #dce3eb; border-radius:8px; padding:14px 16px; margin:10px 0; overflow-x:auto; }}
+  .k {{ color:#5d6b7c; }}
+  .v {{ color:#17674a; word-break:break-all; }}
+  a {{ color:#1769aa; }}
+  code {{ color:#17674a; }}
+  pre {{ background:#f7f9fc; border:1px solid #dce3eb; border-radius:6px; padding:12px 14px; overflow-x:auto; color:#29435e; }}
   ul {{ padding-left: 20px; }}
   li {{ margin: 4px 0; }}
   .files a {{ display:inline-block; margin-right:14px; }}
-  .warn {{ color:#f5d76e; }}
+  .warn {{ color:#8a5a0a; }}
 </style>
 </head>
 <body>
@@ -8778,7 +8787,7 @@ PY</pre>
 
   <p class="warn">If your hash or signature check fails, the bytes were tampered with in transit or this node is not the genuine A-Network mainnet node. Reject and report.</p>
 
-  <p style="margin-top:40px;color:#666;font-size:12px;">
+  <p style="margin-top:40px;color:#5d6b7c;font-size:12px;">
     Explorer: <a href="/explorer">/explorer</a> · Network: ANET Mainnet
   </p>
 </div>
