@@ -2515,6 +2515,11 @@ impl NodeState {
         }
 
         let owner = owner.trim().to_uppercase();
+        let is_bootstrap = self.bootstrap_validators.contains(&owner);
+        ensure_anrc20_creator_eligible(
+            self.accounts.get(&owner).map(|account| account.sessions),
+            is_bootstrap,
+        )?;
         let owner_account = self
             .accounts
             .entry(owner.clone())
@@ -3958,6 +3963,16 @@ fn ensure_public_anrc20_symbol_allowed(symbol: &str) -> Result<()> {
     Ok(())
 }
 
+fn ensure_anrc20_creator_eligible(sessions: Option<u64>, is_bootstrap: bool) -> Result<()> {
+    if !is_bootstrap && sessions.is_some_and(crate::activation::is_session_eligible) {
+        return Ok(());
+    }
+    Err(anyhow!(
+        "ANRC-20 creation requires at least {} completed sessions from a non-bootstrap miner",
+        crate::activation::MIN_SESSIONS_FOR_ANET
+    ))
+}
+
 /// One-way bridge policy tripwire. `true` means every live wANET/EVM/spoke
 /// → native credit is refused at the state layer, with no env or admin
 /// override. Changing this to `false` is an intentional protocol change and
@@ -4079,8 +4094,8 @@ mod tests {
     use super::{
         build_dex_pool_audit, collect_bridge_funded_accounts, collect_processed_bridge_hashes,
         credit_wanet_registry_balance, debit_wanet_registry_balance, detect_session_milestones,
-        dex_pool_escrow_account, move_token_registry_balance, rebuild_account_nonces,
-        replay_blocks, session_activation_event, sort_transactions_for_block,
+        dex_pool_escrow_account, ensure_anrc20_creator_eligible, move_token_registry_balance,
+        rebuild_account_nonces, replay_blocks, session_activation_event, sort_transactions_for_block,
         validate_block_sequence, AccountState, BRIDGE_CREDIT_MEMO_PREFIX,
         BRIDGE_TREASURY_ADDRESS, SYSTEM_FEE_RESERVE_ADDRESS, WANET_SYMBOL,
     };
@@ -4946,6 +4961,15 @@ mod tests {
 
         super::ensure_public_anrc20_symbol_allowed("USDC")
             .expect("non-WANET symbols should remain available");
+    }
+
+    #[test]
+    fn anrc20_creation_uses_exactly_the_1000_session_threshold() {
+        assert!(ensure_anrc20_creator_eligible(None, false).is_err());
+        assert!(ensure_anrc20_creator_eligible(Some(999), false).is_err());
+        assert!(ensure_anrc20_creator_eligible(Some(1_000), true).is_err());
+        assert!(ensure_anrc20_creator_eligible(Some(1_000), false).is_ok());
+        assert!(ensure_anrc20_creator_eligible(Some(1_001), false).is_ok());
     }
 
     #[test]
