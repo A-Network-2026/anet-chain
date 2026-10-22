@@ -471,9 +471,29 @@ impl JsonU64Amount {
             _ => Err(anyhow::anyhow!("{field} must be a u64 or u64 string")),
         }
     }
-
     fn payload_value(&self) -> serde_json::Value {
         self.0.clone()
+    }
+}
+
+#[cfg(test)]
+mod json_u64_amount_tests {
+    use super::JsonU64Amount;
+
+    #[test]
+    fn decimal_string_preserves_max_u64_and_signed_payload_type() {
+        let raw = u64::MAX.to_string();
+        let amount = JsonU64Amount(serde_json::Value::String(raw.clone()));
+
+        assert_eq!(amount.as_u64("amount").expect("u64 amount"), u64::MAX);
+        assert_eq!(amount.payload_value(), serde_json::Value::String(raw));
+    }
+
+    #[test]
+    fn decimal_string_rejects_values_above_u64() {
+        let amount = JsonU64Amount(serde_json::Value::String("18446744073709551616".to_owned()));
+
+        assert!(amount.as_u64("amount").is_err());
     }
 }
 
@@ -590,7 +610,7 @@ struct Anrc20CreateRequest {
     symbol: String,
     name: String,
     decimals: u8,
-    initial_supply: Option<u64>,
+    initial_supply: Option<JsonU64Amount>,
     mintable: Option<bool>,
 }
 
@@ -599,7 +619,7 @@ struct Anrc20MintRequest {
     auth: SignedActionAuthorization,
     to: String,
     symbol: String,
-    amount: u64,
+    amount: JsonU64Amount,
 }
 
 #[derive(Debug, Deserialize)]
@@ -607,7 +627,7 @@ struct Anrc20TransferRequest {
     auth: SignedActionAuthorization,
     to: String,
     symbol: String,
-    amount: u64,
+    amount: JsonU64Amount,
 }
 
 #[derive(Debug, Serialize)]
@@ -4532,6 +4552,13 @@ async fn post_anrc20_create(
     Json(request): Json<Anrc20CreateRequest>,
 ) -> Result<(StatusCode, Json<Anrc20TokenView>), (StatusCode, Json<ApiError>)> {
     let symbol = crate::dex::normalize_token_symbol(&request.symbol).map_err(bad_request)?;
+    let initial_supply = request
+        .initial_supply
+        .as_ref()
+        .map(|amount| amount.as_u64("initial_supply"))
+        .transpose()
+        .map_err(bad_request)?
+        .unwrap_or(0);
     let owner = verify_bound_action(
         &context,
         "anrc20_create",
@@ -4541,7 +4568,11 @@ async fn post_anrc20_create(
             "symbol": symbol.clone(),
             "name": request.name.trim(),
             "decimals": request.decimals,
-            "initial_supply": request.initial_supply.unwrap_or(0),
+            "initial_supply": request
+                .initial_supply
+                .as_ref()
+                .map(JsonU64Amount::payload_value)
+                .unwrap_or_else(|| serde_json::json!(0)),
             "mintable": request.mintable.unwrap_or(false),
         }),
     )
@@ -4554,7 +4585,7 @@ async fn post_anrc20_create(
             &symbol,
             &request.name,
             request.decimals,
-            request.initial_supply.unwrap_or(0),
+            initial_supply,
             request.mintable.unwrap_or(false),
         )
         .map_err(bad_request)?;
@@ -4568,6 +4599,7 @@ async fn post_anrc20_mint(
 ) -> Result<(StatusCode, Json<Anrc20TokenView>), (StatusCode, Json<ApiError>)> {
     let symbol = crate::dex::normalize_token_symbol(&request.symbol).map_err(bad_request)?;
     let to = request.to.trim().to_uppercase();
+    let amount = request.amount.as_u64("amount").map_err(bad_request)?;
     let caller = verify_bound_action(
         &context,
         "anrc20_mint",
@@ -4576,14 +4608,14 @@ async fn post_anrc20_mint(
             "route": "anrc20_mint",
             "to": to.clone(),
             "symbol": symbol.clone(),
-            "amount": request.amount,
+            "amount": request.amount.payload_value(),
         }),
     )
     .await?;
 
     let mut state = context.state.write().await;
     let token = state
-        .anrc20_mint(&caller, &to, &symbol, request.amount)
+        .anrc20_mint(&caller, &to, &symbol, amount)
         .map_err(bad_request)?;
 
     Ok((StatusCode::OK, Json(token)))
@@ -4595,6 +4627,7 @@ async fn post_anrc20_transfer(
 ) -> Result<(StatusCode, Json<Anrc20TransferResponse>), (StatusCode, Json<ApiError>)> {
     let symbol = crate::dex::normalize_token_symbol(&request.symbol).map_err(bad_request)?;
     let to = request.to.trim().to_uppercase();
+    let amount = request.amount.as_u64("amount").map_err(bad_request)?;
     let from = verify_bound_action(
         &context,
         "anrc20_transfer",
@@ -4603,14 +4636,14 @@ async fn post_anrc20_transfer(
             "route": "anrc20_transfer",
             "to": to.clone(),
             "symbol": symbol.clone(),
-            "amount": request.amount,
+            "amount": request.amount.payload_value(),
         }),
     )
     .await?;
 
     let mut state = context.state.write().await;
     state
-        .anrc20_transfer(&from, &to, &symbol, request.amount)
+        .anrc20_transfer(&from, &to, &symbol, amount)
         .map_err(bad_request)?;
 
     Ok((
@@ -4620,7 +4653,7 @@ async fn post_anrc20_transfer(
             symbol,
             from,
             to,
-            amount: request.amount,
+            amount,
         }),
     ))
 }
