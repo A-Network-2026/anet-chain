@@ -8149,7 +8149,7 @@ fn layout(title: &str, body: &str) -> String {
     <link rel=\"icon\" type=\"image/png\" href=\"/explorer/assets/logo.png\" />
     <link rel=\"preconnect\" href=\"https://fonts.googleapis.com\" />
     <link rel=\"preconnect\" href=\"https://fonts.gstatic.com\" crossorigin />
-    <link href=\"https://fonts.googleapis.com/css2?family=Orbitron:wght@500;700;800&family=Space+Grotesk:wght@400;500;600;700&family=JetBrains+Mono:wght@400;500&display=swap\" rel=\"stylesheet\" />
+    <link href=\"https://fonts.googleapis.com/css2?family=Roboto:wght@400;500;700&family=Roboto+Mono:wght@400;500&display=swap\" rel=\"stylesheet\" />
     <link rel=\"stylesheet\" href=\"/explorer/assets/explorer.css\" />
 </head>
 <body>
