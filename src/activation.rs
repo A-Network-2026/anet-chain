@@ -244,17 +244,15 @@ pub async fn activate_genesis(path: &Path) -> Result<GenesisConfig> {
     let client = db::connect().await?;
     let ant_ledger_accounts = db::load_genesis_accounts(&client).await?;
 
+    // Activation credits the Web2 ledger balance, which already follows the
+    // session halving schedule (owner decision, 2026-11-13).
     let accounts = ant_ledger_accounts
         .into_iter()
         .map(|row| GenesisAccount {
             address: row.wallet_address,
-            ants_balance: row
-                .ants_balance
-                .max(row.sessions.saturating_mul(ANTS_PER_SESSION)),
+            ants_balance: row.ants_balance,
             sessions: row.sessions,
-            total_activated_ants: row
-                .ants_balance
-                .max(row.sessions.saturating_mul(ANTS_PER_SESSION)),
+            total_activated_ants: row.ants_balance,
         })
         .collect();
 

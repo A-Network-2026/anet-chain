@@ -4,7 +4,8 @@ Rust-based ANTS Mainnet node for A-Network. It performs Genesis Activation from 
 
 ## Design rules
 
-- `1 completed session = 4,882,812 ANTS`
+- Session rewards follow the halving schedule: `4,882,812 ANTS` per session in the 500,000-session launch tranche, then `262,144 ANTS` halving every 4,000,000,000 network sessions
+- Activation credits a wallet's Web2 ledger balance (which follows that schedule); there is no flat per-session floor
 - `100,000,000 ANTS = 1 ANET`
 - No new ANET minting exists on this ANTS Mainnet
 - The Ant Ledger becomes the chain at Genesis Activation

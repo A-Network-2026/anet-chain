@@ -83,6 +83,9 @@ follower f3 "http://127.0.0.1:18081,http://127.0.0.1:18082" 18083
 F1=http://127.0.0.1:18081 F2=http://127.0.0.1:18082 F3=http://127.0.0.1:18083
 
 converged "$F1" "$F2" "$F3" && pass "3 followers agree with the producer on genesis, chain and tip" || fail "followers did not converge"
+credited="$(curl -sf -H 'Accept: application/json' "$PRODUCER/accounts/ANET7BD9723DB3CE4D6BFF7E02F4DEE5B0DCE36C" | json "d['total_activated_ants']")"
+[ "$credited" = "262144000" ] && pass "activation credits the Web2 ledger balance (halving schedule), not a launch-rate floor" \
+  || fail "activation credited $credited ANTS instead of the Web2 balance 262144000"
 node "$ROOT/scripts/devnet/sdk-ops.ts" "$PRODUCER" "$CHAIN" initial || FAILED=$((FAILED + 1))
 converged "$F1" "$F2" "$F3" && pass "followers converge after ANRC-20 and native operations" || fail "no convergence after operations"
 

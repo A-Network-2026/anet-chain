@@ -1,12 +1,18 @@
 # A Network Production Report — 2026-11-13
 
-**Classification: BLOCKED — ACTION REQUIRED**
+**Classification: BLOCKED — ACTION REQUIRED** (for the "verified production" designation)
 
-Release 0.2.0 is built, tested and verified against the full production history. It is not deployed. Deployment requires owner approval. Before mainnet activation can be called production-ready, three items are outstanding:
+The owner approved deployment on 2026-11-13.
 
-1. a protocol decision on the activation amount (§2);
-2. the first Linux and Windows CI runs;
-3. the independent review required by §14 of the command (no external audit has been done).
+- **Release 0.2.0** went live at 17:27 UTC after about 7 minutes of restart downtime. The chain resumed from the same tip (`de6e4657…`, 39,615 blocks). A post-deploy audit of the full production history passed.
+- **Release 0.2.1** implements the owner's activation decision and is deployed with this commit.
+- **CI** passed on Linux, macOS and Windows.
+
+The remaining gates are external to the code:
+
+1. an independent security review;
+2. editorial, legal and owner approval of whitepaper v4.7;
+3. confirmation of PostgreSQL backups and alerting on Render (not visible from the repository).
 
 ## 1. Development status
 
@@ -15,11 +21,12 @@ Release 0.2.0 is built, tested and verified against the full production history.
 | Ledger verification for followers (`src/ledger.rs`) | Implemented and verified (unit tests, production replay, devnet) |
 | Follower node: multi-peer sync, discovery, divergence detection, crash-safe store, read-only RPC (`src/follower.rs`) | Implemented and verified (macOS) |
 | `--verify-peer` with ledger checks and retry | Implemented and verified against production |
-| Producer seals signed ANRC-20 authorizations, `NativeBurned` and full-digest `ProtocolUpdate` | Implemented and verified on devnet; not deployed |
-| Bridge-burn rollback race fix | Implemented and tested (build and logic); not deployed |
+| Producer seals signed ANRC-20 authorizations, `NativeBurned` and full-digest `ProtocolUpdate` | Deployed (0.2.0) |
+| Bridge-burn rollback race fix | Deployed (0.2.0) |
 | TypeScript SDK 0.1.0 (`sdk/typescript`) | Implemented and verified (cross-language vector, devnet) |
-| Devnet multi-node test (`scripts/devnet`) | Implemented; 20/20 checks in each run |
-| CI for Linux, macOS and Windows (`.github/workflows/node-ci.yml`) | Configured; not yet run |
+| Devnet multi-node test (`scripts/devnet`) | Implemented; 21/21 checks with 0.2.1 (20/20 in 4 runs with 0.2.0) |
+| Activation credits the Web2 ledger balance (owner decision) | Implemented in 0.2.1; devnet-verified |
+| CI for Linux, macOS and Windows (`.github/workflows/node-ci.yml`) | Passed for 0.2.0 on all three platforms and the SDK |
 | Docs: audit, ANRC-20 spec, node operator guide, developer guide | Written |
 | Dependency updates (`cargo audit` 14 → 0) | Done |
 
@@ -30,18 +37,18 @@ Release 0.2.0 is built, tested and verified against the full production history.
 - **History:** every block verified from scratch, most recently 39,613 blocks at tip height 39,605 with the final binary: hash chain, state and proof roots, signatures, and ledger rules. A second, independent Python implementation reproduced all 37,731 v4 block hashes.
 - **Native supply:** 251.89021715 ANET (accounts 239.59021715, DEX reserves 11.30, WANET 1.00), well below the cap. The producer's reported 239.59021715 matches the follower replay exactly.
 - **Mining reconciliation:** 0 ANET has been issued through mining activation. All current native ANET is legacy issuance before block position 4,777 (pre-policy bridge credits 241.89, operator bootstrap pool reserve 10.00, test transfers 0.00002), now itemized publicly by followers. 0 wallets are eligible; the highest organic session count is 739; Web2 has 23.9 million sessions and 86,266 ANET accumulated off-chain.
-- **Open decision:** activation credits `max(stored, sessions × 4,882,812)`. That over-credits sessions paid at 262,144 by up to 18.6×, as reproduced on the devnet. The first organic activation is expected in about two months. A decision is required before then.
+- **Activation decision (resolved):** activation used to credit `max(stored, sessions × 4,882,812)`, which over-credited sessions paid at 262,144 by up to 18.6× (reproduced on the devnet). The owner decided that activation credits the Web2 ledger balance; this is implemented in 0.2.1. No wallet had been activated, so no balance changes.
 
 ## 3. ANRC-20 status
 
 - **Live on mainnet:** create (1,000-session creators, not bootstrap seats), owner-only mint, transfer; signed actions with nonce replay protection; `WANET` reserved; no fees. Three user tokens exist (`CJ`, `CJC`, `DG`).
 - **Release 0.2.0:** every operation seals its signed authorization, and followers verify signer, payload, nonce, supply, identity and balance deltas.
 - **Tests:** 7 ledger tests (forgery, replay, unsigned after activation, supply, identity, balances); devnet checks 2–9 and 15.
-- **Deployment:** not deployed.
+- **Deployment:** sealing is live since 0.2.0 (17:27 UTC). It takes effect for followers at the first token operation after deployment.
 
 ## 4. Computer node status
 
-- **Platforms:** macOS (Apple silicon) built and run. Linux and Windows are covered by CI that has not yet run.
+- **Platforms:** macOS (Apple silicon) built and run locally; Linux, macOS and Windows built and tested in CI (binaries published as workflow artifacts).
 - **Tested configuration:** one producer and three followers (chain, fan-out and multi-peer topologies), plus nodes facing hostile peers.
 - **Synchronization:** initial download, restart catch-up, failover and corruption recovery all pass. Mainnet initial download takes about 4–5 minutes, and a restart re-verifies the local store in about 1 second.
 - **Network effect:** adding followers adds no issuance (enforced and tested).
@@ -50,7 +57,7 @@ Release 0.2.0 is built, tested and verified against the full production history.
 
 - **Tests:** 106 Rust tests and 6 SDK tests pass. Clippy reports no new findings; the 27 pre-existing style lints are in unchanged code.
 - **Fixed:** 14 Rust dependency vulnerabilities; the bridge-burn rollback race (an ANET re-credit path); inaccurate published verification claims; the non-atomic follower tip record; the missing state-root check in followers; the unused `bincode` dependency.
-- **Prepared, not deployed:** `rmp-site` non-breaking lockfile fix that removes a critical `proxy-addr` advisory (8 → 4 advisories; 63/63 tests pass). Committed locally.
+- **Deployed to the Web2 backend (`rmp-site`):** a non-breaking lockfile fix that removes the critical `proxy-addr` advisory (8 → 4 advisories), and a fix that stops the public `GET /leaderboard/top` from exposing users' email addresses (with a regression test; 64/64 tests pass).
 - **Outstanding:**
   - 4 `rmp-site` advisories that need major upgrades (Fastify 5, Nodemailer);
   - 12 `pi-backend` advisories (2 critical);
@@ -76,14 +83,11 @@ Release 0.2.0 is built, tested and verified against the full production history.
 
 ## 8. Outstanding work
 
-1. Owner approval to deploy release 0.2.0 (pushing `main` redeploys both Render services), followed by post-deploy verification.
-2. Owner approval to deploy the `rmp-site` lockfile fix.
-3. Protocol decision on the activation amount.
-4. Editorial decision on Web3/Web4 terminology.
-5. First CI run on Linux and Windows.
-6. External security review.
-7. Publication approval for v4.7 after deployment, then on-chain attestation.
-8. Remaining Web2 and Pi backend dependency upgrades.
-9. Stale seed node and unresolvable default seed.
-10. Multi-producer consensus (deferred by `FREEZE.md`).
-11. The two unpushed commits in `A-Network-2026` (`ee4ff71`, `e5574a5`), which predate this work: their owner decides whether to push them.
+1. External security review.
+2. Whitepaper v4.7: apply the adopted Web2/Web3/Web4 framing to the older section titles, then complete editorial and legal review, get publication approval, and attest on-chain.
+3. Confirm Render PostgreSQL backups and alerting.
+4. Remaining Web2 and Pi backend dependency upgrades (major versions).
+5. Unresolvable default seed `node1.a-network.net`. The standby seed will lag again after this restart, because standby nodes do not reload blocks.
+6. Deploys of disk-backed Render services cause about 7 minutes of RPC downtime; consider a rolling or standby strategy.
+7. Multi-producer consensus (deferred by `FREEZE.md`).
+8. The two unpushed commits in `A-Network-2026` (`ee4ff71`, `e5574a5`), which predate this work: their owner decides whether to push them.

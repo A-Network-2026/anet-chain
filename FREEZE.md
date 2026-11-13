@@ -46,4 +46,5 @@ Any exception to this policy requires explicit approval and must be logged here.
 
 | Date | Change | Category | Status |
 |---|---|---|---|
-| 2026-11-13 | Release 0.2.0: producer seals signed ANRC-20 authorizations and `NativeBurned` export records in block events (no change to block format, tokenomics or consensus rules); bridge-burn rollback race fixed; follower nodes verify ledger invariants, sync from multiple peers and serve read-only RPC; dependency security updates (`cargo audit`: 14 → 0 vulnerabilities). | security / hardening | **Pending owner approval** |
+| 2026-11-13 | Release 0.2.0: producer seals signed ANRC-20 authorizations and `NativeBurned` export records in block events (no change to block format, tokenomics or consensus rules); bridge-burn rollback race fixed; follower nodes verify ledger invariants, sync from multiple peers and serve read-only RPC; dependency security updates (`cargo audit`: 14 → 0 vulnerabilities). | security / hardening | Approved by owner 2026-11-13; deployed 17:27 UTC |
+| 2026-11-13 | Release 0.2.1: activation credits the wallet's Web2 ledger balance (which follows the session halving schedule) instead of `max(balance, sessions × 4,882,812)`. No wallet had been activated, so no existing balance changes. | protocol decision (issuance) | Approved by owner 2026-11-13 |

@@ -287,7 +287,7 @@ pub async fn load_genesis_accounts(client: &Client) -> Result<Vec<MiningAccountR
         SELECT
             wallet_address,
                         effective_sessions AS sessions,
-                        GREATEST(stored_ants_balance, effective_sessions * 4882812::bigint) AS ants_balance
+                        stored_ants_balance AS ants_balance
         FROM ledger
         WHERE wallet_address IS NOT NULL
           AND is_deleted = false
@@ -399,13 +399,12 @@ pub async fn load_web2_account(client: &Client, address: &str) -> Result<Option<
         SELECT
             wallet_address,
             effective_sessions AS sessions,
-            GREATEST(stored_ants_balance, effective_sessions * {ants_per_session}::bigint) AS ants_balance,
+            stored_ants_balance AS ants_balance,
             (is_deleted = false AND is_banned = false AND is_flagged = false AND effective_sessions >= {min_sessions}::bigint) AS is_eligible,
             {referrals_expr} AS referrals
         FROM ledger
         WHERE wallet_address = $1
         "#,
-            ants_per_session = crate::activation::ANTS_PER_SESSION,
             min_sessions = MIN_SESSIONS_FOR_ANET,
             referrals_expr = referrals_expr,
         ),
