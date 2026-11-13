@@ -116,6 +116,8 @@ struct CachedValue<T> {
 }
 
 static DASHBOARD_METRICS_CACHE: OnceLock<RwLock<Option<CachedDashboardMetrics>>> = OnceLock::new();
+static DASHBOARD_METRICS_REFRESH: OnceLock<std::sync::Arc<tokio::sync::Mutex<()>>> =
+    OnceLock::new();
 static DASHBOARD_METRICS_BACKOFF_UNTIL: OnceLock<RwLock<Option<Instant>>> = OnceLock::new();
 static NETWORK_SUMMARY_CACHE: OnceLock<RwLock<Option<CachedNetworkSummary>>> = OnceLock::new();
 static NETWORK_STATS_SNAPSHOT_CACHE: OnceLock<RwLock<Option<CachedNetworkStatsSnapshot>>> =
@@ -7628,66 +7630,105 @@ async fn load_network_summary_cached(context: &RpcContext) -> state::NetworkSumm
 
 async fn load_dashboard_metrics_fast() -> Result<db::DashboardMetrics, (StatusCode, Json<ApiError>)>
 {
-    let cache_ttl = dashboard_metrics_cache_ttl();
-    let cache = dashboard_metrics_cache();
-    {
-        let cached = cache.read().await;
-        if let Some(cached) = cached.as_ref() {
-            if cached.cached_at.elapsed() < cache_ttl {
-                return Ok(cached.metrics.clone());
-            }
+    let cached = dashboard_metrics_cache().read().await.clone();
+    if let Some(cached) = cached.as_ref() {
+        if cached.cached_at.elapsed() < dashboard_metrics_cache_ttl() {
+            return Ok(cached.metrics.clone());
         }
     }
 
-    let timeout_window = explorer_dashboard_db_timeout();
-    let fresh_metrics = async {
-        let client = timeout(timeout_window, db::connect())
-            .await
-            .map_err(|_| {
-                service_unavailable(format!(
-                    "postgres connect timed out after {} ms",
-                    timeout_window.as_millis()
-                ))
-            })?
-            .map_err(service_unavailable)?;
-
-        timeout(timeout_window, db::load_dashboard_metrics(&client))
-            .await
-            .map_err(|_| {
-                service_unavailable(format!(
-                    "postgres metrics query timed out after {} ms",
-                    timeout_window.as_millis()
-                ))
-            })?
-            .map_err(service_unavailable)
+    let refresh = spawn_dashboard_metrics_refresh();
+    // Stale-while-revalidate: an earlier result is served while the refresh runs.
+    if let Some(cached) = cached {
+        return Ok(cached.metrics);
     }
-    .await;
 
-    let metrics = match fresh_metrics {
-        Ok(metrics) => metrics,
-        Err((status, error)) => {
-            let cached = cache.read().await;
-            if let Some(cached) = cached.as_ref() {
-                tracing::warn!(
-                    status = %status,
-                    message = %error.error,
-                    age_ms = cached.cached_at.elapsed().as_millis(),
-                    "serving stale dashboard metrics cache"
-                );
-                return Ok(cached.metrics.clone());
-            }
-
-            return Err((status, error));
+    // Cold cache (e.g. after a restart): wait for the single refresh within the
+    // request budget. If it takes longer, it keeps running and warms the cache.
+    let wait = explorer_dashboard_db_timeout();
+    match refresh {
+        Some(refresh) => match timeout(wait, refresh).await {
+            Ok(Ok(result)) => result,
+            Ok(Err(error)) => Err(service_unavailable(error)),
+            Err(_) => Err(service_unavailable(format!(
+                "dashboard metrics are still loading after {} ms; retry shortly",
+                wait.as_millis()
+            ))),
+        },
+        None => {
+            let _ = timeout(wait, dashboard_metrics_refresh_lock().lock_owned()).await;
+            read_dashboard_metrics_cache_any_age().await.ok_or_else(|| {
+                service_unavailable("dashboard metrics are still loading; retry shortly")
+            })
         }
-    };
+    }
+}
 
-    let mut cached = cache.write().await;
-    *cached = Some(CachedDashboardMetrics {
-        metrics: metrics.clone(),
-        cached_at: Instant::now(),
-    });
+fn dashboard_metrics_refresh_lock() -> std::sync::Arc<tokio::sync::Mutex<()>> {
+    DASHBOARD_METRICS_REFRESH
+        .get_or_init(|| std::sync::Arc::new(tokio::sync::Mutex::new(())))
+        .clone()
+}
 
-    Ok(metrics)
+fn dashboard_metrics_refresh_budget() -> Duration {
+    std::env::var("ANET_EXPLORER_DASHBOARD_REFRESH_MS")
+        .ok()
+        .and_then(|value| value.trim().parse::<u64>().ok())
+        .filter(|value| *value > 0)
+        .map(Duration::from_millis)
+        .unwrap_or_else(|| Duration::from_secs(120))
+        .max(explorer_dashboard_db_timeout())
+}
+
+type DashboardMetricsResult = Result<db::DashboardMetrics, (StatusCode, Json<ApiError>)>;
+
+/// Starts the dashboard aggregation unless one is already running on this node.
+/// It runs detached, on its own connection and with its own budget: a query
+/// that outlives the request is not abandoned (it would stay queued on the
+/// shared connection while every later request queued another copy), so it
+/// completes and warms the cache.
+fn spawn_dashboard_metrics_refresh() -> Option<tokio::task::JoinHandle<DashboardMetricsResult>> {
+    let guard = dashboard_metrics_refresh_lock().try_lock_owned().ok()?;
+    Some(tokio::spawn(async move {
+        let _guard = guard;
+        let budget = dashboard_metrics_refresh_budget();
+        let result = async {
+            let client = timeout(budget, db::connect_fresh())
+                .await
+                .map_err(|_| {
+                    service_unavailable(format!(
+                        "postgres connect timed out after {} ms",
+                        budget.as_millis()
+                    ))
+                })?
+                .map_err(service_unavailable)?;
+            timeout(budget, db::load_dashboard_metrics(&client))
+                .await
+                .map_err(|_| {
+                    service_unavailable(format!(
+                        "postgres metrics query timed out after {} ms",
+                        budget.as_millis()
+                    ))
+                })?
+                .map_err(service_unavailable)
+        }
+        .await;
+
+        match &result {
+            Ok(metrics) => {
+                *dashboard_metrics_cache().write().await = Some(CachedDashboardMetrics {
+                    metrics: metrics.clone(),
+                    cached_at: Instant::now(),
+                });
+            }
+            Err((status, error)) => tracing::warn!(
+                status = %status,
+                message = %error.error,
+                "dashboard metrics refresh failed"
+            ),
+        }
+        result
+    }))
 }
 
 async fn try_load_dashboard_metrics_fast() -> Option<db::DashboardMetrics> {

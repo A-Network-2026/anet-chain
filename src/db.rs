@@ -194,7 +194,9 @@ fn load_pg_root_cert_pem() -> Result<Option<String>> {
     Ok(None)
 }
 
-async fn connect_fresh() -> Result<Client> {
+/// Opens a connection of its own, separate from the shared client, so a long
+/// aggregation does not hold up the queries queued behind it.
+pub(crate) async fn connect_fresh() -> Result<Client> {
     let connection_string = database_connection_string()?;
     let ssl_mode = pg_ssl_mode();
 
