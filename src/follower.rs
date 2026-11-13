@@ -1,0 +1,778 @@
+//! Follower ("computer") node: an independently operated replica that
+//! downloads the canonical chain from one or more peers, re-verifies every
+//! block (hash chain, signatures, commitment roots and ledger invariants),
+//! keeps it in a local store, and serves it read-only so other computers can
+//! sync from it instead of from the operator.
+//!
+//! A follower never produces blocks and has no code path that credits ANET:
+//! running more of them only adds independent verification and replication.
+
+use std::{
+    net::SocketAddr,
+    path::{Path, PathBuf},
+    sync::Arc,
+    time::Duration,
+};
+
+use anyhow::{anyhow, bail, Context, Result};
+use axum::{
+    extract::{Path as UrlPath, Query, State},
+    http::StatusCode,
+    response::{IntoResponse, Response},
+    routing::get,
+    Json, Router,
+};
+use chrono::{DateTime, Utc};
+use serde::{Deserialize, Serialize};
+use tokio::sync::RwLock;
+
+use crate::{
+    block::Block,
+    ledger::{LedgerReport, LedgerVerifier},
+    state::SyncHead,
+    sync::{fetch_head, fetch_range, http_client, verify_block_against_prev, VERIFY_PAGE},
+    token::Anrc20TokenView,
+};
+
+const MAX_PEERS: usize = 16;
+const META_CHAIN_ID: &str = "chain_id";
+
+pub struct FollowerConfig {
+    pub peers: Vec<String>,
+    pub expect_chain_id: Option<String>,
+    pub store_path: PathBuf,
+    pub interval: Duration,
+    pub once: bool,
+    pub rpc_bind: Option<SocketAddr>,
+}
+
+/// Verified chain replica keyed by contiguous chain position. The tip is
+/// always the last stored block, so a crash can never leave a tip record that
+/// disagrees with the stored blocks.
+pub(crate) struct FollowerStore {
+    db: sled::Db,
+    blocks: sled::Tree,
+    meta: sled::Tree,
+}
+
+impl FollowerStore {
+    pub(crate) fn open(path: &Path) -> Result<Self> {
+        let db = sled::open(path)
+            .with_context(|| format!("failed to open follower store at {}", path.display()))?;
+        let store = Self {
+            blocks: db.open_tree("blocks")?,
+            meta: db.open_tree("meta")?,
+            db,
+        };
+        store.truncate_after_gap()?;
+        Ok(store)
+    }
+
+    pub(crate) fn chain_id(&self) -> Result<Option<String>> {
+        self.meta
+            .get(META_CHAIN_ID)?
+            .map(|bytes| String::from_utf8(bytes.to_vec()).context("stored chain id is not UTF-8"))
+            .transpose()
+    }
+
+    fn set_chain_id(&self, chain_id: &str) -> Result<()> {
+        self.meta.insert(META_CHAIN_ID, chain_id.as_bytes())?;
+        Ok(())
+    }
+
+    pub(crate) fn block_count(&self) -> u64 {
+        self.blocks.len() as u64
+    }
+
+    pub(crate) fn block(&self, position: u64) -> Result<Option<Block>> {
+        self.blocks
+            .get(position.to_be_bytes())?
+            .map(|bytes| serde_json::from_slice(&bytes).context("stored block is corrupt"))
+            .transpose()
+    }
+
+    fn blocks(&self, from: u64, to: u64) -> Result<Vec<Block>> {
+        self.blocks
+            .range(from.to_be_bytes()..=to.to_be_bytes())
+            .map(|entry| Ok(serde_json::from_slice(&entry?.1)?))
+            .collect()
+    }
+
+    /// Persist verified blocks starting at `start` with a single flush.
+    pub(crate) fn append(&self, start: u64, blocks: &[Block]) -> Result<()> {
+        for (offset, block) in blocks.iter().enumerate() {
+            let position = start + offset as u64;
+            self.blocks
+                .insert(position.to_be_bytes(), serde_json::to_vec(block)?)?;
+        }
+        self.db.flush()?;
+        Ok(())
+    }
+
+    fn truncate_from(&self, position: u64) -> Result<()> {
+        let keys = self
+            .blocks
+            .range(position.to_be_bytes()..)
+            .keys()
+            .collect::<Result<Vec<_>, _>>()?;
+        for key in keys {
+            self.blocks.remove(key)?;
+        }
+        self.db.flush()?;
+        Ok(())
+    }
+
+    /// Positions must be dense from 0; drop anything after the first gap.
+    fn truncate_after_gap(&self) -> Result<()> {
+        for (expected, key) in self.blocks.iter().keys().enumerate() {
+            let key = key?;
+            let position = u64::from_be_bytes(
+                key.as_ref()
+                    .try_into()
+                    .map_err(|_| anyhow!("follower store has a malformed block key"))?,
+            );
+            if position != expected as u64 {
+                tracing::warn!(position = expected, "follower store has a gap; truncating");
+                return self.truncate_from(expected as u64);
+            }
+        }
+        Ok(())
+    }
+}
+
+#[derive(Debug, Clone, Serialize)]
+struct PeerStatus {
+    url: String,
+    state: &'static str,
+    block_count: Option<u64>,
+    tip_hash: Option<String>,
+    detail: Option<String>,
+    checked_at: DateTime<Utc>,
+}
+
+struct Follower {
+    store: FollowerStore,
+    chain_id: Option<String>,
+    expect_chain_id: Option<String>,
+    ledger: Option<LedgerVerifier>,
+    tip: Option<Block>,
+    peers: Vec<String>,
+    peer_status: Vec<PeerStatus>,
+    last_sync_at: Option<DateTime<Utc>>,
+    last_error: Option<String>,
+}
+
+type Shared = Arc<RwLock<Follower>>;
+
+impl Follower {
+    fn tip_hash(&self) -> String {
+        self.tip
+            .as_ref()
+            .map(|block| block.hash.clone())
+            .unwrap_or_else(|| "GENESIS".to_owned())
+    }
+
+    /// Re-verify everything already stored (startup and recovery). A block
+    /// that no longer verifies is treated as storage corruption: it and every
+    /// later block are dropped and re-downloaded from peers.
+    fn replay_local(&mut self) -> Result<()> {
+        self.chain_id = self.store.chain_id()?;
+        self.tip = None;
+        self.ledger = self.chain_id.as_deref().map(LedgerVerifier::new);
+        let Some(chain_id) = self.chain_id.clone() else {
+            if self.store.block_count() > 0 {
+                self.store.truncate_from(0)?;
+            }
+            return Ok(());
+        };
+        for position in 0..self.store.block_count() {
+            let checked = self.store.block(position).and_then(|block| {
+                let block = block.ok_or_else(|| anyhow!("block missing"))?;
+                self.verify_and_apply(position, &block, &chain_id)?;
+                Ok(block)
+            });
+            match checked {
+                Ok(block) => self.tip = Some(block),
+                Err(error) => {
+                    tracing::error!(
+                        position,
+                        ?error,
+                        "stored block failed re-verification; truncating and re-syncing"
+                    );
+                    self.store.truncate_from(position)?;
+                    return self.replay_local();
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn verify_and_apply(&mut self, position: u64, block: &Block, chain_id: &str) -> Result<()> {
+        let previous_end = self.tip.as_ref().map(|tip| tip.epoch_end);
+        verify_block_against_prev(block, &self.tip_hash(), previous_end, chain_id)?;
+        self.ledger
+            .as_mut()
+            .ok_or_else(|| anyhow!("ledger not initialised"))?
+            .apply(position, block)
+    }
+
+    /// Compare a peer's advertised head with the local verified chain.
+    fn classify(&self, url: &str, head: &SyncHead) -> PeerStatus {
+        let ours = self.store.block_count();
+        let mut status = PeerStatus {
+            url: url.to_owned(),
+            state: "ahead",
+            block_count: Some(head.block_count),
+            tip_hash: Some(head.tip_hash.clone()),
+            detail: None,
+            checked_at: Utc::now(),
+        };
+        let expected = self.chain_id.as_ref().or(self.expect_chain_id.as_ref());
+        if expected.is_some_and(|chain_id| *chain_id != head.chain_id) {
+            status.state = "incompatible";
+            status.detail = Some(format!("peer serves chain {}", head.chain_id));
+            return status;
+        }
+        if let Ok(Some(genesis)) = self.store.block(0) {
+            if head.block_count > 0 && genesis.hash != head.genesis_hash {
+                status.state = "incompatible";
+                status.detail = Some("peer has a different genesis block".to_owned());
+                return status;
+            }
+        }
+        if head.block_count <= ours {
+            let matches = head.block_count == 0
+                || matches!(self.store.block(head.block_count - 1), Ok(Some(block)) if block.hash == head.tip_hash);
+            status.state = match (matches, head.block_count == ours) {
+                (false, _) => "divergent",
+                (true, true) => "in_sync",
+                (true, false) => "behind",
+            };
+            if !matches {
+                status.detail = Some(format!(
+                    "peer tip at position {} differs from the verified chain",
+                    head.block_count.saturating_sub(1)
+                ));
+            }
+        }
+        status
+    }
+}
+
+/// Entry point for `--follow-peer`.
+pub async fn run(config: FollowerConfig) -> Result<()> {
+    if config.peers.is_empty() {
+        bail!("at least one peer URL is required");
+    }
+    let store = FollowerStore::open(&config.store_path)?;
+    let mut follower = Follower {
+        store,
+        chain_id: None,
+        expect_chain_id: config.expect_chain_id.clone(),
+        ledger: None,
+        tip: None,
+        peers: config.peers.clone(),
+        peer_status: Vec::new(),
+        last_sync_at: None,
+        last_error: None,
+    };
+    follower.replay_local()?;
+    if let (Some(expected), Some(stored)) = (&config.expect_chain_id, &follower.chain_id) {
+        if expected != stored {
+            bail!("follower store holds chain {stored} but {expected} was expected");
+        }
+    }
+    tracing::info!(
+        store = %config.store_path.display(),
+        verified_blocks = follower.store.block_count(),
+        peers = ?follower.peers,
+        "follower node starting (read-only replica; never produces blocks)"
+    );
+
+    let client = http_client()?;
+    discover_peers(&mut follower, &client).await;
+    let shared: Shared = Arc::new(RwLock::new(follower));
+
+    if let Some(bind) = config.rpc_bind {
+        let listener = tokio::net::TcpListener::bind(bind)
+            .await
+            .with_context(|| format!("failed to bind follower RPC on {bind}"))?;
+        tracing::info!(%bind, "follower read-only RPC listening");
+        let app = rpc_router(shared.clone());
+        tokio::spawn(async move {
+            if let Err(error) = axum::serve(listener, app).await {
+                tracing::error!(?error, "follower RPC stopped");
+            }
+        });
+    }
+
+    loop {
+        let outcome = sync_pass(&shared, &client).await;
+        {
+            let mut follower = shared.write().await;
+            follower.last_sync_at = Some(Utc::now());
+            follower.last_error = outcome.as_ref().err().map(|error| format!("{error:#}"));
+        }
+        match outcome {
+            Ok(added) if added > 0 => {
+                let follower = shared.read().await;
+                tracing::info!(
+                    blocks_added = added,
+                    block_count = follower.store.block_count(),
+                    tip = %follower.tip_hash(),
+                    "follower verified and stored new blocks"
+                );
+            }
+            Ok(_) => tracing::debug!("follower up to date"),
+            Err(ref error) => {
+                tracing::warn!(error = %format!("{error:#}"), "follower sync incomplete; will retry");
+                if config.once {
+                    return outcome.map(|_| ());
+                }
+            }
+        }
+        if config.once {
+            return Ok(());
+        }
+        tokio::time::sleep(config.interval).await;
+    }
+}
+
+/// Add peers advertised by known peers (`/network/seeds`), bounded.
+async fn discover_peers(follower: &mut Follower, client: &reqwest::Client) {
+    for peer in follower.peers.clone() {
+        let url = format!("{}/network/seeds", peer.trim_end_matches('/'));
+        let Ok(response) = client.get(&url).send().await else {
+            continue;
+        };
+        let Ok(seeds) = response.json::<SeedList>().await else {
+            continue;
+        };
+        for seed in seeds.seeds {
+            let seed = seed.trim().trim_end_matches('/').to_owned();
+            let known = follower
+                .peers
+                .iter()
+                .any(|known| known.trim_end_matches('/') == seed);
+            if (seed.starts_with("https://") || seed.starts_with("http://"))
+                && !known
+                && follower.peers.len() < MAX_PEERS
+            {
+                tracing::info!(peer = %seed, "discovered peer");
+                follower.peers.push(seed);
+            }
+        }
+    }
+}
+
+#[derive(Deserialize, Serialize)]
+struct SeedList {
+    #[serde(default)]
+    chain_id: String,
+    seeds: Vec<String>,
+}
+
+/// One pass: classify every peer, then sync from the furthest-ahead peer that
+/// serves valid blocks. Returns the number of blocks added.
+async fn sync_pass(shared: &Shared, client: &reqwest::Client) -> Result<u64> {
+    let peers = shared.read().await.peers.clone();
+    let mut statuses = Vec::new();
+    let mut candidates = Vec::new();
+    for url in peers {
+        match fetch_head(client, &url).await {
+            Ok(head) => {
+                let status = shared.read().await.classify(&url, &head);
+                if status.state == "ahead" {
+                    candidates.push((url, head));
+                }
+                statuses.push(status);
+            }
+            Err(error) => statuses.push(PeerStatus {
+                url,
+                state: "unreachable",
+                block_count: None,
+                tip_hash: None,
+                detail: Some(format!("{error:#}")),
+                checked_at: Utc::now(),
+            }),
+        }
+    }
+
+    candidates.sort_by(|a, b| b.1.block_count.cmp(&a.1.block_count));
+    let mut result = Ok(0);
+    let mut synced = false;
+    for (url, head) in candidates {
+        match sync_from(shared, client, &url, &head).await {
+            Ok(added) => {
+                mark(&mut statuses, &url, "in_sync", None);
+                result = Ok(added);
+                synced = true;
+                break;
+            }
+            Err(error) => {
+                tracing::warn!(peer = %url, error = %format!("{error:#}"), "rejected data from peer");
+                mark(&mut statuses, &url, "rejected", Some(format!("{error:#}")));
+                result = Err(error);
+            }
+        }
+    }
+    if !synced && statuses.iter().all(|s| s.state == "unreachable") {
+        result = Err(anyhow!("no peer reachable"));
+    }
+    shared.write().await.peer_status = statuses;
+    result
+}
+
+fn mark(statuses: &mut [PeerStatus], url: &str, state: &'static str, detail: Option<String>) {
+    if let Some(status) = statuses.iter_mut().find(|status| status.url == url) {
+        status.state = state;
+        status.detail = detail;
+    }
+}
+
+async fn sync_from(
+    shared: &Shared,
+    client: &reqwest::Client,
+    url: &str,
+    head: &SyncHead,
+) -> Result<u64> {
+    {
+        let mut follower = shared.write().await;
+        if follower.chain_id.is_none() {
+            follower.store.set_chain_id(&head.chain_id)?;
+            follower.chain_id = Some(head.chain_id.clone());
+            follower.ledger = Some(LedgerVerifier::new(&head.chain_id));
+        }
+    }
+    let mut added = 0_u64;
+    loop {
+        let next = shared.read().await.store.block_count();
+        if next >= head.block_count {
+            return Ok(added);
+        }
+        let to = next
+            .saturating_add(VERIFY_PAGE - 1)
+            .min(head.block_count - 1);
+        let blocks = fetch_range(client, url, next, to).await?;
+        if blocks.is_empty() || blocks.len() as u64 > to - next + 1 {
+            bail!(
+                "peer returned {} blocks for positions {next}..={to}",
+                blocks.len()
+            );
+        }
+
+        let mut follower = shared.write().await;
+        let chain_id = follower.chain_id.clone().unwrap_or_default();
+        if next == 0 && blocks[0].hash != head.genesis_hash {
+            bail!("peer's block 0 does not match its advertised genesis hash");
+        }
+        let mut verified = Vec::with_capacity(blocks.len());
+        let mut failure = None;
+        for (offset, block) in blocks.into_iter().enumerate() {
+            let position = next + offset as u64;
+            match follower.verify_and_apply(position, &block, &chain_id) {
+                Ok(()) => {
+                    follower.tip = Some(block.clone());
+                    verified.push(block);
+                }
+                Err(error) => {
+                    failure = Some(error.context(format!("block at position {position} rejected")));
+                    break;
+                }
+            }
+        }
+        follower.store.append(next, &verified)?;
+        added += verified.len() as u64;
+        if let Some(error) = failure {
+            // The ledger may hold a partially applied block: rebuild it from
+            // the verified store before reporting the rejection.
+            follower.replay_local()?;
+            return Err(error);
+        }
+    }
+}
+
+// ── Read-only RPC ───────────────────────────────────────────────────────────
+
+fn rpc_router(shared: Shared) -> Router {
+    Router::new()
+        .route("/health", get(rpc_health))
+        .route("/sync/head", get(rpc_sync_head))
+        .route("/blocks", get(rpc_blocks))
+        .route("/node/status", get(rpc_status))
+        .route("/accounts/:address", get(rpc_account))
+        .route("/tokens/anrc20", get(rpc_tokens))
+        .route("/tokens/anrc20/:symbol", get(rpc_token))
+        .route("/network/seeds", get(rpc_seeds))
+        .with_state(shared)
+}
+
+fn head_of(follower: &Follower) -> SyncHead {
+    SyncHead {
+        chain_id: follower.chain_id.clone().unwrap_or_default(),
+        genesis_hash: follower
+            .store
+            .block(0)
+            .ok()
+            .flatten()
+            .map(|block| block.hash)
+            .unwrap_or_default(),
+        tip_height: follower.tip.as_ref().map(|tip| tip.block_height),
+        tip_hash: follower
+            .tip
+            .as_ref()
+            .map(|tip| tip.hash.clone())
+            .unwrap_or_default(),
+        block_count: follower.store.block_count(),
+    }
+}
+
+async fn rpc_health(State(shared): State<Shared>) -> Json<serde_json::Value> {
+    let follower = shared.read().await;
+    let head = head_of(&follower);
+    Json(serde_json::json!({
+        "status": if follower.last_error.is_none() { "ok" } else { "degraded" },
+        "role": "follower",
+        "produces_blocks": false,
+        "chain_id": head.chain_id,
+        "block_count": head.block_count,
+        "tip_height": head.tip_height,
+        "tip_hash": head.tip_hash,
+        "last_sync_at": follower.last_sync_at,
+        "last_error": follower.last_error,
+    }))
+}
+
+async fn rpc_sync_head(State(shared): State<Shared>) -> Json<SyncHead> {
+    Json(head_of(&*shared.read().await))
+}
+
+#[derive(Deserialize)]
+struct BlockRange {
+    from: u64,
+    to: u64,
+}
+
+/// Blocks by contiguous chain position (the producer's `position=true` mode).
+async fn rpc_blocks(State(shared): State<Shared>, Query(range): Query<BlockRange>) -> Response {
+    if range.to < range.from {
+        return (StatusCode::BAD_REQUEST, "to must be >= from").into_response();
+    }
+    let to = range.to.min(range.from.saturating_add(VERIFY_PAGE - 1));
+    match shared.read().await.store.blocks(range.from, to) {
+        Ok(blocks) => Json(blocks).into_response(),
+        Err(error) => (StatusCode::INTERNAL_SERVER_ERROR, error.to_string()).into_response(),
+    }
+}
+
+#[derive(Serialize)]
+struct NodeStatus {
+    role: &'static str,
+    produces_blocks: bool,
+    can_mint_native_anet: bool,
+    head: SyncHead,
+    peers: Vec<PeerStatus>,
+    last_sync_at: Option<DateTime<Utc>>,
+    last_error: Option<String>,
+    ledger: Option<LedgerReport>,
+}
+
+async fn rpc_status(State(shared): State<Shared>) -> Json<NodeStatus> {
+    let follower = shared.read().await;
+    Json(NodeStatus {
+        role: "follower",
+        produces_blocks: false,
+        can_mint_native_anet: false,
+        head: head_of(&follower),
+        peers: follower.peer_status.clone(),
+        last_sync_at: follower.last_sync_at,
+        last_error: follower.last_error.clone(),
+        ledger: follower.ledger.as_ref().map(LedgerVerifier::report),
+    })
+}
+
+async fn rpc_account(State(shared): State<Shared>, UrlPath(address): UrlPath<String>) -> Response {
+    let follower = shared.read().await;
+    match follower
+        .ledger
+        .as_ref()
+        .and_then(|ledger| ledger.account(&address.trim().to_uppercase()))
+    {
+        Some(account) => Json(account.clone()).into_response(),
+        None => (StatusCode::NOT_FOUND, "account not found").into_response(),
+    }
+}
+
+async fn rpc_tokens(State(shared): State<Shared>) -> Json<Vec<Anrc20TokenView>> {
+    let follower = shared.read().await;
+    let mut tokens: Vec<Anrc20TokenView> = follower
+        .ledger
+        .as_ref()
+        .map(|ledger| ledger.tokens().values().map(|token| token.view()).collect())
+        .unwrap_or_default();
+    tokens.sort_by(|a, b| a.symbol.cmp(&b.symbol));
+    Json(tokens)
+}
+
+async fn rpc_token(State(shared): State<Shared>, UrlPath(symbol): UrlPath<String>) -> Response {
+    let follower = shared.read().await;
+    match follower
+        .ledger
+        .as_ref()
+        .and_then(|ledger| ledger.tokens().get(&symbol.trim().to_uppercase()))
+    {
+        Some(token) => Json(token.view()).into_response(),
+        None => (StatusCode::NOT_FOUND, "token not found").into_response(),
+    }
+}
+
+async fn rpc_seeds(State(shared): State<Shared>) -> Json<SeedList> {
+    let follower = shared.read().await;
+    Json(SeedList {
+        chain_id: follower.chain_id.clone().unwrap_or_default(),
+        seeds: follower.peers.clone(),
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::HashMap;
+
+    use chrono::{Duration, TimeZone, Utc};
+
+    use super::{Follower, FollowerStore};
+    use crate::{block::Block, ledger::LedgerVerifier, state::SyncHead};
+
+    const CHAIN: &str = "anet-follower-test";
+
+    fn chain(len: u64) -> Vec<Block> {
+        let mut blocks: Vec<Block> = Vec::new();
+        for height in 0..len {
+            let start = Utc
+                .timestamp_opt(1_700_000_000 + height as i64 * 10, 0)
+                .unwrap();
+            let previous = blocks
+                .last()
+                .map(|b| b.hash.clone())
+                .unwrap_or_else(|| "GENESIS".to_owned());
+            blocks.push(
+                Block::new(
+                    height,
+                    start,
+                    start + Duration::seconds(2),
+                    previous,
+                    Vec::new(),
+                    0,
+                    Vec::new(),
+                    None,
+                    Vec::new(),
+                    HashMap::new(),
+                    HashMap::new(),
+                    HashMap::new(),
+                    Vec::new(),
+                    Vec::new(),
+                    String::new(),
+                    String::new(),
+                )
+                .unwrap(),
+            );
+        }
+        blocks
+    }
+
+    fn temp_path(tag: &str) -> std::path::PathBuf {
+        std::env::temp_dir().join(format!(
+            "anet-follower-{tag}-{}-{}",
+            std::process::id(),
+            Utc::now().timestamp_nanos_opt().unwrap_or_default()
+        ))
+    }
+
+    fn follower(path: &std::path::Path) -> Follower {
+        let mut follower = Follower {
+            store: FollowerStore::open(path).unwrap(),
+            chain_id: None,
+            expect_chain_id: None,
+            ledger: None,
+            tip: None,
+            peers: Vec::new(),
+            peer_status: Vec::new(),
+            last_sync_at: None,
+            last_error: None,
+        };
+        follower.replay_local().unwrap();
+        follower
+    }
+
+    #[test]
+    fn store_restarts_at_verified_tip_and_drops_gaps_and_corruption() {
+        let path = temp_path("restart");
+        let blocks = chain(4);
+        {
+            let store = FollowerStore::open(&path).unwrap();
+            store.set_chain_id(CHAIN).unwrap();
+            store.append(0, &blocks[..3]).unwrap();
+            // Simulate a torn write: a block persisted past a gap.
+            store.append(5, &blocks[3..]).unwrap();
+        }
+        let restarted = follower(&path);
+        assert_eq!(restarted.store.block_count(), 3);
+        assert_eq!(restarted.tip_hash(), blocks[2].hash);
+        drop(restarted);
+
+        // A corrupted stored block fails re-verification on restart and is
+        // dropped with everything after it, to be re-downloaded.
+        {
+            let store = FollowerStore::open(&path).unwrap();
+            let mut tampered = blocks[1].clone();
+            tampered.block_event = Some("tampered".to_owned());
+            store.append(1, &[tampered]).unwrap();
+        }
+        let recovered = follower(&path);
+        assert_eq!(recovered.store.block_count(), 1);
+        assert_eq!(recovered.tip_hash(), blocks[0].hash);
+        let _ = std::fs::remove_dir_all(&path);
+    }
+
+    #[test]
+    fn peers_are_classified_against_the_verified_chain() {
+        let path = temp_path("classify");
+        let blocks = chain(3);
+        {
+            let store = FollowerStore::open(&path).unwrap();
+            store.set_chain_id(CHAIN).unwrap();
+            store.append(0, &blocks).unwrap();
+        }
+        let node = follower(&path);
+        assert!(node.ledger.as_ref().map(LedgerVerifier::report).is_some());
+        let head = |count: u64, tip: &str, genesis: &str| SyncHead {
+            chain_id: CHAIN.to_owned(),
+            genesis_hash: genesis.to_owned(),
+            tip_height: Some(count.saturating_sub(1)),
+            tip_hash: tip.to_owned(),
+            block_count: count,
+        };
+        let g = blocks[0].hash.as_str();
+        assert_eq!(
+            node.classify("p", &head(3, &blocks[2].hash, g)).state,
+            "in_sync"
+        );
+        assert_eq!(
+            node.classify("p", &head(2, &blocks[1].hash, g)).state,
+            "behind"
+        );
+        assert_eq!(
+            node.classify("p", &head(2, "rewritten", g)).state,
+            "divergent"
+        );
+        assert_eq!(node.classify("p", &head(9, "x", g)).state, "ahead");
+        assert_eq!(
+            node.classify("p", &head(9, "x", "other-genesis")).state,
+            "incompatible"
+        );
+        let mut other_chain = head(9, "x", g);
+        other_chain.chain_id = "other".to_owned();
+        assert_eq!(node.classify("p", &other_chain).state, "incompatible");
+        let _ = std::fs::remove_dir_all(&path);
+    }
+}

@@ -715,6 +715,42 @@ pub fn is_valid_anet_wallet(address: &str) -> bool {
         && address[4..].bytes().all(|byte| !byte.is_ascii_lowercase())
 }
 
+/// Sign an action exactly as a wallet does (test support).
+#[cfg(test)]
+pub(crate) fn sign_action_for_test(
+    private_key_hex: &str,
+    action_type: &str,
+    nonce: u64,
+    timestamp: DateTime<Utc>,
+    chain_id: &str,
+    payload: Value,
+) -> SignedActionAuthorization {
+    let secp = Secp256k1::new();
+    let secret = secp256k1::SecretKey::from_slice(&hex::decode(private_key_hex).expect("key hex"))
+        .expect("secret key");
+    let wallet = derive_address_from_public_key(&PublicKey::from_secret_key(&secp, &secret));
+    let preimage =
+        canonical_action_signing_bytes(action_type, &wallet, nonce, timestamp, chain_id, &payload)
+            .expect("action preimage");
+    let action_hash = hex::encode(Sha256::digest(preimage));
+    let message =
+        Message::from_digest_slice(&hex::decode(&action_hash).expect("hash")).expect("digest");
+    let (recovery_id, compact) = secp
+        .sign_ecdsa_recoverable(&message, &secret)
+        .serialize_compact();
+    let mut signature = compact.to_vec();
+    signature.push(recovery_id.to_i32() as u8);
+    SignedActionAuthorization {
+        wallet,
+        nonce,
+        timestamp,
+        chain_id: chain_id.to_owned(),
+        payload,
+        signature: hex::encode(signature),
+        action_hash,
+    }
+}
+
 pub fn wallet_seed_matches(address: &str, seed: &str) -> bool {
     let normalized_address = address.trim().to_uppercase();
     if !is_valid_anet_wallet(&normalized_address) {
@@ -1043,6 +1079,38 @@ mod tests {
             "submitted_at": Utc::now().to_rfc3339(),
         });
         assert!(crate::state::verify_sealed_proof(&legacy, chain_id).is_none());
+    }
+
+    #[test]
+    fn signatures_match_the_typescript_sdk_test_vector() {
+        // Same inputs and expected bytes as sdk/typescript/test/sdk.test.ts.
+        let key = "4f3edf983ac636a65a842ce7c78d9aa706d3b113bce036f7a4f6f7d6f7f6f7f6";
+        let chain = "anet-private-mainnet-1";
+        let to = "ANETFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFF";
+        let timestamp = chrono::DateTime::parse_from_rfc3339("2026-11-13T00:00:00.000Z")
+            .unwrap()
+            .with_timezone(&Utc);
+        let payload = json!({"route": "anrc20_transfer", "to": to, "symbol": "TKN", "amount": "400"});
+        let auth = super::sign_action_for_test(key, "anrc20_transfer", 7, timestamp, chain, payload);
+        assert_eq!(auth.wallet, "ANET7BD9723DB3CE4D6BFF7E02F4DEE5B0DCE36C");
+        assert_eq!(auth.action_hash, "1fee74658248d60195dc0727ee015290038fb1c29dc9d494f7fcb285c728e931");
+        assert_eq!(auth.signature, "1af9b8bca5a10ffd3f6c4ad70cd9ffe5aaa0579605f30fd83dbaca0659b81398007b14ae530fc9e3b18db7b7c02ddb4ffe586ca4510f922732137e581f7578be00");
+
+        let request: SignedTransactionRequest = serde_json::from_value(json!({
+            "tx_type": "transfer",
+            "from": auth.wallet,
+            "to": to,
+            "amount_ants": 1000,
+            "fee_ants": 1000,
+            "nonce": 1,
+            "timestamp": "2026-11-13T00:00:00.000Z",
+            "chain_id": chain,
+            "payload": {"memo": "vector"},
+            "signature": "8b07e36c1a3311409bbef468e38e40f023cf1b984f45f6a7b7d1fe3435743d294847dd31c270d908a411cf30a05b3641c8a419d43f87aea494bf2d1c8f5fa77300",
+            "tx_hash": "6d67a01224553f1c57e4eb04ddafe4ec6537ef97d6b24ec5f48524772e485ebe"
+        }))
+        .unwrap();
+        request.into_transaction().expect("SDK-signed transfer verifies on the node");
     }
 
     #[test]

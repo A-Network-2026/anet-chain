@@ -6,6 +6,8 @@ mod consensus;
 mod db;
 mod dex;
 mod events;
+mod follower;
+mod ledger;
 mod oracle;
 mod rpc;
 mod session_commit;
@@ -61,16 +63,21 @@ struct Cli {
     #[arg(long)]
     verify_once: bool,
 
-    /// Decentralization: run as a persistent FOLLOWER node against the given
-    /// peer base URL (e.g. `https://explorer.a-network.net`). Performs
-    /// Bitcoin-style Initial Block Download, re-verifies every block with the
-    /// same rules the producer uses, and persists the verified chain to a
-    /// local embedded store. Needs no PostgreSQL and no genesis seed, so the
-    /// same binary runs on a server, a laptop, or a phone under Termux. A
-    /// follower only verifies and follows — it never produces blocks, so it
-    /// cannot fork or split the chain.
+    /// Decentralization: run as a persistent FOLLOWER node against one or more
+    /// comma-separated peer base URLs (the producer or other followers, e.g.
+    /// `https://explorer.a-network.net`). Performs Bitcoin-style Initial Block
+    /// Download, re-verifies every block (hash chain, signatures, ledger and
+    /// ANRC-20 invariants), and persists the verified chain to a local
+    /// embedded store. Needs no PostgreSQL and no genesis seed. A follower only
+    /// verifies and follows — it never produces blocks and cannot mint.
     #[arg(long)]
     follow_peer: Option<String>,
+
+    /// With `--follow-peer`, serve the verified replica read-only on this
+    /// address (e.g. `127.0.0.1:9090`) so other computers can sync from it.
+    /// Defaults to `ANET_FOLLOWER_RPC_BIND`; disabled when unset.
+    #[arg(long)]
+    rpc_bind: Option<String>,
 
     /// Local directory for the follower's verified chain replica. Defaults to
     /// `ANET_FOLLOWER_STORE`, else `./anet-follower-store`.
@@ -102,20 +109,32 @@ async fn main() -> Result<()> {
     // Decentralization: persistent follower node. Like the verifier, handled
     // before node-mode so it needs no genesis/database — the same binary runs
     // as a read-only replica on a server, laptop, or phone (Termux).
-    if let Some(peer) = cli.follow_peer.clone() {
-        let interval = Duration::from_secs(verify_interval_seconds());
+    if let Some(peers) = cli.follow_peer.clone() {
         let store_path = cli
             .follower_store
             .clone()
             .or_else(|| std::env::var("ANET_FOLLOWER_STORE").ok())
             .unwrap_or_else(|| "anet-follower-store".to_owned());
-        return sync::run_follower(
-            peer,
-            cli.expect_chain_id.clone(),
-            std::path::PathBuf::from(store_path),
-            interval,
-            cli.follow_once,
-        )
+        let rpc_bind = cli
+            .rpc_bind
+            .clone()
+            .or_else(|| std::env::var("ANET_FOLLOWER_RPC_BIND").ok())
+            .filter(|value| !value.trim().is_empty())
+            .map(|value| value.trim().parse())
+            .transpose()
+            .context("invalid --rpc-bind address")?;
+        return follower::run(follower::FollowerConfig {
+            peers: peers
+                .split(',')
+                .map(|peer| peer.trim().trim_end_matches('/').to_owned())
+                .filter(|peer| !peer.is_empty())
+                .collect(),
+            expect_chain_id: cli.expect_chain_id.clone(),
+            store_path: PathBuf::from(store_path),
+            interval: Duration::from_secs(verify_interval_seconds()),
+            once: cli.follow_once,
+            rpc_bind,
+        })
         .await;
     }
 

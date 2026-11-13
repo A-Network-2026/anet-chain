@@ -1333,8 +1333,10 @@ async fn get_network_consensus(AxumState(context): AxumState<RpcContext>) -> imp
             checks: vec![
                 "genesis_hash_matches_published",
                 "every_block_hash_recomputed_and_linked",
+                "state_and_proof_roots_rederived",
                 "every_signed_transaction_signature_recovers",
-                "tpow_proofs_reverify_from_sealed_bytes",
+                "native_supply_cap_and_activation_only_issuance",
+                "anrc20_supply_identity_and_signed_authorizations",
             ],
         },
     })
@@ -2986,6 +2988,13 @@ async fn post_admin_protocol_update(
         None,
         Some(&format!("v{version}: {title}")),
     );
+    // The full digest, so the attestation proves the exact published bytes.
+    state.pending_events.push(
+        crate::events::ChainEvent::new("ProtocolUpdate")
+            .attr("version", version)
+            .attr("title", &title)
+            .attr("document_sha256", &document_sha256),
+    );
 
     Ok((
         StatusCode::OK,
@@ -3096,27 +3105,6 @@ async fn post_bridge_burn(
         return Err(unauthorized("auth wallet does not match sender".to_owned()));
     }
 
-    // ── 1. Debit L1 balance (atomic, in-memory) ──────────────────────────
-    let (new_balance, accounts_before, block_event_before, state_commit_before) = {
-        let mut state = context.state.write().await;
-        let accounts_before = state.accounts.clone();
-        let block_event_before = state.pending_block_event.clone();
-        let state_commit_before = state.pending_state_commit;
-        let new_balance = state
-            .bridge_burn_anet(&sender_claim, request.amount_ants)
-            .map_err(bad_request)?;
-        (
-            new_balance,
-            accounts_before,
-            block_event_before,
-            state_commit_before,
-        )
-    };
-
-    // ── 2. Persist the burn intent to Postgres ───────────────────────────
-    // If this insert fails after the in-memory debit, we'd have an
-    // inconsistency. To recover we re-credit the user and surface the
-    // error.
     // Canonical EIP-712 deadline for the BSC-side release. All vault signers
     // must sign over this exact value so their sigs hash identically.
     let deadline_secs: i64 = std::env::var("BRIDGE_DEADLINE_SECS")
@@ -3126,6 +3114,14 @@ async fn post_bridge_burn(
         .unwrap_or(86_400);
     let release_deadline = chrono::Utc::now().timestamp().saturating_add(deadline_secs);
 
+    // Debit L1 and persist the burn intent under one write lock: no block can
+    // seal the debit, and no other mutation can interleave, before the insert
+    // succeeds, so the rollback below restores exactly the pre-burn state.
+    let mut state = context.state.write().await;
+    let snapshot = BurnRollback::capture(&state);
+    let new_balance = state
+        .bridge_burn_anet(&sender_claim, request.amount_ants)
+        .map_err(bad_request)?;
     let row = match db::insert_bridge_burn(
         chain_db.as_ref(),
         &sender_claim,
@@ -3138,15 +3134,13 @@ async fn post_bridge_burn(
     {
         Ok(r) => r,
         Err(e) => {
-            let mut state = context.state.write().await;
-            state.accounts = accounts_before;
-            state.pending_block_event = block_event_before;
-            state.pending_state_commit = state_commit_before;
+            snapshot.restore(&mut state);
             return Err(service_unavailable(format!(
                 "bridge burn could not be recorded: {e}"
             )));
         }
     };
+    drop(state);
 
     tracing::info!(
         burn_id = row.burn_id,
@@ -4587,6 +4581,7 @@ async fn post_anrc20_create(
             request.decimals,
             initial_supply,
             request.mintable.unwrap_or(false),
+            &request.auth,
         )
         .map_err(bad_request)?;
 
@@ -4615,7 +4610,7 @@ async fn post_anrc20_mint(
 
     let mut state = context.state.write().await;
     let token = state
-        .anrc20_mint(&caller, &to, &symbol, amount)
+        .anrc20_mint(&caller, &to, &symbol, amount, &request.auth)
         .map_err(bad_request)?;
 
     Ok((StatusCode::OK, Json(token)))
@@ -4643,7 +4638,7 @@ async fn post_anrc20_transfer(
 
     let mut state = context.state.write().await;
     state
-        .anrc20_transfer(&from, &to, &symbol, amount)
+        .anrc20_transfer(&from, &to, &symbol, amount, &request.auth)
         .map_err(bad_request)?;
 
     Ok((
@@ -5003,19 +4998,6 @@ async fn post_bridge_portal_lock(
         state.chain_db.clone()
     };
 
-    // Burn native ANET on L1 (atomic in-memory), with rollback if the durable
-    // insert fails so the debit is never orphaned.
-    let (accounts_before, block_event_before, state_commit_before) = {
-        let mut state = context.state.write().await;
-        let ab = state.accounts.clone();
-        let be = state.pending_block_event.clone();
-        let sc = state.pending_state_commit;
-        state
-            .bridge_burn_anet(&sender, request.amount_ants)
-            .map_err(bad_request)?;
-        (ab, be, sc)
-    };
-
     let deadline_secs: i64 = std::env::var("BRIDGE_DEADLINE_SECS")
         .ok()
         .and_then(|v| v.trim().parse::<i64>().ok())
@@ -5023,6 +5005,13 @@ async fn post_bridge_portal_lock(
         .unwrap_or(86_400);
     let deadline = chrono::Utc::now().timestamp().saturating_add(deadline_secs);
 
+    // Burn and persist under one write lock so a failed insert rolls back
+    // exactly (see `post_bridge_burn`).
+    let mut state = context.state.write().await;
+    let snapshot = BurnRollback::capture(&state);
+    state
+        .bridge_burn_anet(&sender, request.amount_ants)
+        .map_err(bad_request)?;
     let row = match db::insert_portal_lock(
         chain_db.as_ref(),
         &sender,
@@ -5035,15 +5024,13 @@ async fn post_bridge_portal_lock(
     {
         Ok(r) => r,
         Err(e) => {
-            let mut state = context.state.write().await;
-            state.accounts = accounts_before;
-            state.pending_block_event = block_event_before;
-            state.pending_state_commit = state_commit_before;
+            snapshot.restore(&mut state);
             return Err(service_unavailable(format!(
                 "portal lock could not be recorded: {e}"
             )));
         }
     };
+    drop(state);
 
     Ok((StatusCode::OK, Json(portal_lock_view(&row))))
 }
@@ -7414,6 +7401,33 @@ fn bad_request(error: impl ToString) -> (StatusCode, Json<ApiError>) {
             error: error.to_string(),
         }),
     )
+}
+
+/// In-memory state touched by `bridge_burn_anet`, restored if the burn cannot
+/// be persisted. Only valid while the same write lock is held.
+struct BurnRollback {
+    accounts: HashMap<String, state::AccountState>,
+    pending_block_event: Option<String>,
+    pending_state_commit: bool,
+    pending_events: usize,
+}
+
+impl BurnRollback {
+    fn capture(state: &state::NodeState) -> Self {
+        Self {
+            accounts: state.accounts.clone(),
+            pending_block_event: state.pending_block_event.clone(),
+            pending_state_commit: state.pending_state_commit,
+            pending_events: state.pending_events.len(),
+        }
+    }
+
+    fn restore(self, state: &mut state::NodeState) {
+        state.accounts = self.accounts;
+        state.pending_block_event = self.pending_block_event;
+        state.pending_state_commit = self.pending_state_commit;
+        state.pending_events.truncate(self.pending_events);
+    }
 }
 
 async fn verify_bound_action(

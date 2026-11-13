@@ -21,7 +21,10 @@ use crate::{
     events::ChainEvent,
     session_commit::{SessionInclusionProof, SessionTree},
     token::{Anrc20Token, Anrc20TokenView},
-    transaction::{canonical_json_string, verify_tpow_proof_crypto, TPoWProofSubmission, Transaction},
+    transaction::{
+        canonical_json_string, verify_tpow_proof_crypto, SignedActionAuthorization,
+        TPoWProofSubmission, Transaction,
+    },
 };
 
 pub const SYSTEM_FEE_RESERVE_ADDRESS: &str = "__tpow_fee_reserve__";
@@ -1682,6 +1685,14 @@ impl NodeState {
              (+{fee_ants} ANTS validator fee, split across {} validators)",
             validators.len()
         ));
+        // Sealed so followers can account for every unit of native ANET that
+        // leaves L1 (the fee is paid to validators, not destroyed).
+        self.emit_event(
+            ChainEvent::new("NativeBurned")
+                .attr("address", &normalized)
+                .attr("amount_ants", amount_ants)
+                .attr("reason", "export"),
+        );
         self.pending_state_commit = true;
         Ok(new_balance)
     }
@@ -2493,6 +2504,7 @@ impl NodeState {
         self.token_registry.get(&key).map(Anrc20Token::view)
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub fn anrc20_create_token(
         &mut self,
         owner: &str,
@@ -2501,6 +2513,7 @@ impl NodeState {
         decimals: u8,
         initial_supply: u64,
         mintable: bool,
+        auth: &SignedActionAuthorization,
     ) -> Result<Anrc20TokenView> {
         let symbol = dex::normalize_token_symbol(symbol)?;
         ensure_public_anrc20_symbol_allowed(&symbol)?;
@@ -2520,6 +2533,7 @@ impl NodeState {
             self.accounts.get(&owner).map(|account| account.sessions),
             is_bootstrap,
         )?;
+        let event = sealed_token_event("create", &symbol, "MINT", &owner, initial_supply, auth)?;
         let owner_account = self
             .accounts
             .entry(owner.clone())
@@ -2553,13 +2567,7 @@ impl NodeState {
         self.token_registry.insert(symbol.clone(), token);
 
         self.pending_block_event = Some("ANRC20: Create Token".to_string());
-        self.emit_event(
-            ChainEvent::new("TokenTransferred")
-                .attr("symbol", &symbol)
-                .attr("from", "MINT")
-                .attr("to", &owner)
-                .attr("amount", initial_supply),
-        );
+        self.emit_event(event);
         self.pending_state_commit = true;
 
         self.token_registry
@@ -2574,6 +2582,7 @@ impl NodeState {
         to: &str,
         symbol: &str,
         amount: u64,
+        auth: &SignedActionAuthorization,
     ) -> Result<Anrc20TokenView> {
         if amount == 0 {
             return Err(anyhow!("mint amount must be greater than zero"));
@@ -2615,17 +2624,12 @@ impl NodeState {
             .cloned()
             .unwrap_or_else(|| empty_account_state(to.clone()));
         credit_asset(&mut to_account, &symbol, amount)?;
+        let event = sealed_token_event("mint", &symbol, "MINT", &to, amount, auth)?;
 
         self.token_registry.insert(symbol.clone(), token);
         self.accounts.insert(to.clone(), to_account);
         self.pending_block_event = Some("ANRC20: Mint".to_string());
-        self.emit_event(
-            ChainEvent::new("TokenTransferred")
-                .attr("symbol", &symbol)
-                .attr("from", "MINT")
-                .attr("to", &to)
-                .attr("amount", amount),
-        );
+        self.emit_event(event);
         self.pending_state_commit = true;
 
         self.token_registry
@@ -2640,6 +2644,7 @@ impl NodeState {
         to: &str,
         symbol: &str,
         amount: u64,
+        auth: &SignedActionAuthorization,
     ) -> Result<()> {
         if amount == 0 {
             return Err(anyhow!("transfer amount must be greater than zero"));
@@ -2688,19 +2693,14 @@ impl NodeState {
             .balances
             .insert(from.clone(), token_from_balance - amount);
         token.balances.insert(to.clone(), next_token_to_balance);
+        let event = sealed_token_event("transfer", &symbol, &from, &to, amount, auth)?;
 
         self.accounts.insert(from.clone(), from_account);
         self.accounts.insert(to.clone(), to_account);
         self.token_registry.insert(symbol.clone(), token);
 
         self.pending_block_event = Some("ANRC20: Transfer".to_string());
-        self.emit_event(
-            ChainEvent::new("TokenTransferred")
-                .attr("symbol", &symbol)
-                .attr("from", &from)
-                .attr("to", &to)
-                .attr("amount", amount),
-        );
+        self.emit_event(event);
         self.pending_state_commit = true;
 
         Ok(())
@@ -3001,6 +3001,54 @@ fn replay_blocks(accounts: &mut HashMap<String, AccountState>, blocks: &[Block])
     }
 
     Ok(())
+}
+
+/// Follower replay of a single block: the same rules as the producer's restart
+/// replay (`reconcile_replay_sender_balances` + `apply_block` + committed
+/// account post-states), applied one block at a time so a follower can verify
+/// as it syncs. Returns the ANTS added by legacy replay top-ups.
+pub(crate) fn replay_block_incremental(
+    accounts: &mut HashMap<String, AccountState>,
+    block: &Block,
+) -> Result<u64> {
+    let mut topped_up = 0_u64;
+    for transaction in &block.transactions {
+        let debit = transaction.total_debit()?;
+        let sender = accounts
+            .entry(transaction.from.clone())
+            .or_insert_with(|| empty_account_state(transaction.from.clone()));
+        if sender.ants_balance < debit {
+            if !allows_replay_sender_topup(transaction) {
+                return Err(anyhow!(
+                    "block {} contains transaction from {} without sufficient balance",
+                    block.block_height,
+                    transaction.from
+                ));
+            }
+            let deficit = debit - sender.ants_balance;
+            sender.ants_balance = debit;
+            sender.activated_ants = sender.activated_ants.saturating_add(deficit);
+            sender.total_activated_ants = sender.total_activated_ants.saturating_add(deficit);
+            topped_up = topped_up
+                .checked_add(deficit)
+                .ok_or_else(|| anyhow!("replay top-up overflowed"))?;
+        }
+        sender.ants_balance -= debit;
+        sender.activated_ants = sender.activated_ants.saturating_sub(debit);
+
+        let recipient = accounts
+            .entry(transaction.to.clone())
+            .or_insert_with(|| empty_account_state(transaction.to.clone()));
+        recipient.ants_balance = recipient
+            .ants_balance
+            .checked_add(transaction.amount_ants)
+            .ok_or_else(|| anyhow!("recipient balance overflow while replaying block"))?;
+    }
+    distribute_fees(accounts, block)?;
+    for (address, account) in &block.account_state_changes {
+        accounts.insert(address.clone(), account.clone());
+    }
+    Ok(topped_up)
 }
 
 /// Rebuild the EVM bridge idempotency set from durable block history. Each
@@ -3677,7 +3725,7 @@ fn validate_block_sequence(blocks: &[Block]) -> Result<()> {
     Ok(())
 }
 
-fn validate_block_commitment_roots(block: &Block) -> Result<()> {
+pub(crate) fn validate_block_commitment_roots(block: &Block) -> Result<()> {
     if block.hash_version < 4 {
         return Ok(());
     }
@@ -3952,6 +4000,26 @@ fn credit_asset(account: &mut AccountState, symbol: &str, amount: u64) -> Result
         .ok_or_else(|| anyhow!("asset balance overflowed"))?;
     account.asset_balances.insert(symbol.to_owned(), next);
     Ok(())
+}
+
+/// ANRC-20 event carrying the holder's signed authorization, so any follower can
+/// re-verify who authorized the operation.
+pub(crate) fn sealed_token_event(
+    op: &str,
+    symbol: &str,
+    from: &str,
+    to: &str,
+    amount: u64,
+    auth: &SignedActionAuthorization,
+) -> Result<ChainEvent> {
+    let auth = canonical_json_string(&serde_json::to_value(auth)?)?;
+    Ok(ChainEvent::new("TokenTransferred")
+        .attr("symbol", symbol)
+        .attr("from", from)
+        .attr("to", to)
+        .attr("amount", amount)
+        .attr("op", op)
+        .attr("auth", auth))
 }
 
 fn ensure_public_anrc20_symbol_allowed(symbol: &str) -> Result<()> {

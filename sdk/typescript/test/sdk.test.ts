@@ -1,0 +1,73 @@
+import assert from "node:assert/strict";
+import { test } from "node:test";
+
+import {
+  addressFromPrivateKey,
+  canonicalJson,
+  createTokenRequest,
+  formatAnet,
+  isValidAddress,
+  normalizeSymbol,
+  parseAnet,
+  signAction,
+  signTransfer,
+  tokenMoveRequest,
+  verifyAction,
+} from "../src/index.ts";
+
+// Shared with the Rust test `signatures_match_the_typescript_sdk_test_vector`.
+const KEY = "4f3edf983ac636a65a842ce7c78d9aa706d3b113bce036f7a4f6f7d6f7f6f7f6";
+const CHAIN = "anet-private-mainnet-1";
+const TO = "ANETFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFF";
+const AT = new Date("2026-11-13T00:00:00.000Z");
+
+test("canonical JSON sorts keys recursively and keeps exact integers", () => {
+  assert.equal(
+    canonicalJson({ b: 1, a: { d: [true, null, "x"], c: 18446744073709551615n } }),
+    '{"a":{"c":18446744073709551615,"d":[true,null,"x"]},"b":1}',
+  );
+  assert.throws(() => canonicalJson(2 ** 53));
+});
+
+test("signatures match the node's test vector byte for byte", () => {
+  assert.equal(addressFromPrivateKey(KEY), "ANET7BD9723DB3CE4D6BFF7E02F4DEE5B0DCE36C");
+  const action = signAction(KEY, "anrc20_transfer", { route: "anrc20_transfer", to: TO, symbol: "TKN", amount: "400" }, { chainId: CHAIN, nonce: 7, timestamp: AT });
+  assert.equal(action.action_hash, "1fee74658248d60195dc0727ee015290038fb1c29dc9d494f7fcb285c728e931");
+  assert.equal(action.signature, "1af9b8bca5a10ffd3f6c4ad70cd9ffe5aaa0579605f30fd83dbaca0659b81398007b14ae530fc9e3b18db7b7c02ddb4ffe586ca4510f922732137e581f7578be00");
+  const tx = signTransfer(KEY, { to: TO, amountAnts: 1000, nonce: 1, memo: "vector" }, { chainId: CHAIN, timestamp: AT });
+  assert.equal(tx.tx_hash, "6d67a01224553f1c57e4eb04ddafe4ec6537ef97d6b24ec5f48524772e485ebe");
+});
+
+test("verifyAction recovers the signer and rejects tampering", () => {
+  const action = signAction(KEY, "anrc20_mint", { route: "anrc20_mint", to: TO, symbol: "TKN", amount: "5" }, { chainId: CHAIN });
+  assert.equal(verifyAction(action, "anrc20_mint"), addressFromPrivateKey(KEY));
+  assert.throws(() => verifyAction({ ...action, payload: { route: "anrc20_mint", to: TO, symbol: "TKN", amount: "6" } }, "anrc20_mint"), /action_hash/);
+  assert.throws(() => verifyAction(action, "anrc20_transfer"), /action_hash/);
+  const wrongSigner = signAction("1c3edf983ac636a65a842ce7c78d9aa706d3b113bce036f7a4f6f7d6f7f6f7a1", "anrc20_mint", action.payload, { chainId: CHAIN });
+  assert.throws(() => verifyAction({ ...wrongSigner, wallet: action.wallet }, "anrc20_mint"));
+});
+
+test("ANRC-20 request bodies are normalized exactly like the node", () => {
+  const create = createTokenRequest(KEY, { symbol: " tkn ", name: " Token ", decimals: 8, initialSupply: 18446744073709551615n, mintable: true }, { chainId: CHAIN });
+  assert.equal(create.symbol, "TKN");
+  assert.deepEqual(create.auth.payload, { route: "anrc20_create", symbol: "TKN", name: "Token", decimals: 8, initial_supply: "18446744073709551615", mintable: true });
+  const move = tokenMoveRequest(KEY, "transfer", "tkn", TO.toLowerCase(), 400, { chainId: CHAIN });
+  assert.deepEqual(move.auth.payload, { route: "anrc20_transfer", symbol: "TKN", to: TO, amount: "400" });
+  assert.throws(() => normalizeSymbol("anet"));
+  assert.throws(() => normalizeSymbol("bad symbol"));
+  assert.throws(() => tokenMoveRequest(KEY, "mint", "TKN", TO, -1n, { chainId: CHAIN }));
+});
+
+test("successive actions get strictly increasing nonces", () => {
+  const first = signAction(KEY, "anrc20_transfer", {}, { chainId: CHAIN });
+  const second = signAction(KEY, "anrc20_transfer", {}, { chainId: CHAIN });
+  assert.ok(second.nonce > first.nonce);
+});
+
+test("ANET amounts convert exactly and addresses validate", () => {
+  assert.equal(formatAnet(2_100_000_000_000_000n), "21000000.00000000");
+  assert.equal(parseAnet("239.59021715"), 23_959_021_715n);
+  assert.equal(formatAnet(parseAnet("0.00001")), "0.00001000");
+  assert.ok(isValidAddress(TO));
+  assert.ok(!isValidAddress(TO.toLowerCase()));
+});

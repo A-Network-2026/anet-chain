@@ -41,3 +41,9 @@ Only the following commit types are permitted during the freeze window:
 
 ## Freeze Owner
 Any exception to this policy requires explicit approval and must be logged here.
+
+## Exception Log
+
+| Date | Change | Category | Status |
+|---|---|---|---|
+| 2026-11-13 | Release 0.2.0: producer seals signed ANRC-20 authorizations and `NativeBurned` export records in block events (no change to block format, tokenomics or consensus rules); bridge-burn rollback race fixed; follower nodes verify ledger invariants, sync from multiple peers and serve read-only RPC; dependency security updates (`cargo audit`: 14 → 0 vulnerabilities). | security / hardening | **Pending owner approval** |

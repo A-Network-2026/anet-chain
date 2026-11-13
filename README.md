@@ -31,7 +31,22 @@ cargo run -- --init-genesis
 cargo run -- --bootstrap
 cargo run -- --start-node
 cargo run -- --bootstrap --start-node
+
+# Independent computer node (no database): verify, store and serve the chain
+cargo run --release -- --follow-peer https://explorer.a-network.net \
+  --expect-chain-id anet-private-mainnet-1 --rpc-bind 127.0.0.1:9090
+
+# One-shot audit of a peer's full history and ledger invariants
+cargo run --release -- --verify-peer https://explorer.a-network.net \
+  --expect-chain-id anet-private-mainnet-1 --verify-once
 ```
+
+Documentation:
+
+- `docs/NODE_OPERATOR_GUIDE.md` — run a follower node on macOS, Linux or Windows
+- `docs/ANRC20_SPEC.md` — the ANRC-20 native token standard
+- `docs/DEVELOPER_GUIDE.md` — RPC, TypeScript SDK (`sdk/typescript`), wallet and explorer integration
+- `docs/AUDIT_2026-11-13.md` — repository and infrastructure audit
 
 If Rust is not installed locally, you can still build the node through Docker or GitHub Actions.
 
@@ -78,6 +93,7 @@ ANRC-20 API (Layer 1 token foundation):
 Notes:
 
 - Transfer, DEX, and ANRC-20 mutation routes use signed payload authorization.
+- Each ANRC-20 operation seals its signed authorization in the block (`TokenTransferred` event, `op` and `auth` attributes), and every bridge export records a `NativeBurned` event, so follower nodes can verify token operations and native supply independently (see `docs/ANRC20_SPEC.md`).
 - Seed phrase / private key transport is disabled for transaction authorization.
 - Explorer auth lifecycle actions now emit on-chain `AppActivity` events (`explorer_login_success`, `explorer_logout`, and consistent `explorer_login_rejected_*` outcomes) and are finalized in blocks as audit metadata.
 - Web and mobile UI telemetry can be posted to `POST /app/activity` (`source`: `web` or `inapp`, `action`: `[a-z0-9_]+`). Backend records these as on-chain `AppActivity` with `ui_` action prefix.
@@ -482,27 +498,12 @@ The container starts the node with `--bootstrap --start-node` and persists chain
 
 ## CI
 
-GitHub Actions workflow `.github/workflows/anet-private-mainnet-ci.yml` runs on private-mainnet changes and performs:
+- `.github/workflows/node-ci.yml` builds and tests the node on Linux, macOS and Windows (`cargo build/test --release --locked`), uploads the per-platform binaries as workflow artifacts, and tests, builds and audits the TypeScript SDK.
+- `.github/workflows/validate-ui-activity-schema.yml` validates the UI activity schema fixtures.
 
-- `cargo fmt --check`
-- `cargo clippy -D warnings`
-- `cargo build --release`
-- upload of the Linux release binary as a workflow artifact
-- `docker build`
+## Container image
 
-## Releases and GHCR
-
-GitHub Actions workflow `.github/workflows/anet-private-mainnet-release.yml` publishes deployable outputs:
-
-- on `main`, it builds and pushes the container image to `ghcr.io/<owner>/anet-private-mainnet`
-- on version tags like `v1.0.0`, it also publishes `anet-private-mainnet-linux-amd64.tar.gz` as a GitHub release asset
-- every release workflow run uploads the bundled binary plus config as a workflow artifact
-
-Pull the published container image:
-
-```bash
-docker pull ghcr.io/<owner>/anet-private-mainnet:latest
-```
+The `Dockerfile` builds a Linux image (`docker build -t anet-private-mainnet .`). No registry publishing workflow exists in this repository.
 
 ## Production notes
 

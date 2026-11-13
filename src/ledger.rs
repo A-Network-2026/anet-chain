@@ -1,0 +1,951 @@
+//! Independent ledger verification for follower ("computer") nodes.
+//!
+//! A follower replays every hash-verified block with the producer's own replay
+//! rules and rejects any block that breaks the chain's economic invariants:
+//!
+//! * native ANET never exceeds `MAX_SUPPLY_ANTS`;
+//! * after the legacy issuance checkpoint, native ANET grows only through
+//!   sealed `SessionActivation` credits, so no node, validator, token or DEX
+//!   operation can create ANET;
+//! * activation credits go only to eligible wallets and never exceed the
+//!   schedule's maximum per-session reward;
+//! * ANRC-20 tokens keep their identity, conserve supply, change supply only
+//!   through create/mint events, and, from the first block that seals a signed
+//!   authorization, every token operation must carry a valid, non-replayed
+//!   holder signature.
+//!
+//! Native ANET is the conserved quantity "account balances + DEX pool ANET
+//! reserves + WANET supply": wrapping moves ANET into WANET 1:1.
+
+use std::collections::{BTreeMap, HashMap, HashSet};
+
+use anyhow::{anyhow, bail, Context, Result};
+use serde::Serialize;
+use serde_json::Value;
+
+use crate::{
+    activation::{LAUNCH_REWARD_ANTS, MAX_SUPPLY_ANTS, MIN_SESSIONS_FOR_ANET},
+    block::Block,
+    dex::DexPool,
+    events::ChainEvent,
+    state::{self, AccountState, SYSTEM_FEE_RESERVE_ADDRESS, WANET_SYMBOL},
+    token::Anrc20Token,
+    transaction::{verify_signed_action_authorization, SignedActionAuthorization},
+};
+
+/// Last block of a chain's legacy era. Up to and including this block, native
+/// ANET that did not come from sealed activation (pre-policy bridge credits,
+/// operator bootstrap reserves, legacy test transfers) is accepted and itemized
+/// as legacy issuance. Every later block is checked strictly.
+struct IssuanceCheckpoint {
+    chain_id: &'static str,
+    position: u64,
+    hash: &'static str,
+}
+
+const ISSUANCE_CHECKPOINTS: &[IssuanceCheckpoint] = &[IssuanceCheckpoint {
+    chain_id: "anet-private-mainnet-1",
+    position: 4777,
+    hash: "26d0863f29afd71991193dbebfd929de4608f73803b6c83058d9dd00012d5ae7",
+}];
+
+/// Native ANET that entered L1 before the checkpoint without a sealed
+/// activation credit, itemized by block position.
+#[derive(Debug, Clone, Serialize)]
+pub struct LegacyIssuance {
+    pub position: u64,
+    pub ants: u64,
+}
+
+/// Public, serializable summary of what a follower has verified.
+#[derive(Debug, Clone, Default, Serialize)]
+pub struct LedgerReport {
+    pub blocks_replayed: u64,
+    pub native_supply_ants: u64,
+    pub max_supply_ants: u64,
+    pub accounts: usize,
+    pub activation_credited_ants: u64,
+    pub legacy_issuance_ants: u64,
+    pub legacy_issuance: Vec<LegacyIssuance>,
+    pub issuance_checkpoint: Option<u64>,
+    pub tokens: usize,
+    pub token_ops_authenticated: u64,
+    pub token_ops_unauthenticated_legacy: u64,
+    pub token_auth_required_from: Option<u64>,
+}
+
+pub struct LedgerVerifier {
+    chain_id: String,
+    checkpoint: Option<&'static IssuanceCheckpoint>,
+    accounts: HashMap<String, AccountState>,
+    pools: HashMap<String, DexPool>,
+    tokens: HashMap<String, Anrc20Token>,
+    action_nonces: HashMap<(String, &'static str), u64>,
+    report: LedgerReport,
+}
+
+struct TokenOp {
+    symbol: String,
+    from: String,
+    to: String,
+    amount: u64,
+}
+
+impl LedgerVerifier {
+    pub fn new(chain_id: &str) -> Self {
+        let checkpoint = ISSUANCE_CHECKPOINTS
+            .iter()
+            .find(|checkpoint| checkpoint.chain_id == chain_id);
+        Self {
+            chain_id: chain_id.to_owned(),
+            checkpoint,
+            accounts: HashMap::new(),
+            pools: HashMap::new(),
+            tokens: HashMap::new(),
+            action_nonces: HashMap::new(),
+            report: LedgerReport {
+                max_supply_ants: MAX_SUPPLY_ANTS,
+                issuance_checkpoint: checkpoint.map(|c| c.position),
+                ..LedgerReport::default()
+            },
+        }
+    }
+
+    #[cfg(test)]
+    fn clone_for_test(&self) -> Self {
+        Self {
+            chain_id: self.chain_id.clone(),
+            checkpoint: self.checkpoint,
+            accounts: self.accounts.clone(),
+            pools: self.pools.clone(),
+            tokens: self.tokens.clone(),
+            action_nonces: self.action_nonces.clone(),
+            report: self.report.clone(),
+        }
+    }
+
+    pub fn report(&self) -> LedgerReport {
+        let mut report = self.report.clone();
+        report.accounts = self.accounts.len();
+        report.tokens = self.tokens.len();
+        report
+    }
+
+    pub fn account(&self, address: &str) -> Option<&AccountState> {
+        self.accounts.get(address)
+    }
+
+    pub fn tokens(&self) -> &HashMap<String, Anrc20Token> {
+        &self.tokens
+    }
+
+    /// Verify and apply the block at contiguous chain `position`. The caller
+    /// must already have checked the block hash and its link to the previous
+    /// block; on error the verifier state must be discarded.
+    pub fn apply(&mut self, position: u64, block: &Block) -> Result<()> {
+        let strict = match self.checkpoint {
+            Some(checkpoint) if position < checkpoint.position => false,
+            Some(checkpoint) if position == checkpoint.position => {
+                if block.hash != checkpoint.hash {
+                    bail!(
+                        "block at position {position} does not match the issuance checkpoint hash"
+                    );
+                }
+                false
+            }
+            _ => true,
+        };
+
+        let activated = check_activation_receipts(block)?;
+        let destroyed = recorded_destruction(block)?;
+        let touched = touched_accounts(block);
+        let before = self.native_total(&touched)?;
+
+        state::replay_block_incremental(&mut self.accounts, block)
+            .with_context(|| format!("block at position {position} failed ledger replay"))?;
+        self.check_tokens(position, block)?;
+        self.pools = block.dex_pools.clone();
+        self.tokens = block.token_registry.clone();
+
+        let after = self.native_total(&touched)?;
+        let native_supply = u128::from(self.report.native_supply_ants) + after - before;
+        if native_supply > u128::from(MAX_SUPPLY_ANTS) {
+            bail!("block at position {position} pushes native ANET above the 21,000,000 ANET cap");
+        }
+        // Gross creation = net change + sealed destruction (bridge exports,
+        // clawbacks), so a mint cannot hide behind a burn in the same block.
+        let created = (after + u128::from(destroyed)).saturating_sub(before);
+        if created > u128::from(activated) {
+            let unexplained = u64::try_from(created - u128::from(activated))
+                .map_err(|_| anyhow!("native supply increase overflowed"))?;
+            if strict {
+                bail!(
+                    "block at position {position} creates {unexplained} ANTS of native ANET outside sealed mining activation"
+                );
+            }
+            self.report.legacy_issuance_ants += unexplained;
+            self.report.legacy_issuance.push(LegacyIssuance {
+                position,
+                ants: unexplained,
+            });
+        }
+
+        self.report.native_supply_ants =
+            u64::try_from(native_supply).map_err(|_| anyhow!("native supply overflowed"))?;
+        self.report.activation_credited_ants += activated;
+        self.report.blocks_replayed += 1;
+        Ok(())
+    }
+
+    /// Native ANET held by `touched` accounts plus every DEX pool reserve and
+    /// the WANET supply. Only touched accounts can change in a block, so the
+    /// running total moves by the difference of this value.
+    fn native_total(&self, touched: &HashSet<String>) -> Result<u128> {
+        let mut total = 0_u128;
+        for address in touched {
+            if let Some(account) = self.accounts.get(address) {
+                total += u128::from(account.ants_balance);
+            }
+        }
+        for pool in self.pools.values() {
+            total = total
+                .checked_add(pool.anet_reserve_ants)
+                .ok_or_else(|| anyhow!("DEX reserve total overflowed"))?;
+        }
+        if let Some(wanet) = self.tokens.get(WANET_SYMBOL) {
+            total += u128::from(wanet.total_supply);
+        }
+        Ok(total)
+    }
+
+    fn check_tokens(&mut self, position: u64, block: &Block) -> Result<()> {
+        let next = &block.token_registry;
+        if let Some(symbol) = self
+            .tokens
+            .keys()
+            .find(|symbol| !next.contains_key(*symbol))
+        {
+            bail!("block at position {position} removes ANRC-20 token {symbol}");
+        }
+
+        let mut ops: HashMap<String, Vec<TokenOp>> = HashMap::new();
+        let mut created_here: HashSet<String> = HashSet::new();
+        for event in &block.events {
+            let Some(op) = token_op(event)? else { continue };
+            let is_new =
+                !self.tokens.contains_key(&op.symbol) && !created_here.contains(&op.symbol);
+            let action = match (op.from == "MINT", is_new) {
+                (true, true) => "anrc20_create",
+                (true, false) => "anrc20_mint",
+                (false, _) => "anrc20_transfer",
+            };
+            if action == "anrc20_create" {
+                created_here.insert(op.symbol.clone());
+            }
+            if let Some(label) = event.attributes.get("op") {
+                if Some(label.as_str()) != action.strip_prefix("anrc20_") {
+                    bail!(
+                        "block at position {position}: token event labelled {label} is a {action}"
+                    );
+                }
+            }
+            match event.attributes.get("auth") {
+                Some(auth) => {
+                    self.verify_token_auth(action, auth, &op, next)
+                        .with_context(|| {
+                            format!(
+                                "block at position {position}: {action} of {} has an invalid authorization",
+                                op.symbol
+                            )
+                        })?;
+                    self.report.token_ops_authenticated += 1;
+                    self.report.token_auth_required_from.get_or_insert(position);
+                }
+                None if self.report.token_auth_required_from.is_some() => bail!(
+                    "block at position {position}: {action} of {} carries no signed authorization",
+                    op.symbol
+                ),
+                None => self.report.token_ops_unauthenticated_legacy += 1,
+            }
+            ops.entry(op.symbol.clone()).or_default().push(op);
+        }
+
+        for (symbol, token) in next {
+            let balance_sum = token
+                .balances
+                .values()
+                .map(|balance| u128::from(*balance))
+                .sum::<u128>();
+            if balance_sum != u128::from(token.total_supply) {
+                bail!("block at position {position}: {symbol} balances do not sum to its total supply");
+            }
+            if token.symbol != *symbol {
+                bail!(
+                    "block at position {position}: registry key {symbol} holds token {}",
+                    token.symbol
+                );
+            }
+
+            let token_ops = ops.remove(symbol).unwrap_or_default();
+            let previous = self.tokens.get(symbol);
+            if let Some(previous) = previous {
+                if previous.name != token.name
+                    || previous.decimals != token.decimals
+                    || previous.owner != token.owner
+                    || previous.mintable != token.mintable
+                {
+                    bail!("block at position {position}: identity of {symbol} changed");
+                }
+            }
+            if symbol == WANET_SYMBOL {
+                // Wrapping/unwrapping is covered by the native-supply rule.
+                continue;
+            }
+
+            let minted = token_ops
+                .iter()
+                .filter(|op| op.from == "MINT")
+                .map(|op| u128::from(op.amount))
+                .sum::<u128>();
+            let previous_supply = previous.map(|t| u128::from(t.total_supply)).unwrap_or(0);
+            if previous.is_none() && !created_here.contains(symbol) {
+                bail!("block at position {position}: {symbol} appears without a create event");
+            }
+            if previous.is_some_and(|t| !t.mintable) && minted > 0 {
+                bail!("block at position {position}: non-mintable {symbol} was minted");
+            }
+            if u128::from(token.total_supply) != previous_supply + minted {
+                bail!("block at position {position}: {symbol} supply change is not explained by create/mint events");
+            }
+
+            let pooled = self
+                .pools
+                .values()
+                .chain(block.dex_pools.values())
+                .any(|pool| pool.token_symbol == *symbol);
+            if !pooled {
+                let mut expected: BTreeMap<&str, i128> = BTreeMap::new();
+                if let Some(previous) = previous {
+                    for (holder, balance) in &previous.balances {
+                        *expected.entry(holder).or_default() += i128::from(*balance);
+                    }
+                }
+                for op in &token_ops {
+                    if op.from != "MINT" {
+                        *expected.entry(&op.from).or_default() -= i128::from(op.amount);
+                    }
+                    *expected.entry(&op.to).or_default() += i128::from(op.amount);
+                }
+                let mut actual: BTreeMap<&str, i128> = BTreeMap::new();
+                for (holder, balance) in &token.balances {
+                    actual.insert(holder, i128::from(*balance));
+                }
+                expected.retain(|_, balance| *balance != 0);
+                actual.retain(|_, balance| *balance != 0);
+                if expected != actual {
+                    bail!("block at position {position}: {symbol} balances changed without matching token events");
+                }
+            }
+        }
+        if let Some(symbol) = ops.keys().next() {
+            bail!("block at position {position}: token event for unregistered {symbol}");
+        }
+        Ok(())
+    }
+
+    fn verify_token_auth(
+        &mut self,
+        action: &'static str,
+        auth_json: &str,
+        op: &TokenOp,
+        next: &HashMap<String, Anrc20Token>,
+    ) -> Result<()> {
+        let auth: SignedActionAuthorization =
+            serde_json::from_str(auth_json).context("authorization is not valid JSON")?;
+        let wallet = verify_signed_action_authorization(action, &auth, &self.chain_id)?;
+        let payload = &auth.payload;
+        if payload_str(payload, "route") != Some(action) {
+            bail!("authorization route does not match the operation");
+        }
+        if payload_str(payload, "symbol") != Some(op.symbol.as_str()) {
+            bail!("authorization symbol does not match the operation");
+        }
+        let amount_key = if action == "anrc20_create" {
+            "initial_supply"
+        } else {
+            "amount"
+        };
+        if payload_u64(payload, amount_key) != Some(op.amount) {
+            bail!("authorization amount does not match the operation");
+        }
+        let token = next
+            .get(&op.symbol)
+            .ok_or_else(|| anyhow!("token is missing from the registry"))?;
+        match action {
+            "anrc20_create" => {
+                if wallet != op.to || wallet != token.owner {
+                    bail!("token creator does not match the signer");
+                }
+                if payload_str(payload, "name") != Some(token.name.as_str())
+                    || payload_u64(payload, "decimals") != Some(u64::from(token.decimals))
+                    || payload.get("mintable").and_then(Value::as_bool) != Some(token.mintable)
+                {
+                    bail!("token metadata does not match the signed request");
+                }
+            }
+            "anrc20_mint" => {
+                let owner = self
+                    .tokens
+                    .get(&op.symbol)
+                    .map(|t| t.owner.as_str())
+                    .unwrap_or(token.owner.as_str());
+                if wallet != owner || payload_str(payload, "to") != Some(op.to.as_str()) {
+                    bail!("mint is not signed by the token owner for this recipient");
+                }
+            }
+            _ => {
+                if wallet != op.from || payload_str(payload, "to") != Some(op.to.as_str()) {
+                    bail!("transfer is not signed by the sender for this recipient");
+                }
+            }
+        }
+        let last = self.action_nonces.entry((wallet, action)).or_insert(0);
+        if auth.nonce <= *last {
+            bail!("authorization nonce {} was already used", auth.nonce);
+        }
+        *last = auth.nonce;
+        Ok(())
+    }
+}
+
+/// Cross-check the block's `activated_supply_ants` against its sealed
+/// `SessionActivation` receipts and return the credited total.
+fn check_activation_receipts(block: &Block) -> Result<u64> {
+    let mut credited_total = 0_u64;
+    for event in &block.events {
+        if event.event_type != "SessionActivation" {
+            continue;
+        }
+        let credited = attr_u64(event, "credited_ants")?;
+        if credited == 0 {
+            continue;
+        }
+        let sessions = attr_u64(event, "sessions")?;
+        let total_activated = attr_u64(event, "total_activated_ants")?;
+        if sessions < MIN_SESSIONS_FOR_ANET {
+            bail!(
+                "block {} credits activation to a wallet below {MIN_SESSIONS_FOR_ANET} sessions",
+                block.block_height
+            );
+        }
+        if u128::from(total_activated) > u128::from(sessions) * u128::from(LAUNCH_REWARD_ANTS) {
+            bail!(
+                "block {} credits more than the maximum per-session reward",
+                block.block_height
+            );
+        }
+        credited_total = credited_total
+            .checked_add(credited)
+            .ok_or_else(|| anyhow!("activation credits overflowed"))?;
+    }
+    if credited_total != block.activated_supply_ants {
+        bail!(
+            "block {} activated_supply_ants does not match its SessionActivation receipts",
+            block.block_height
+        );
+    }
+    Ok(credited_total)
+}
+
+/// ANTS that the block's sealed records say left native supply.
+fn recorded_destruction(block: &Block) -> Result<u64> {
+    let mut destroyed = 0_u64;
+    for event in &block.events {
+        let amount = match event.event_type.as_str() {
+            "NativeBurned" => attr_u64(event, "amount_ants")?,
+            "SessionActivationClawback" => attr_u64(event, "removed_ants")?,
+            _ => continue,
+        };
+        destroyed = destroyed
+            .checked_add(amount)
+            .ok_or_else(|| anyhow!("recorded destruction overflowed"))?;
+    }
+    Ok(destroyed)
+}
+
+fn touched_accounts(block: &Block) -> HashSet<String> {
+    let mut touched: HashSet<String> = block.account_state_changes.keys().cloned().collect();
+    for transaction in &block.transactions {
+        touched.insert(transaction.from.clone());
+        touched.insert(transaction.to.clone());
+    }
+    touched.extend(block.miners.iter().cloned());
+    touched.insert(SYSTEM_FEE_RESERVE_ADDRESS.to_owned());
+    touched
+}
+
+fn token_op(event: &ChainEvent) -> Result<Option<TokenOp>> {
+    if event.event_type != "TokenTransferred" {
+        return Ok(None);
+    }
+    let symbol = event.attributes.get("symbol").cloned().unwrap_or_default();
+    if symbol == "ANET" || symbol == WANET_SYMBOL {
+        return Ok(None);
+    }
+    let field = |key: &str| {
+        event
+            .attributes
+            .get(key)
+            .cloned()
+            .ok_or_else(|| anyhow!("token event for {symbol} is missing {key}"))
+    };
+    Ok(Some(TokenOp {
+        from: field("from")?,
+        to: field("to")?,
+        amount: attr_u64(event, "amount")?,
+        symbol,
+    }))
+}
+
+fn attr_u64(event: &ChainEvent, key: &str) -> Result<u64> {
+    event
+        .attributes
+        .get(key)
+        .and_then(|value| value.parse::<u64>().ok())
+        .ok_or_else(|| anyhow!("{} event has no valid {key}", event.event_type))
+}
+
+fn payload_str<'a>(payload: &'a Value, key: &str) -> Option<&'a str> {
+    payload.get(key).and_then(Value::as_str)
+}
+
+/// Signed amounts may be JSON numbers or decimal strings (exact u64).
+fn payload_u64(payload: &Value, key: &str) -> Option<u64> {
+    match payload.get(key)? {
+        Value::Number(number) => number.as_u64(),
+        Value::String(text) => text.trim().parse().ok(),
+        _ => None,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::HashMap;
+
+    use chrono::{Duration, TimeZone, Utc};
+    use serde_json::json;
+
+    use super::LedgerVerifier;
+    use crate::{
+        activation::{LAUNCH_REWARD_ANTS, MAX_SUPPLY_ANTS},
+        block::Block,
+        events::ChainEvent,
+        state::{sealed_token_event, AccountState},
+        token::Anrc20Token,
+        transaction::{sign_action_for_test, SignedActionAuthorization},
+    };
+
+    // No issuance checkpoint is configured for this chain id: strict from block 0.
+    const CHAIN: &str = "anet-ledger-test";
+    const KEY_A: &str = "4f3edf983ac636a65a842ce7c78d9aa706d3b113bce036f7a4f6f7d6f7f6f7f6";
+    const KEY_B: &str = "1c3edf983ac636a65a842ce7c78d9aa706d3b113bce036f7a4f6f7d6f7f6f7a1";
+
+    fn account(address: &str, ants: u64, sessions: u64) -> AccountState {
+        AccountState {
+            address: address.to_owned(),
+            ants_balance: ants,
+            activated_ants: ants,
+            total_activated_ants: ants,
+            sessions,
+            asset_balances: HashMap::new(),
+        }
+    }
+
+    fn block(
+        height: u64,
+        activated: u64,
+        events: Vec<ChainEvent>,
+        changes: Vec<AccountState>,
+        tokens: HashMap<String, Anrc20Token>,
+    ) -> Block {
+        let start = Utc
+            .timestamp_opt(1_700_000_000 + height as i64 * 10, 0)
+            .unwrap();
+        Block::new(
+            height,
+            start,
+            start + Duration::seconds(2),
+            "linked-by-caller".to_owned(),
+            Vec::new(),
+            activated,
+            Vec::new(),
+            None,
+            events,
+            changes
+                .into_iter()
+                .map(|a| (a.address.clone(), a))
+                .collect(),
+            HashMap::new(),
+            tokens,
+            Vec::new(),
+            Vec::new(),
+            String::new(),
+            String::new(),
+        )
+        .unwrap()
+    }
+
+    fn activation(address: &str, sessions: u64, credited: u64, total: u64) -> ChainEvent {
+        ChainEvent::new("SessionActivation")
+            .attr("address", address)
+            .attr("sessions", sessions)
+            .attr("credited_ants", credited)
+            .attr("total_activated_ants", total)
+    }
+
+    fn wallet(key: &str) -> String {
+        sign_action_for_test(key, "probe", 1, Utc::now(), CHAIN, json!({})).wallet
+    }
+
+    fn token(symbol: &str, owner: &str, mintable: bool, balances: &[(&str, u64)]) -> Anrc20Token {
+        Anrc20Token {
+            symbol: symbol.to_owned(),
+            name: format!("{symbol} token"),
+            decimals: 8,
+            total_supply: balances.iter().map(|(_, b)| b).sum(),
+            owner: owner.to_owned(),
+            mintable,
+            balances: balances
+                .iter()
+                .map(|(h, b)| ((*h).to_owned(), *b))
+                .collect(),
+        }
+    }
+
+    fn auth(
+        key: &str,
+        action: &str,
+        nonce: u64,
+        payload: serde_json::Value,
+    ) -> SignedActionAuthorization {
+        sign_action_for_test(key, action, nonce, Utc::now(), CHAIN, payload)
+    }
+
+    #[test]
+    fn native_anet_grows_only_through_sealed_activation() {
+        let a = wallet(KEY_A);
+        let mut ledger = LedgerVerifier::new(CHAIN);
+        let credit = 1_000 * LAUNCH_REWARD_ANTS;
+        ledger
+            .apply(
+                0,
+                &block(
+                    0,
+                    credit,
+                    vec![activation(&a, 1_000, credit, credit)],
+                    vec![account(&a, credit, 1_000)],
+                    HashMap::new(),
+                ),
+            )
+            .expect("sealed activation credit is accepted");
+        assert_eq!(ledger.report().native_supply_ants, credit);
+
+        // A node, validator or operator crediting ANET without an activation
+        // receipt is rejected by every follower.
+        let b = wallet(KEY_B);
+        let err = ledger
+            .apply(
+                1,
+                &block(1, 0, Vec::new(), vec![account(&b, 5, 0)], HashMap::new()),
+            )
+            .expect_err("unsealed issuance must be rejected");
+        assert!(err.to_string().contains("outside sealed mining activation"));
+    }
+
+    #[test]
+    fn activation_receipts_must_match_eligibility_and_schedule() {
+        let a = wallet(KEY_A);
+        let cases = [
+            (5, Vec::new(), "does not match"),
+            (5, vec![activation(&a, 999, 5, 5)], "below 1000 sessions"),
+            (
+                1_000 * LAUNCH_REWARD_ANTS + 1,
+                vec![activation(
+                    &a,
+                    1_000,
+                    1_000 * LAUNCH_REWARD_ANTS + 1,
+                    1_000 * LAUNCH_REWARD_ANTS + 1,
+                )],
+                "maximum per-session reward",
+            ),
+        ];
+        for (activated, events, expected) in cases {
+            let err = LedgerVerifier::new(CHAIN)
+                .apply(
+                    0,
+                    &block(
+                        0,
+                        activated,
+                        events,
+                        vec![account(&a, activated, 1_000)],
+                        HashMap::new(),
+                    ),
+                )
+                .expect_err(expected);
+            assert!(err.to_string().contains(expected), "{err}");
+        }
+    }
+
+    #[test]
+    fn native_supply_cap_is_enforced() {
+        let a = wallet(KEY_A);
+        let over = MAX_SUPPLY_ANTS + 1;
+        let sessions = over / LAUNCH_REWARD_ANTS + 1;
+        let err = LedgerVerifier::new(CHAIN)
+            .apply(
+                0,
+                &block(
+                    0,
+                    over,
+                    vec![activation(&a, sessions, over, over)],
+                    vec![account(&a, over, sessions)],
+                    HashMap::new(),
+                ),
+            )
+            .expect_err("cap breach must be rejected");
+        assert!(err.to_string().contains("cap"));
+    }
+
+    #[test]
+    fn burn_is_accounted_and_cannot_hide_a_mint() {
+        let a = wallet(KEY_A);
+        let credit = 1_000 * LAUNCH_REWARD_ANTS;
+        let seed = block(
+            0,
+            credit,
+            vec![activation(&a, 1_000, credit, credit)],
+            vec![account(&a, credit, 1_000)],
+            HashMap::new(),
+        );
+        let burned = || {
+            ChainEvent::new("NativeBurned")
+                .attr("address", &a)
+                .attr("amount_ants", 100)
+        };
+
+        let mut ledger = LedgerVerifier::new(CHAIN);
+        ledger.apply(0, &seed).unwrap();
+        // A recorded burn whose balance never left (net zero) means 100 ANTS
+        // were minted in the same block: rejected.
+        let err = ledger
+            .apply(
+                1,
+                &block(
+                    1,
+                    0,
+                    vec![burned()],
+                    vec![account(&a, credit, 1_000)],
+                    HashMap::new(),
+                ),
+            )
+            .expect_err("mint hidden behind a burn must be rejected");
+        assert!(err.to_string().contains("outside sealed mining activation"));
+
+        let mut ledger = LedgerVerifier::new(CHAIN);
+        ledger.apply(0, &seed).unwrap();
+        ledger
+            .apply(
+                1,
+                &block(
+                    1,
+                    0,
+                    vec![burned()],
+                    vec![account(&a, credit - 100, 1_000)],
+                    HashMap::new(),
+                ),
+            )
+            .expect("a real burn is accepted");
+        assert_eq!(ledger.report().native_supply_ants, credit - 100);
+    }
+
+    #[test]
+    fn replaying_history_is_deterministic_and_never_duplicates_issuance() {
+        let a = wallet(KEY_A);
+        let credit = 1_000 * LAUNCH_REWARD_ANTS;
+        let history = [
+            block(
+                0,
+                credit,
+                vec![activation(&a, 1_000, credit, credit)],
+                vec![account(&a, credit, 1_000)],
+                HashMap::new(),
+            ),
+            block(
+                1,
+                0,
+                Vec::new(),
+                vec![account(&a, credit, 1_001)],
+                HashMap::new(),
+            ),
+        ];
+        let replay = || {
+            let mut ledger = LedgerVerifier::new(CHAIN);
+            for (position, block) in history.iter().enumerate() {
+                ledger.apply(position as u64, block).unwrap();
+            }
+            ledger
+        };
+        let (first, mut second) = (replay(), replay());
+        assert_eq!(
+            first.report().native_supply_ants,
+            second.report().native_supply_ants
+        );
+        assert_eq!(first.account(&a), second.account(&a));
+
+        // Re-applying an already-applied activation record leaves supply
+        // unchanged: blocks carry post-states, so syncing a record twice
+        // cannot credit it twice. (Duplicate blocks are also rejected earlier
+        // by the hash-chain link check.)
+        second.apply(2, &history[0]).unwrap();
+        assert_eq!(second.report().native_supply_ants, credit);
+    }
+
+    #[test]
+    fn anrc20_operations_require_valid_non_replayed_holder_signatures() {
+        let (a, b) = (wallet(KEY_A), wallet(KEY_B));
+        let create = auth(
+            KEY_A,
+            "anrc20_create",
+            1,
+            json!({
+                "route": "anrc20_create", "symbol": "TKN", "name": "TKN token",
+                "decimals": 8, "initial_supply": "1000", "mintable": false,
+            }),
+        );
+        let created = token("TKN", &a, false, &[(&a, 1_000)]);
+        let mut ledger = LedgerVerifier::new(CHAIN);
+        ledger
+            .apply(
+                0,
+                &block(
+                    0,
+                    0,
+                    vec![sealed_token_event("create", "TKN", "MINT", &a, 1_000, &create).unwrap()],
+                    Vec::new(),
+                    HashMap::from([("TKN".to_owned(), created.clone())]),
+                ),
+            )
+            .expect("signed creation verifies");
+
+        let transfer_payload =
+            json!({"route": "anrc20_transfer", "to": b, "symbol": "TKN", "amount": 400});
+        let moved = HashMap::from([(
+            "TKN".to_owned(),
+            token("TKN", &a, false, &[(&a, 600), (&b, 400)]),
+        )]);
+        let transfer = |key: &str, nonce: u64| {
+            let signed = auth(key, "anrc20_transfer", nonce, transfer_payload.clone());
+            sealed_token_event("transfer", "TKN", &a, &b, 400, &signed).unwrap()
+        };
+
+        // Signed by someone other than the sender: forged.
+        let err = ledger
+            .clone_for_test()
+            .apply(
+                1,
+                &block(1, 0, vec![transfer(KEY_B, 1)], Vec::new(), moved.clone()),
+            )
+            .expect_err("forged transfer must be rejected");
+        assert!(
+            format!("{err:#}").contains("not signed by the sender"),
+            "{err:#}"
+        );
+
+        ledger
+            .apply(
+                1,
+                &block(1, 0, vec![transfer(KEY_A, 1)], Vec::new(), moved.clone()),
+            )
+            .expect("holder-signed transfer verifies");
+        assert_eq!(ledger.report().token_ops_authenticated, 2);
+
+        // Replaying the same signed authorization in a later block is rejected.
+        let back = HashMap::from([(
+            "TKN".to_owned(),
+            token("TKN", &a, false, &[(&a, 200), (&b, 800)]),
+        )]);
+        let err = ledger
+            .clone_for_test()
+            .apply(
+                2,
+                &block(2, 0, vec![transfer(KEY_A, 1)], Vec::new(), back.clone()),
+            )
+            .expect_err("replayed authorization must be rejected");
+        assert!(format!("{err:#}").contains("already used"), "{err:#}");
+
+        // Once authorizations are sealed, an unsigned token event is invalid.
+        let unsigned = ChainEvent::new("TokenTransferred")
+            .attr("symbol", "TKN")
+            .attr("from", &a)
+            .attr("to", &b)
+            .attr("amount", 400);
+        let err = ledger
+            .clone_for_test()
+            .apply(2, &block(2, 0, vec![unsigned], Vec::new(), back))
+            .expect_err("unsigned token operation must be rejected");
+        assert!(err.to_string().contains("carries no signed authorization"));
+    }
+
+    #[test]
+    fn anrc20_supply_identity_and_balances_are_conserved() {
+        let (a, b) = (wallet(KEY_A), wallet(KEY_B));
+        let base = HashMap::from([("TKN".to_owned(), token("TKN", &a, false, &[(&a, 1_000)]))]);
+        let legacy_create = ChainEvent::new("TokenTransferred")
+            .attr("symbol", "TKN")
+            .attr("from", "MINT")
+            .attr("to", &a)
+            .attr("amount", 1_000);
+        let mut ledger = LedgerVerifier::new(CHAIN);
+        ledger
+            .apply(0, &block(0, 0, vec![legacy_create], Vec::new(), base))
+            .unwrap();
+
+        let mut renamed = token("TKN", &a, false, &[(&a, 1_000)]);
+        renamed.name = "Other".to_owned();
+        let mut inflated = token("TKN", &a, false, &[(&a, 1_000)]);
+        inflated.total_supply = 2_000;
+        let cases = [
+            (renamed, "identity"),
+            (inflated, "do not sum"),
+            (
+                token("TKN", &a, false, &[(&a, 2_000)]),
+                "not explained by create/mint",
+            ),
+            (
+                token("TKN", &a, false, &[(&a, 600), (&b, 400)]),
+                "without matching token events",
+            ),
+        ];
+        for (next, expected) in cases {
+            let err = ledger
+                .clone_for_test()
+                .apply(
+                    1,
+                    &block(
+                        1,
+                        0,
+                        Vec::new(),
+                        Vec::new(),
+                        HashMap::from([("TKN".to_owned(), next)]),
+                    ),
+                )
+                .expect_err(expected);
+            assert!(err.to_string().contains(expected), "{err}");
+        }
+        let err = ledger
+            .clone_for_test()
+            .apply(1, &block(1, 0, Vec::new(), Vec::new(), HashMap::new()))
+            .expect_err("token removal");
+        assert!(err.to_string().contains("removes"));
+    }
+}
