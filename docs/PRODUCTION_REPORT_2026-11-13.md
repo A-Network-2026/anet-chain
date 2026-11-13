@@ -5,8 +5,8 @@
 The owner approved deployment on 2026-11-13.
 
 - **Release 0.2.0** went live at 17:27 UTC after about 7 minutes of restart downtime. The chain resumed from the same tip (`de6e4657…`, 39,615 blocks). A post-deploy audit of the full production history passed.
-- **Release 0.2.1** implements the owner's activation decision and is deployed with this commit.
-- **CI** passed on Linux, macOS and Windows.
+- **Release 0.2.1** implements the owner's activation decision. It went live at 17:41 UTC after about 6 minutes of restart downtime; the chain resumed from the same tip (`72d7913c…`) and a post-deploy audit passed.
+- **CI** passed on Linux, macOS and Windows for both releases.
 
 The remaining gates are external to the code:
 
@@ -57,7 +57,7 @@ The remaining gates are external to the code:
 
 - **Tests:** 106 Rust tests and 6 SDK tests pass. Clippy reports no new findings; the 27 pre-existing style lints are in unchanged code.
 - **Fixed:** 14 Rust dependency vulnerabilities; the bridge-burn rollback race (an ANET re-credit path); inaccurate published verification claims; the non-atomic follower tip record; the missing state-root check in followers; the unused `bincode` dependency.
-- **Deployed to the Web2 backend (`rmp-site`):** a non-breaking lockfile fix that removes the critical `proxy-addr` advisory (8 → 4 advisories), and a fix that stops the public `GET /leaderboard/top` from exposing users' email addresses (with a regression test; 64/64 tests pass).
+- **Pushed to the Web2 backend (`rmp-site`) but not live:** the Render service did not auto-deploy. The commits are a non-breaking lockfile fix that removes the critical `proxy-addr` advisory (8 → 4 advisories), and a fix that stops the public `GET /leaderboard/top` from exposing users' email addresses (with a regression test; 64/64 tests pass).
 - **Outstanding:**
   - 4 `rmp-site` advisories that need major upgrades (Fastify 5, Nodemailer);
   - 12 `pi-backend` advisories (2 critical);
@@ -83,11 +83,12 @@ The remaining gates are external to the code:
 
 ## 8. Outstanding work
 
-1. External security review.
-2. Whitepaper v4.7: apply the adopted Web2/Web3/Web4 framing to the older section titles, then complete editorial and legal review, get publication approval, and attest on-chain.
-3. Confirm Render PostgreSQL backups and alerting.
-4. Remaining Web2 and Pi backend dependency upgrades (major versions).
-5. Unresolvable default seed `node1.a-network.net`. The standby seed will lag again after this restart, because standby nodes do not reload blocks.
-6. Deploys of disk-backed Render services cause about 7 minutes of RPC downtime; consider a rolling or standby strategy.
-7. Multi-producer consensus (deferred by `FREEZE.md`).
-8. The two unpushed commits in `A-Network-2026` (`ee4ff71`, `e5574a5`), which predate this work: their owner decides whether to push them.
+1. **Urgent:** deploy `rmp-site` (`b732abf`, `c4c8cf0`) from the Render dashboard. Until then the public leaderboard keeps exposing users' email addresses. Review with counsel whether this past exposure triggers any notification obligation.
+2. External security review.
+3. Whitepaper v4.7: apply the adopted Web2/Web3/Web4 framing to the older section titles, then complete editorial and legal review, get publication approval, and attest on-chain.
+4. Confirm Render PostgreSQL backups and alerting.
+5. Remaining Web2 and Pi backend dependency upgrades (major versions).
+6. Unresolvable default seed `node1.a-network.net`. The standby seed will lag again after this restart, because standby nodes do not reload blocks.
+7. Deploys of disk-backed Render services cause about 7 minutes of RPC downtime; consider a rolling or standby strategy.
+8. Multi-producer consensus (deferred by `FREEZE.md`).
+9. The two unpushed commits in `A-Network-2026` (`ee4ff71`, `e5574a5`), which predate this work: their owner decides whether to push them.
