@@ -69,6 +69,9 @@ sleep $((SLOW_S - 6))
 read -r code secs <<<"$(probe)"
 check "cache warmed by the detached query: $code in ${secs}s" "$([ "$code" = 200 ] && awk "BEGIN{exit !($secs < 2)}" && echo 0 || echo 1)"
 
+read -r code secs <<<"$(curl -s -o /dev/null -m 30 -w '%{http_code} %{time_total}' http://127.0.0.1:18180/explorer)"
+check "explorer home skips the fallback queries once metrics exist: $code in ${secs}s" "$([ "$code" = 200 ] && awk "BEGIN{exit !($secs < 2)}" && echo 0 || echo 1)"
+
 sleep 4
 read -r code secs <<<"$(probe)"
 check "expired cache is served while it refreshes: $code in ${secs}s" "$([ "$code" = 200 ] && awk "BEGIN{exit !($secs < 2)}" && echo 0 || echo 1)"

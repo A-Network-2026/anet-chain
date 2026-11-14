@@ -5322,6 +5322,10 @@ async fn explorer_dashboard(
     let (dashboard_metrics, fallback_network_stats, fallback_community_snapshot) = if transfer_only
     {
         (None, None, None)
+    } else if read_dashboard_metrics_cache_any_age().await.is_some() {
+        // The fallback snapshots are only shown without metrics, so their
+        // queries would be wasted work on the shared connection.
+        (try_load_dashboard_metrics_fast().await, None, None)
     } else {
         let (metrics, snapshot, community) = tokio::join!(
             try_load_dashboard_metrics_fast(),
@@ -8045,9 +8049,9 @@ fn explorer_community_snapshot_cache_ttl() -> Duration {
 /// a soft timeout below that cancels every cache-miss query before it can
 /// finish — the snapshot caches then never warm and each refresh re-emits a
 /// "... snapshot timed out" WARN. Flooring here makes them robust to a stale or
-/// too-low env override. The snapshots are fetched in parallel (tokio::join!)
-/// with — and dominated by — the dashboard-metrics query, and are cached, so the
-/// floor adds no critical-path latency.
+/// too-low env override. The snapshots are fetched only while no dashboard
+/// metrics exist (in parallel with the metrics attempt), so the floor adds no
+/// latency once metrics are cached.
 const EXPLORER_SNAPSHOT_SOFT_TIMEOUT_FLOOR_MS: u64 = 5000;
 
 fn explorer_network_stats_soft_timeout() -> Duration {

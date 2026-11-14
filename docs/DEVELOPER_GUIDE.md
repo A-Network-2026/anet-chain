@@ -81,4 +81,4 @@ PG_BIN=/path/to/postgresql/bin scripts/devnet/multinode-test.sh
 
 The script starts PostgreSQL, a producer, three followers and two hostile peers, then reports PASS/FAIL. To keep a devnet running for manual work, follow the same steps by hand: `schema.sql`, producer flags, and the `users` rows.
 
-`scripts/devnet/metrics-cold-cache-test.sh` (same `PG_BIN` requirement, plus `psql` on `PATH`) checks that `/stats/investor` recovers when the dashboard aggregation is slower than the request budget: it makes `network_stats` sleep 12 seconds and expects a single background refresh, a warm cache and no delay for other queries.
+`scripts/devnet/metrics-cold-cache-test.sh` (same `PG_BIN` requirement, plus `psql` on `PATH`) checks that `/stats/investor` recovers when the dashboard aggregation is slower than the request budget: it makes `network_stats` sleep 12 seconds and expects a single background refresh, a warm cache, no delay for other queries and a fast explorer home page.
