@@ -480,7 +480,10 @@ fn init_tracing() {
 }
 
 async fn load_postgres_sync_data() -> Result<(Vec<activation::GenesisAccount>, Vec<String>)> {
-    let client = db::connect().await?;
+    // Its own connection: these ledger aggregations scan every mining session
+    // and would otherwise hold up the shared connection (block storage,
+    // signed-action nonces, account lookups) for most of each sync interval.
+    let client = db::connect_fresh().await?;
     let activated_accounts = db::load_genesis_accounts(&client)
         .await?
         .into_iter()
@@ -499,7 +502,7 @@ async fn load_postgres_sync_data() -> Result<(Vec<activation::GenesisAccount>, V
 /// session-progress commitment. Lightweight (two columns) and independent of
 /// the activation sync, so a failure here never blocks core crediting.
 async fn load_session_progress_data() -> Result<Vec<(String, u64)>> {
-    let client = db::connect().await?;
+    let client = db::connect_fresh().await?;
     db::load_all_session_progress(&client).await
 }
 
