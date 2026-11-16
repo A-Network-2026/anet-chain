@@ -28,8 +28,9 @@ use tower_http::{
 
 use crate::{
     bridge_vault, db,
+    domain::{self, DomainView},
     events::ChainEvent,
-    state::{self, AccountView, SharedState},
+    state::{self, AccountView, DomainHistoryEntry, SharedState},
     token::Anrc20TokenView,
     transaction::{
         verify_signed_action_authorization_for_payload, verify_tpow_proof_submission,
@@ -641,6 +642,36 @@ struct Anrc20TransferResponse {
     amount: u64,
 }
 
+/// Body of every `.ant` mutation. Which optional fields are required, and how
+/// they enter the signed payload, depends on the action (`domain_post`).
+#[derive(Debug, Deserialize)]
+struct DomainActionRequest {
+    auth: SignedActionAuthorization,
+    name: String,
+    #[serde(default)]
+    to: Option<String>,
+    #[serde(default)]
+    address: Option<String>,
+    #[serde(default)]
+    kind: Option<String>,
+    #[serde(default)]
+    price_ants: Option<JsonU64Amount>,
+    #[serde(default)]
+    amount_ants: Option<JsonU64Amount>,
+    #[serde(default)]
+    duration_hours: Option<u64>,
+    #[serde(default)]
+    listing_id: Option<JsonU64Amount>,
+}
+
+#[derive(Debug, Deserialize, Default)]
+struct DomainListQuery {
+    #[serde(default)]
+    kind: Option<String>,
+    #[serde(default)]
+    limit: Option<usize>,
+}
+
 #[derive(Debug, Deserialize)]
 struct AppActivityRequest {
     source: String,
@@ -853,6 +884,7 @@ struct NetworkConsensusResponse {
     proof_of_work: ConsensusProofRules,
     block: ConsensusBlockRules,
     verification: ConsensusVerification,
+    ant_domains: serde_json::Value,
 }
 
 #[derive(Debug, Serialize)]
@@ -1015,6 +1047,20 @@ pub async fn run_server(state: SharedState, bind_addr: SocketAddr) -> Result<()>
         .route("/tokens/anrc20/create", post(post_anrc20_create))
         .route("/tokens/anrc20/mint", post(post_anrc20_mint))
         .route("/tokens/anrc20/transfer", post(post_anrc20_transfer))
+        .route("/domains/name/:name", get(get_domain))
+        .route("/domains/name/:name/history", get(get_domain_history))
+        .route("/domains/reverse/:address", get(get_domain_reverse))
+        .route("/domains/owner/:address", get(get_domains_by_owner))
+        .route("/domains/market", get(get_domain_market))
+        .route("/domains/register", domain_route("ant_register"))
+        .route("/domains/transfer", domain_route("ant_transfer"))
+        .route("/domains/resolver", domain_route("ant_set_resolver"))
+        .route("/domains/primary", domain_route("ant_set_primary"))
+        .route("/domains/market/list", domain_route("ant_list"))
+        .route("/domains/market/cancel", domain_route("ant_cancel"))
+        .route("/domains/market/buy", domain_route("ant_buy"))
+        .route("/domains/market/bid", domain_route("ant_bid"))
+        .route("/domains/market/settle", domain_route("ant_settle"))
         .route("/app/activity", post(post_app_activity))
         .route("/ui/activity", post(post_app_activity))
         .route("/pi/settlement", post(post_pi_settlement))
@@ -1055,6 +1101,7 @@ pub async fn run_server(state: SharedState, bind_addr: SocketAddr) -> Result<()>
         .route("/explorer/blocks", get(explorer_blocks))
         .route("/explorer/blocks/:height", get(explorer_block))
         .route("/explorer/accounts/:address", get(explorer_account))
+        .route("/explorer/domains/:name", get(explorer_domain))
         // Revelation Block 0 — public verification endpoints. No auth.
         // Anyone can fetch the exact bytes that produced the published hash.
         .route("/genesis", get(genesis_verification_page))
@@ -1222,6 +1269,7 @@ async fn get_network_capabilities(AxumState(context): AxumState<RpcContext>) -> 
             "proof_of_work_mining",
             "fixed_supply_accounting",
             "anrc20_assets",
+            "ant_domains",
             "native_dex",
             "liquidity_withdrawal",
             "external_bridge_commitments",
@@ -1343,8 +1391,30 @@ async fn get_network_consensus(AxumState(context): AxumState<RpcContext>) -> imp
                 "every_signed_transaction_signature_recovers",
                 "native_supply_cap_and_activation_only_issuance",
                 "anrc20_supply_identity_and_signed_authorizations",
+                "ant_domain_rules_signatures_and_escrow_backing",
             ],
         },
+        ant_domains: serde_json::json!({
+            "spec": "docs/ANT_DOMAINS_SPEC.md",
+            "namespace": "native_l1_naming_not_icann_dns",
+            "event_type": domain::EVENT_TYPE,
+            "name_rule": "label of 1-62 a-z 0-9 hyphen, no leading/trailing/double hyphen, ascii only, suffix .ant",
+            "max_label_length": domain::MAX_LABEL_LEN,
+            "reserved_names": domain::RESERVED_NAMES,
+            "eligibility": "sessions >= MIN_SESSIONS_FOR_ANET and a sealed L1 settlement (activation credit or signed transfer) in an earlier block; not a bootstrap seat",
+            "registration_fee_ants": 0,
+            "marketplace_commission_ants": 0,
+            "expiry": "none_permanent_ownership",
+            "resolver_on_ownership_change": "reset_to_new_owner",
+            "reverse_resolution": "forward_confirmed_primary_name",
+            "listing_kinds": ["fixed", "auction", "domain-auction"],
+            "domain_auction_min_bid_ants": domain::DOMAIN_AUCTION_MIN_BID_ANTS,
+            "auction_duration_hours": [1, domain::MAX_AUCTION_HOURS],
+            "bid_increment_ants": 1,
+            "escrow_account": domain::ESCROW_ADDRESS,
+            "deadline_clock": "producer_sealed_event_timestamp_ms",
+            "signed_actions": domain::OPERATIONS.iter().map(|(_, action)| *action).collect::<Vec<_>>(),
+        }),
     })
 }
 
@@ -2122,6 +2192,9 @@ fn chain_event_wallet_match(event: &ChainEvent, address: &str) -> bool {
             event.attributes.get("from").map(String::as_str) == Some(address)
                 || event.attributes.get("to").map(String::as_str) == Some(address)
         }
+        "AntDomain" => ["actor", "from", "to", "refund_to", "address"]
+            .iter()
+            .any(|key| event.attributes.get(*key).map(String::as_str) == Some(address)),
         _ => false,
     }
 }
@@ -2183,6 +2256,27 @@ fn describe_chain_event(event: &ChainEvent, address: &str) -> (String, String, S
                 from,
                 to,
             )
+        }
+        "AntDomain" => {
+            let name = get("name");
+            let text = match get("op").as_str() {
+                "register" => format!("Registered {name}"),
+                "transfer" => format!("Transferred {name} to {}", get("to")),
+                "resolver" => format!("{name} now resolves to {}", get("address")),
+                "primary" if name.is_empty() => "Cleared primary .ant name".to_owned(),
+                "primary" => format!("Set {name} as primary .ant name"),
+                "list" => format!(
+                    "Listed {name} ({}, {} ANTS)",
+                    get("kind"),
+                    get("price_ants")
+                ),
+                "cancel" => format!("Cancelled the listing of {name}"),
+                "buy" => format!("{name} sold for {} ANTS", get("price_ants")),
+                "bid" => format!("Bid {} ANTS on {name}", get("amount_ants")),
+                _ if get("to").is_empty() => format!("Auction of {name} closed without bids"),
+                _ => format!("Auction of {name} settled for {} ANTS", get("price_ants")),
+            };
+            (text, "activity".to_owned(), get("from"), get("to"))
         }
         "AppActivity" => {
             let action = get("action");
@@ -4579,6 +4673,10 @@ async fn post_anrc20_create(
     .await?;
 
     let mut state = context.state.write().await;
+    state
+        .sealed_action_nonces
+        .check(&owner, "anrc20_create", request.auth.nonce)
+        .map_err(conflict)?;
     let token = state
         .anrc20_create_token(
             &owner,
@@ -4590,6 +4688,9 @@ async fn post_anrc20_create(
             &request.auth,
         )
         .map_err(bad_request)?;
+    state
+        .sealed_action_nonces
+        .record(&owner, "anrc20_create", request.auth.nonce);
 
     Ok((StatusCode::CREATED, Json(token)))
 }
@@ -4615,9 +4716,16 @@ async fn post_anrc20_mint(
     .await?;
 
     let mut state = context.state.write().await;
+    state
+        .sealed_action_nonces
+        .check(&caller, "anrc20_mint", request.auth.nonce)
+        .map_err(conflict)?;
     let token = state
         .anrc20_mint(&caller, &to, &symbol, amount, &request.auth)
         .map_err(bad_request)?;
+    state
+        .sealed_action_nonces
+        .record(&caller, "anrc20_mint", request.auth.nonce);
 
     Ok((StatusCode::OK, Json(token)))
 }
@@ -4644,8 +4752,15 @@ async fn post_anrc20_transfer(
 
     let mut state = context.state.write().await;
     state
+        .sealed_action_nonces
+        .check(&from, "anrc20_transfer", request.auth.nonce)
+        .map_err(conflict)?;
+    state
         .anrc20_transfer(&from, &to, &symbol, amount, &request.auth)
         .map_err(bad_request)?;
+    state
+        .sealed_action_nonces
+        .record(&from, "anrc20_transfer", request.auth.nonce);
 
     Ok((
         StatusCode::OK,
@@ -4657,6 +4772,176 @@ async fn post_anrc20_transfer(
             amount,
         }),
     ))
+}
+
+type ApiResult<T> = Result<T, (StatusCode, Json<ApiError>)>;
+
+fn domain_route(action: &'static str) -> axum::routing::MethodRouter<RpcContext> {
+    post(
+        move |context: AxumState<RpcContext>, Json(request): Json<DomainActionRequest>| {
+            domain_post(context, action, request)
+        },
+    )
+}
+
+/// Signed `.ant` mutation (`docs/ANT_DOMAINS_SPEC.md` §5). The signed payload
+/// must equal the payload rebuilt from the request, so a client cannot sign one
+/// operation and submit another.
+async fn domain_post(
+    AxumState(context): AxumState<RpcContext>,
+    action: &'static str,
+    request: DomainActionRequest,
+) -> ApiResult<(StatusCode, Json<DomainView>)> {
+    let name = if action == "ant_set_primary" && request.name.trim().is_empty() {
+        String::new()
+    } else {
+        domain::normalize_name(&request.name).map_err(bad_request)?
+    };
+    let fields: &[&str] = match action {
+        "ant_transfer" => &["to"],
+        "ant_set_resolver" => &["address"],
+        "ant_list" => &["kind", "price_ants", "duration_hours"],
+        "ant_cancel" | "ant_settle" => &["listing_id"],
+        "ant_buy" => &["listing_id", "price_ants"],
+        "ant_bid" => &["listing_id", "amount_ants"],
+        _ => &[],
+    };
+    let mut payload = serde_json::json!({ "route": action, "name": name });
+    for key in fields {
+        let value = match *key {
+            "to" => request
+                .to
+                .as_deref()
+                .map(|v| v.trim().to_uppercase().into()),
+            "address" => request
+                .address
+                .as_deref()
+                .map(|v| v.trim().to_uppercase().into()),
+            "kind" => request
+                .kind
+                .as_deref()
+                .map(|v| v.trim().to_ascii_lowercase().into()),
+            "price_ants" => request
+                .price_ants
+                .as_ref()
+                .map(JsonU64Amount::payload_value),
+            "amount_ants" => request
+                .amount_ants
+                .as_ref()
+                .map(JsonU64Amount::payload_value),
+            "listing_id" => request
+                .listing_id
+                .as_ref()
+                .map(JsonU64Amount::payload_value),
+            _ => request.duration_hours.map(serde_json::Value::from),
+        };
+        payload[*key] = value.ok_or_else(|| bad_request(format!("{key} is required")))?;
+    }
+
+    let wallet = verify_bound_action(&context, action, &request.auth, payload).await?;
+    let mut state = context.state.write().await;
+    state
+        .sealed_action_nonces
+        .check(&wallet, action, request.auth.nonce)
+        .map_err(conflict)?;
+    let view = state
+        .domain_action(action, &wallet, &request.auth)
+        .map_err(bad_request)?;
+    state
+        .sealed_action_nonces
+        .record(&wallet, action, request.auth.nonce);
+    let status = if action == "ant_register" {
+        StatusCode::CREATED
+    } else {
+        StatusCode::OK
+    };
+    Ok((status, Json(view)))
+}
+
+fn domain_wallet_param(address: &str) -> ApiResult<String> {
+    let address = address.trim().to_uppercase();
+    if crate::transaction::is_valid_anet_wallet(&address) {
+        Ok(address)
+    } else {
+        Err(bad_request("invalid ANET wallet address"))
+    }
+}
+
+async fn get_domain(
+    headers: HeaderMap,
+    Path(name): Path<String>,
+    AxumState(context): AxumState<RpcContext>,
+) -> ApiResult<axum::response::Response> {
+    let name = domain::normalize_name(&name).map_err(bad_request)?;
+    if request_prefers_html(&headers) {
+        return Ok(Redirect::to(&format!("/explorer/domains/{name}")).into_response());
+    }
+    let state = context.state.read().await;
+    Ok(Json(state.domain_view(&name)).into_response())
+}
+
+async fn get_domain_history(
+    Path(name): Path<String>,
+    Query(query): Query<DomainListQuery>,
+    AxumState(context): AxumState<RpcContext>,
+) -> ApiResult<Json<serde_json::Value>> {
+    let name = domain::normalize_name(&name).map_err(bad_request)?;
+    let limit = query.limit.unwrap_or(100).clamp(1, 500);
+    let state = context.state.read().await;
+    Ok(Json(serde_json::json!({
+        "name": name,
+        "tip_height": state.blocks.last().map(|block| block.block_height),
+        "events": state.domain_history(&name, limit),
+    })))
+}
+
+async fn get_domain_reverse(
+    Path(address): Path<String>,
+    AxumState(context): AxumState<RpcContext>,
+) -> ApiResult<Json<serde_json::Value>> {
+    let address = domain_wallet_param(&address)?;
+    let state = context.state.read().await;
+    Ok(Json(serde_json::json!({
+        "address": address,
+        "name": state.domains.reverse(&address),
+    })))
+}
+
+async fn get_domains_by_owner(
+    Path(address): Path<String>,
+    AxumState(context): AxumState<RpcContext>,
+) -> ApiResult<Json<serde_json::Value>> {
+    let address = domain_wallet_param(&address)?;
+    let state = context.state.read().await;
+    let domains: Vec<DomainView> = state
+        .domains
+        .owned_by(&address, domain::now_ms())
+        .into_iter()
+        .map(|view| state.domain_view(&view.name))
+        .collect();
+    Ok(Json(
+        serde_json::json!({ "address": address, "domains": domains }),
+    ))
+}
+
+async fn get_domain_market(
+    Query(query): Query<DomainListQuery>,
+    AxumState(context): AxumState<RpcContext>,
+) -> ApiResult<Json<serde_json::Value>> {
+    let kind = query
+        .kind
+        .as_deref()
+        .map(str::trim)
+        .filter(|kind| !kind.is_empty());
+    if kind.is_some_and(|kind| !["fixed", "auction", "domain-auction"].contains(&kind)) {
+        return Err(bad_request("kind must be fixed, auction or domain-auction"));
+    }
+    let state = context.state.read().await;
+    Ok(Json(serde_json::json!({
+        "listings": state.domains.market(kind, domain::now_ms()),
+        "escrow_ants": state.accounts.get(domain::ESCROW_ADDRESS).map_or(0, |account| account.ants_balance),
+        "open_bids_ants": state.domains.escrow_total().to_string(),
+    })))
 }
 
 async fn post_pi_settlement(
@@ -6979,15 +7264,22 @@ async fn explorer_search(
         );
     }
 
+    if let Ok(name) = domain::normalize_name(needle) {
+        if needle.to_ascii_lowercase().ends_with(".ant") || state.domains.get(&name).is_some() {
+            return Ok(Redirect::to(&format!("/explorer/domains/{name}")).into_response());
+        }
+    }
+
     let summary = state.network_summary();
     drop(state);
+    let needle = escape_html(needle);
 
     let body = format!(
         r#"
 <section class="hero compact-hero">
     <p class="eyebrow">Explorer Search</p>
     <h1>No Match Found</h1>
-    <p class="hero-sub muted">The search term <strong>{needle}</strong> did not match a block height, block hash, or activated ANET wallet in the current node state.</p>
+    <p class="hero-sub muted">The search term <strong>{needle}</strong> did not match a block height, block hash, activated ANET wallet or .ant name in the current node state.</p>
     <div class="hero-tags">
         <a class="pill pill-link" href="/explorer">Back To Dashboard</a>
         <a class="pill pill-link" href="/explorer/blocks">Open Ledger</a>
@@ -6995,9 +7287,9 @@ async fn explorer_search(
     </div>
 </section>
 <section class="card section-surface">
-    <div class="section-head"><div><p class="eyebrow">Try Again</p><h2>Search The Colony</h2></div><span class="muted">Use a block height, full block hash, or ANET wallet address.</span></div>
+    <div class="section-head"><div><p class="eyebrow">Try Again</p><h2>Search The Colony</h2></div><span class="muted">Use a block height, full block hash, ANET wallet address or .ant name.</span></div>
     <form class="search-form" action="/explorer/search" method="get">
-        <input name="q" type="text" value="{needle}" placeholder="Search block height, hash, or ANET wallet" required />
+        <input name="q" type="text" value="{needle}" placeholder="Search block height, hash, ANET wallet or .ant name" required />
         <button type="submit">Search</button>
     </form>
     <div class="details details-strong" style="margin-top: 18px;">
@@ -7017,6 +7309,159 @@ async fn explorer_search(
     );
 
     Ok(Html(layout("Explorer Search", &body)).into_response())
+}
+
+async fn explorer_domain(
+    Path(name): Path<String>,
+    AxumState(context): AxumState<RpcContext>,
+) -> ApiResult<Html<String>> {
+    let name = domain::normalize_name(&name).map_err(bad_request)?;
+    let (view, history) = {
+        let state = context.state.read().await;
+        (state.domain_view(&name), state.domain_history(&name, 200))
+    };
+    let status = if view.reserved {
+        "Reserved"
+    } else if !view.registered {
+        "Available"
+    } else if view.listing.is_some() {
+        "Listed for sale"
+    } else {
+        "Registered"
+    };
+    let pending_note = if view.pending {
+        "<p class=\"muted\">An accepted operation on this name is waiting for the next block. The record below already includes it; it is confirmed once it appears in the history with a block number.</p>"
+    } else {
+        ""
+    };
+    let record = match (&view.owner, &view.resolver) {
+        (Some(owner), Some(resolver)) => format!(
+            r#"<div class="details details-strong">
+        <div><span>Owner</span><strong>{owner}</strong></div>
+        <div><span>Resolves to</span><strong>{resolver}</strong></div>
+        <div><span>Primary name of its wallet</span><strong>{primary}</strong></div>
+        <div><span>Registered</span><strong class="break-anywhere">{registered}</strong></div>
+        <div><span>Last change</span><strong class="break-anywhere">{updated}</strong></div>
+        <div><span>Identity asset</span><strong>This name record: one owner, moves only with the name</strong></div>
+    </div>{pending_note}"#,
+            owner = wallet_link(owner),
+            resolver = wallet_link(resolver),
+            primary = if view.is_primary { "Yes" } else { "No" },
+            registered = escape_html(view.registered_at.as_deref().unwrap_or("")),
+            updated = escape_html(view.updated_at.as_deref().unwrap_or("")),
+        ),
+        _ if view.reserved => {
+            "<p class=\"muted\">This name is reserved by the protocol and cannot be registered.</p>"
+                .to_owned()
+        }
+        _ => "<p class=\"muted\">This name is not registered. An eligible wallet (1,000 completed sessions and a sealed Layer 1 settlement) can register it with a signed request.</p>".to_owned(),
+    };
+    let listing = view.listing.as_ref().map_or(String::new(), |listing| {
+        format!(
+            r#"<section class="card section-surface">
+    <div class="section-head"><div><p class="eyebrow">Marketplace</p><h2>Listing #{id}</h2></div><span class="pill">{kind}</span></div>
+    <div class="details details-strong">
+        <div><span>Seller</span><strong>{seller}</strong></div>
+        <div><span>{price_label}</span><strong class="mono">{price} ANET ({price_ants} ANTS)</strong></div>
+        <div><span>Ends</span><strong class="break-anywhere">{ends}</strong></div>
+        <div><span>Highest bid</span><strong class="mono">{bid} ANTS</strong></div>
+        <div><span>Highest bidder</span><strong>{bidder}</strong></div>
+    </div>
+</section>"#,
+            id = listing.listing_id,
+            kind = escape_html(&listing.kind),
+            seller = wallet_link(&listing.seller),
+            price_label = if listing.kind == "fixed" { "Price" } else { "Minimum bid" },
+            price = state::format_anet_fixed(listing.price_ants),
+            price_ants = format_integer(listing.price_ants),
+            ends = escape_html(listing.ends_at.as_deref().unwrap_or("No end (fixed price)")),
+            bid = format_integer(listing.highest_bid_ants),
+            bidder = listing
+                .highest_bidder
+                .as_deref()
+                .map_or_else(|| "None yet".to_owned(), wallet_link),
+        )
+    });
+    let rows = if history.is_empty() {
+        "<p class=\"muted\">No operations recorded for this name.</p>".to_owned()
+    } else {
+        history
+            .iter()
+            .map(domain_history_row)
+            .collect::<Vec<_>>()
+            .join("")
+    };
+
+    Ok(Html(layout(
+        &name,
+        &format!(
+            r#"
+<section class="hero compact-hero">
+    <p class="eyebrow">.ant Name</p>
+    <h1 class="break-anywhere">{name}</h1>
+    <p class="hero-sub muted">.ant names are a native A Network naming module, not an internet (ICANN) domain. Ownership comes only from sealed AntDomain events in Layer 1 blocks.</p>
+    <div class="hero-tags"><span class="pill">{status}</span><a class="pill pill-link" href="/domains/name/{name}">JSON</a><a class="pill pill-link" href="/domains/name/{name}/history">History JSON</a></div>
+</section>
+<section class="card section-surface">
+    <div class="section-head"><div><p class="eyebrow">Record</p><h2>Ownership and resolution</h2></div></div>
+    {record}
+</section>
+{listing}
+<section class="card section-surface">
+    <div class="section-head"><div><p class="eyebrow">History</p><h2>Operations on {name}</h2></div><span class="muted">Each operation carries its owner's signature (auth). Any follower node re-verifies it; compare <span class="mono">GET /domains/name/{name}</span> across nodes.</span></div>
+    {rows}
+</section>
+"#,
+        ),
+    )))
+}
+
+fn domain_history_row(entry: &DomainHistoryEntry) -> String {
+    let get = |key: &str| entry.attributes.get(key).map(String::as_str).unwrap_or("");
+    let detail = match entry.op.as_str() {
+        "register" => format!("Registered by {}", wallet_link(get("owner"))),
+        "transfer" => format!("{} → {}", wallet_link(get("from")), wallet_link(get("to"))),
+        "resolver" => format!("Now resolves to {}", wallet_link(get("address"))),
+        "primary" => format!("Primary name of {}", wallet_link(get("address"))),
+        "list" => format!(
+            "Listed ({}) at {} ANTS",
+            escape_html(get("kind")),
+            escape_html(get("price_ants"))
+        ),
+        "cancel" => "Listing cancelled".to_owned(),
+        "buy" => format!(
+            "Sold for {} ANTS: {} → {}",
+            escape_html(get("price_ants")),
+            wallet_link(get("from")),
+            wallet_link(get("to"))
+        ),
+        "bid" => format!(
+            "Bid {} ANTS by {}",
+            escape_html(get("amount_ants")),
+            wallet_link(get("actor"))
+        ),
+        _ if get("to").is_empty() => "Auction closed without bids".to_owned(),
+        _ => format!(
+            "Auction settled for {} ANTS: {} → {}",
+            escape_html(get("price_ants")),
+            wallet_link(get("from")),
+            wallet_link(get("to"))
+        ),
+    };
+    let status = match entry.block_height {
+        Some(height) => format!(
+            "<span class=\"tx-status confirmed\">{} · {} confirmations</span>",
+            block_link(height),
+            entry.confirmations
+        ),
+        None => "<span class=\"tx-status\">Pending: not yet in a block</span>".to_owned(),
+    };
+    format!(
+        "<div class=\"tx-row\"><strong>{op}</strong><span>{detail}</span>{status}<span class=\"muted break-anywhere\">{time}</span><span class=\"mono break-anywhere\">Signed action {hash}</span></div>",
+        op = escape_html(&entry.op),
+        time = entry.timestamp.to_rfc3339(),
+        hash = escape_html(&entry.action_hash),
+    )
 }
 
 async fn explorer_block(
@@ -7518,6 +7963,15 @@ async fn record_app_activity(
 
 fn unauthorized(message: String) -> (StatusCode, Json<ApiError>) {
     (StatusCode::UNAUTHORIZED, Json(ApiError { error: message }))
+}
+
+fn conflict(message: impl ToString) -> (StatusCode, Json<ApiError>) {
+    (
+        StatusCode::CONFLICT,
+        Json(ApiError {
+            error: message.to_string(),
+        }),
+    )
 }
 
 fn not_found(message: String) -> (StatusCode, Json<ApiError>) {

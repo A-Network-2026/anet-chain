@@ -32,6 +32,8 @@ Read endpoints are served by the producer and by follower nodes (marked F).
 | GET | `/accounts/{address}` (F) | Balance, token balances, sessions, vesting |
 | GET | `/accounts/{address}/activity` | History and `next_nonce` for transfers |
 | GET | `/tokens/anrc20` (F), `/tokens/anrc20/{symbol}` (F) | Token registry |
+| GET | `/domains/name/{name}` (F), `/domains/name/{name}/history` | `.ant` record: owner, resolver, listing, pending |
+| GET | `/domains/reverse/{address}` (F), `/domains/owner/{address}` (F), `/domains/market` (F) | Reverse name, owned names, open listings and escrow |
 | GET | `/network/capabilities`, `/network/consensus` | Published protocol rules |
 | GET | `/network/seeds` (F), `/network/discovery` | Peers |
 | GET | `/node/status` (F only) | Independent verification report |
@@ -39,6 +41,8 @@ Read endpoints are served by the producer and by follower nodes (marked F).
 | POST | `/tokens/anrc20/create` | Signed token creation |
 | POST | `/tokens/anrc20/mint` | Signed mint (owner) |
 | POST | `/tokens/anrc20/transfer` | Signed token transfer |
+| POST | `/domains/register`, `/domains/transfer`, `/domains/resolver`, `/domains/primary` | Signed `.ant` name operations |
+| POST | `/domains/market/list`, `/cancel`, `/buy`, `/bid`, `/settle` | Signed `.ant` marketplace operations |
 
 Errors return `{"error": "..."}` with HTTP 400 (rule violation), 401 (bad signature or payload mismatch), 404, 409 (replayed nonce) or 503.
 
@@ -66,6 +70,16 @@ Lower-level helpers: `canonicalJson`, `signAction`, `signTransfer`, `verifyActio
 2. **Native transfers:** read `next_nonce` from `/accounts/{address}/activity`, sign with `signTransfer`, then `POST /transactions`. Nonces are strictly sequential per sender. The minimum fee is 1,000 ANTS.
 3. **Token actions:** `signAction` uses a millisecond nonce that must increase per wallet and action. Do not reuse an `auth` object.
 4. Show the eligibility rules to users. Spending mined ANET, receiving P2P ANET and creating tokens require ≥ 1,000 completed sessions. Moving mined ANET out of Layer 1 follows the vesting schedule.
+5. **Sending to a `.ant` name:** resolve it with `GET /domains/name/{name}` (or `client.resolveDomain`), show the name, the resolved address, amount, network and fee, and ask the user to confirm. Sign the transfer to the **address**, never to the name, and re-resolve just before signing; if the address changed since the user confirmed, stop and ask again. A signed transfer cannot be redirected by a later resolver change.
+6. `.ant` names are an A Network naming system, not internet DNS. Browsers do not resolve them; only wallets, explorers and apps that call the RPC do.
+
+```ts
+const to = await client.resolveDomain("digitalgold.ant");   // current resolver wallet
+// ...show name + address + amount + fee, get explicit confirmation...
+await client.transfer(privateKeyHex, to, amountAnts);
+await client.domainAction(privateKeyHex, "ant_register", "mycolony");
+await client.domainAction(privateKeyHex, "ant_list", "mycolony.ant", { kind: "domain-auction", priceAnts: 10_000, durationHours: 24 });
+```
 
 ## 6. Explorer integration
 

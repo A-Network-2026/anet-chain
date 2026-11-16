@@ -1,6 +1,6 @@
 {
   "name": "@a-network/anet-sdk",
-  "version": "0.1.0",
+  "version": "0.2.0",
   "description": "TypeScript SDK for the A Network Layer 1 (ANET, ANRC-20, follower nodes)",
   "license": "MIT",
   "type": "module",

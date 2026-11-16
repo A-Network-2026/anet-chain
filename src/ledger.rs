@@ -12,7 +12,10 @@
 //! * ANRC-20 tokens keep their identity, conserve supply, change supply only
 //!   through create/mint events, and, from the first block that seals a signed
 //!   authorization, every token operation must carry a valid, non-replayed
-//!   holder signature.
+//!   holder signature;
+//! * every `.ant` name operation carries a valid, non-replayed signature, obeys
+//!   the naming, ownership, eligibility and market rules, and the market escrow
+//!   always equals the open auction bids.
 //!
 //! Native ANET is the conserved quantity "account balances + DEX pool ANET
 //! reserves + WANET supply": wrapping moves ANET into WANET 1:1.
@@ -27,6 +30,7 @@ use crate::{
     activation::{LAUNCH_REWARD_ANTS, MAX_SUPPLY_ANTS, MIN_SESSIONS_FOR_ANET},
     block::Block,
     dex::DexPool,
+    domain::{self, DomainRegistry},
     events::ChainEvent,
     state::{self, AccountState, SYSTEM_FEE_RESERVE_ADDRESS, WANET_SYMBOL},
     token::Anrc20Token,
@@ -72,6 +76,8 @@ pub struct LedgerReport {
     pub token_ops_authenticated: u64,
     pub token_ops_unauthenticated_legacy: u64,
     pub token_auth_required_from: Option<u64>,
+    pub domains: usize,
+    pub domain_ops_verified: u64,
 }
 
 pub struct LedgerVerifier {
@@ -81,6 +87,9 @@ pub struct LedgerVerifier {
     pools: HashMap<String, DexPool>,
     tokens: HashMap<String, Anrc20Token>,
     action_nonces: HashMap<(String, &'static str), u64>,
+    domains: DomainRegistry,
+    /// Wallets with a sealed Layer 1 settlement in an earlier block.
+    settled: HashSet<String>,
     report: LedgerReport,
 }
 
@@ -103,6 +112,8 @@ impl LedgerVerifier {
             pools: HashMap::new(),
             tokens: HashMap::new(),
             action_nonces: HashMap::new(),
+            domains: DomainRegistry::default(),
+            settled: HashSet::new(),
             report: LedgerReport {
                 max_supply_ants: MAX_SUPPLY_ANTS,
                 issuance_checkpoint: checkpoint.map(|c| c.position),
@@ -120,6 +131,8 @@ impl LedgerVerifier {
             pools: self.pools.clone(),
             tokens: self.tokens.clone(),
             action_nonces: self.action_nonces.clone(),
+            domains: self.domains.clone(),
+            settled: self.settled.clone(),
             report: self.report.clone(),
         }
     }
@@ -128,7 +141,12 @@ impl LedgerVerifier {
         let mut report = self.report.clone();
         report.accounts = self.accounts.len();
         report.tokens = self.tokens.len();
+        report.domains = self.domains.count();
         report
+    }
+
+    pub fn domains(&self) -> &DomainRegistry {
+        &self.domains
     }
 
     pub fn account(&self, address: &str) -> Option<&AccountState> {
@@ -160,12 +178,24 @@ impl LedgerVerifier {
         let destroyed = recorded_destruction(block)?;
         let touched = touched_accounts(block);
         let before = self.native_total(&touched)?;
+        self.check_domains(position, block)?;
 
         state::replay_block_incremental(&mut self.accounts, block)
             .with_context(|| format!("block at position {position} failed ledger replay"))?;
         self.check_tokens(position, block)?;
         self.pools = block.dex_pools.clone();
         self.tokens = block.token_registry.clone();
+        let escrow = self
+            .accounts
+            .get(domain::ESCROW_ADDRESS)
+            .map_or(0, |account| account.ants_balance);
+        if u128::from(escrow) != self.domains.escrow_total() {
+            bail!(
+                "block at position {position}: .ant escrow holds {escrow} ANTS but open auctions hold {} ANTS of bids",
+                self.domains.escrow_total()
+            );
+        }
+        self.settled.extend(domain::settlement_evidence(block));
 
         let after = self.native_total(&touched)?;
         let native_supply = u128::from(self.report.native_supply_ants) + after - before;
@@ -216,6 +246,42 @@ impl LedgerVerifier {
             total += u128::from(wanet.total_supply);
         }
         Ok(total)
+    }
+
+    /// `.ant` operations (`docs/ANT_DOMAINS_SPEC.md` §8): each sealed event must
+    /// carry a valid, non-replayed signature and replay to exactly its sealed
+    /// attributes. Eligibility is judged on the state before this block, as
+    /// the producer judges it on its last sealed state.
+    fn check_domains(&mut self, position: u64, block: &Block) -> Result<()> {
+        for event in &block.events {
+            if event.event_type != domain::EVENT_TYPE {
+                continue;
+            }
+            let accounts = &self.accounts;
+            let settled = &self.settled;
+            let eligible = |wallet: &str| {
+                domain::check_eligible(
+                    wallet,
+                    accounts.get(wallet).map_or(0, |account| account.sessions),
+                    settled.contains(wallet),
+                )
+            };
+            let op = domain::apply_sealed(&mut self.domains, event, &self.chain_id, &eligible)
+                .with_context(|| format!("block at position {position}: invalid .ant operation"))?;
+            let last = self
+                .action_nonces
+                .entry((op.wallet, op.action))
+                .or_insert(0);
+            if op.nonce <= *last {
+                bail!(
+                    "block at position {position}: .ant authorization nonce {} was already used",
+                    op.nonce
+                );
+            }
+            *last = op.nonce;
+            self.report.domain_ops_verified += 1;
+        }
+        Ok(())
     }
 
     fn check_tokens(&mut self, position: u64, block: &Block) -> Result<()> {
@@ -539,6 +605,7 @@ mod tests {
     use crate::{
         activation::{LAUNCH_REWARD_ANTS, MAX_SUPPLY_ANTS},
         block::Block,
+        domain::{self, DomainRegistry},
         events::ChainEvent,
         state::{sealed_token_event, AccountState},
         token::Anrc20Token,
@@ -549,6 +616,7 @@ mod tests {
     const CHAIN: &str = "anet-ledger-test";
     const KEY_A: &str = "4f3edf983ac636a65a842ce7c78d9aa706d3b113bce036f7a4f6f7d6f7f6f7f6";
     const KEY_B: &str = "1c3edf983ac636a65a842ce7c78d9aa706d3b113bce036f7a4f6f7d6f7f6f7a1";
+    const KEY_C: &str = "2d3edf983ac636a65a842ce7c78d9aa706d3b113bce036f7a4f6f7d6f7f6f7b2";
 
     fn account(address: &str, ants: u64, sessions: u64) -> AccountState {
         AccountState {
@@ -947,5 +1015,160 @@ mod tests {
             .apply(1, &block(1, 0, Vec::new(), Vec::new(), HashMap::new()))
             .expect_err("token removal");
         assert!(err.to_string().contains("removes"));
+    }
+
+    /// Seal one `.ant` operation exactly as the producer does.
+    fn ant(
+        producer: &mut DomainRegistry,
+        key: &str,
+        nonce: u64,
+        op: &str,
+        payload: serde_json::Value,
+        at_ms: i64,
+    ) -> ChainEvent {
+        let action = domain::action_for_op(op).unwrap();
+        let mut payload = payload;
+        payload["route"] = json!(action);
+        let time = Utc.timestamp_millis_opt(at_ms).unwrap();
+        let auth = sign_action_for_test(key, action, nonce, time, CHAIN, payload.clone());
+        let prepared = producer
+            .prepare(op, &payload, &auth.wallet, at_ms, &|_| Ok(()))
+            .unwrap();
+        let event = domain::sealed_event(&prepared, &auth).unwrap();
+        producer.commit(prepared);
+        event
+    }
+
+    #[test]
+    fn ant_operations_are_reverified_and_escrow_must_back_open_bids() {
+        let (a, b, c) = (wallet(KEY_A), wallet(KEY_B), wallet(KEY_C));
+        let credit = 1_000 * LAUNCH_REWARD_ANTS;
+        let mut ledger = LedgerVerifier::new(CHAIN);
+        // A and C are activated (eligible); B has 999 sessions and no settlement.
+        ledger
+            .apply(
+                0,
+                &block(
+                    0,
+                    2 * credit,
+                    vec![
+                        activation(&a, 1_000, credit, credit),
+                        activation(&c, 1_000, credit, credit),
+                    ],
+                    vec![
+                        account(&a, credit, 1_000),
+                        account(&c, credit, 1_000),
+                        account(&b, 0, 999),
+                    ],
+                    HashMap::new(),
+                ),
+            )
+            .unwrap();
+
+        let mut producer = DomainRegistry::default();
+        let t = 1_800_000_000_000;
+        let register = ant(
+            &mut producer,
+            KEY_A,
+            1,
+            "register",
+            json!({"name": "gold.ant"}),
+            t,
+        );
+        ledger
+            .apply(1, &block(1, 0, vec![register], Vec::new(), HashMap::new()))
+            .unwrap();
+        assert_eq!(ledger.domains().get("gold.ant").unwrap().owner, a);
+
+        let rejected = |ledger: &LedgerVerifier, event: ChainEvent, changes: Vec<AccountState>| {
+            let err = ledger
+                .clone_for_test()
+                .apply(2, &block(2, 0, vec![event], changes, HashMap::new()))
+                .unwrap_err();
+            format!("{err:#}")
+        };
+        let ineligible = ant(
+            &mut DomainRegistry::default(),
+            KEY_B,
+            1,
+            "register",
+            json!({"name": "nope.ant"}),
+            t,
+        );
+        assert!(rejected(&ledger, ineligible, Vec::new()).contains("completed mining sessions"));
+        let mut tampered = ant(
+            &mut producer.clone(),
+            KEY_A,
+            2,
+            "resolver",
+            json!({"name": "gold.ant", "address": c}),
+            t,
+        );
+        tampered.attributes.insert("address".into(), b.clone());
+        assert!(rejected(&ledger, tampered, Vec::new()).contains("does not match the rules"));
+        let resolver = ant(
+            &mut producer,
+            KEY_A,
+            2,
+            "resolver",
+            json!({"name": "gold.ant", "address": c}),
+            t,
+        );
+        ledger
+            .apply(
+                2,
+                &block(2, 0, vec![resolver], Vec::new(), HashMap::new()),
+            )
+            .unwrap();
+        // Valid by the rules (points the name back to A) but reuses nonce 2.
+        let replayed_nonce = ant(
+            &mut producer.clone(),
+            KEY_A,
+            2,
+            "resolver",
+            json!({"name": "gold.ant", "address": a}),
+            t,
+        );
+        assert!(rejected(&ledger, replayed_nonce, Vec::new()).contains("already used"));
+
+        // A bid moves 20,000 ANTS from C into escrow; anything else is rejected.
+        let list = json!({"name": "gold.ant", "kind": "domain-auction", "price_ants": "10000", "duration_hours": 1});
+        let list = ant(&mut producer, KEY_A, 3, "list", list, t);
+        ledger
+            .apply(3, &block(3, 0, vec![list], Vec::new(), HashMap::new()))
+            .unwrap();
+        let bid = ant(
+            &mut producer,
+            KEY_C,
+            1,
+            "bid",
+            json!({"name": "gold.ant", "listing_id": "1", "amount_ants": "20000"}),
+            t + 1_000,
+        );
+        let escrow = |ants: u64| account(domain::ESCROW_ADDRESS, ants, 0);
+        let short = rejected(
+            &ledger,
+            bid.clone(),
+            vec![
+                account(&c, credit - 20_000, 1_000),
+                escrow(10_000),
+                account(&a, credit + 10_000, 1_000),
+            ],
+        );
+        assert!(short.contains("escrow"), "{short}");
+        ledger
+            .apply(
+                4,
+                &block(
+                    4,
+                    0,
+                    vec![bid],
+                    vec![account(&c, credit - 20_000, 1_000), escrow(20_000)],
+                    HashMap::new(),
+                ),
+            )
+            .unwrap();
+        assert_eq!(ledger.report().domain_ops_verified, 4);
+        assert_eq!(ledger.report().native_supply_ants, 2 * credit);
     }
 }

@@ -5,6 +5,7 @@ mod bridge_vault;
 mod consensus;
 mod db;
 mod dex;
+mod domain;
 mod events;
 mod follower;
 mod ledger;

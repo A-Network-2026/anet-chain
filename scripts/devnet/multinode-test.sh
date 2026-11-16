@@ -73,7 +73,8 @@ sleep 4
 $PSQL -d anet_devnet -c "INSERT INTO users (wallet_address, ants_balance, total_sessions, successful_sessions) VALUES
   ('ANET7BD9723DB3CE4D6BFF7E02F4DEE5B0DCE36C', 1000*262144, 1000, 1000),
   ('ANET55F4D76633104076B891E2DD56F391EC84BF', 999*262144, 999, 999),
-  ('ANETC97F3D380594DB96CB67FF4202BC4E49CA98', 1200*262144, 1200, 1200)"
+  ('ANETC97F3D380594DB96CB67FF4202BC4E49CA98', 1200*262144, 1200, 1200),
+  ('ANET3E024279A61F19CC36935094EAA0CAC04CB8', 1500*262144, 1500, 1500)"
 sleep 7
 
 follower f1 "$PRODUCER" 18081
@@ -104,6 +105,40 @@ supply="$(echo "$reports" | head -1 | python3 -c "import sys,ast; print(ast.lite
 [ "$(echo "$reports" | wc -l | tr -d ' ')" = 1 ] && pass "ledger reports identical on all followers: $reports" || fail "ledger reports differ: $reports"
 echo "$reports" | python3 -c "import sys,ast; s,a,l,ok,bad=ast.literal_eval(sys.stdin.read()); sys.exit(0 if s==a and l==0 and ok>=5 and bad==0 else 1)" \
   && pass "all native ANET comes from sealed activation; every token operation is signed" || fail "unexpected ledger report $reports"
+
+# .ant names: real signed operations, then every node must agree on every record.
+domain_state() { curl -sf "$1/domains/name/$2" | json "(d['owner'], d['resolver'], d['listing'] and (d['listing']['listing_id'], d['listing']['highest_bidder'], d['listing']['highest_bid_ants']))" 2>/dev/null; }
+domains_agree() { # label
+  local bad=0 want name url
+  for name in devnet-gold.ant c-name.ant; do
+    want="$(domain_state "$PRODUCER" $name)"
+    for url in "$F1" "$F2" "$F3"; do
+      [ "$(domain_state "$url" $name)" = "$want" ] || { fail "$url resolves $name as $(domain_state "$url" $name), producer as $want"; bad=1; }
+    done
+  done
+  ops="$(for url in "$F1" "$F2" "$F3"; do curl -sf "$url/node/status" | json "(d['ledger']['domains'], d['ledger']['domain_ops_verified'])"; done | sort -u)"
+  [ "$(echo "$ops" | wc -l | tr -d ' ')" = 1 ] || { fail "followers verified different .ant operations: $ops"; bad=1; }
+  [ "$bad" = 0 ] && pass "$1: producer and 3 independent followers agree on every .ant record ($ops names, operations verified)"
+}
+node "$ROOT/scripts/devnet/domain-ops.ts" "$PRODUCER" "$CHAIN" domains || FAILED=$((FAILED + 1))
+converged "$F1" "$F2" "$F3" && pass "followers converge after .ant operations" || fail "no convergence after .ant operations"
+domains_agree "after registration, transfer, sale and bids"
+
+market() { curl -sf "$PRODUCER/domains/market" | json "d['escrow_ants'], d['open_bids_ants'], [l['listing_id'] for l in d['listings']]" 2>/dev/null; }
+before="$(domain_state "$PRODUCER" devnet-gold.ant) $(domain_state "$PRODUCER" c-name.ant) $(market)"
+kill "$PID_producer"; sleep 2
+start producer --bootstrap --start-node --bind 127.0.0.1:18080
+for _ in $(seq 1 30); do curl -sf --max-time 3 "$PRODUCER/health" >/dev/null && break; sleep 2; done
+after="$(domain_state "$PRODUCER" devnet-gold.ant) $(domain_state "$PRODUCER" c-name.ant) $(market)"
+[ -n "$before" ] && [ "$after" = "$before" ] && pass "restarted producer rebuilds identical .ant state and escrow from sealed blocks" \
+  || fail "producer .ant state changed across restart: $after vs $before"
+
+if [ "${DEVNET_SETTLE_AUCTION:-0}" = 1 ]; then
+  echo "waiting for the 1-hour devnet auction to end before settling it"
+  node "$ROOT/scripts/devnet/domain-ops.ts" "$PRODUCER" "$CHAIN" settle || FAILED=$((FAILED + 1))
+  converged "$F1" "$F2" "$F3" && pass "followers converge after the auction settles" || fail "no convergence after settlement"
+  domains_agree "after auction settlement"
+fi
 
 kill "$PID_f2"; sleep 1
 node "$ROOT/scripts/devnet/sdk-ops.ts" "$PRODUCER" "$CHAIN" offline >/dev/null || fail "offline-phase operations"

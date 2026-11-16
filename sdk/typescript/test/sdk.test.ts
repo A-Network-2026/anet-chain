@@ -5,8 +5,11 @@ import {
   addressFromPrivateKey,
   canonicalJson,
   createTokenRequest,
+  domainRequest,
   formatAnet,
+  isDomainName,
   isValidAddress,
+  normalizeDomain,
   normalizeSymbol,
   parseAnet,
   signAction,
@@ -70,4 +73,27 @@ test("ANET amounts convert exactly and addresses validate", () => {
   assert.equal(formatAnet(parseAnet("0.00001")), "0.00001000");
   assert.ok(isValidAddress(TO));
   assert.ok(!isValidAddress(TO.toLowerCase()));
+});
+
+test(".ant names normalize like the node and reject look-alikes", () => {
+  assert.equal(normalizeDomain(" DigitalGold "), "digitalgold.ant");
+  assert.equal(normalizeDomain("a-1.ANT"), "a-1.ant");
+  assert.equal(normalizeDomain("x".repeat(62)).length, 66);
+  for (const bad of ["", ".ant", "a.b.ant", "-a", "a-", "xn--80ak6aa92e", "a b", "dіgitalgold", "ａnet", "a_b", "x".repeat(63)]) {
+    assert.throws(() => normalizeDomain(bad), undefined, bad);
+  }
+  assert.ok(isDomainName(" Gold.ANT "));
+  assert.ok(!isDomainName(TO));
+});
+
+test(".ant request bodies sign exactly the payload the node rebuilds", () => {
+  const listing = domainRequest(KEY, "ant_list", "Gold", { kind: "domain-auction", priceAnts: 10_000, durationHours: 24 }, { chainId: CHAIN });
+  assert.deepEqual(listing.auth.payload, { route: "ant_list", name: "gold.ant", kind: "domain-auction", price_ants: "10000", duration_hours: 24 });
+  assert.equal(verifyAction(listing.auth, "ant_list"), addressFromPrivateKey(KEY));
+  const bid = domainRequest(KEY, "ant_bid", "gold.ant", { listingId: 3, amountAnts: 12_000n }, { chainId: CHAIN });
+  assert.deepEqual(bid.auth.payload, { route: "ant_bid", name: "gold.ant", listing_id: "3", amount_ants: "12000" });
+  const transfer = domainRequest(KEY, "ant_transfer", "gold", { to: TO.toLowerCase() }, { chainId: CHAIN });
+  assert.equal(transfer.to, TO);
+  assert.deepEqual(domainRequest(KEY, "ant_set_primary", "", {}, { chainId: CHAIN }).auth.payload, { route: "ant_set_primary", name: "" });
+  assert.throws(() => domainRequest(KEY, "ant_buy", "gold", { listingId: 1 }, { chainId: CHAIN }), /priceAnts/);
 });

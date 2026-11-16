@@ -28,10 +28,12 @@ use tokio::sync::RwLock;
 
 use crate::{
     block::Block,
+    domain::{self, DomainRegistry},
     ledger::{LedgerReport, LedgerVerifier},
     state::SyncHead,
     sync::{fetch_head, fetch_range, http_client, verify_block_against_prev, VERIFY_PAGE},
     token::Anrc20TokenView,
+    transaction::is_valid_anet_wallet,
 };
 
 const MAX_PEERS: usize = 16;
@@ -503,6 +505,10 @@ fn rpc_router(shared: Shared) -> Router {
         .route("/accounts/:address", get(rpc_account))
         .route("/tokens/anrc20", get(rpc_tokens))
         .route("/tokens/anrc20/:symbol", get(rpc_token))
+        .route("/domains/name/:name", get(rpc_domain))
+        .route("/domains/reverse/:address", get(rpc_domain_reverse))
+        .route("/domains/owner/:address", get(rpc_domains_by_owner))
+        .route("/domains/market", get(rpc_domain_market))
         .route("/network/seeds", get(rpc_seeds))
         .with_state(shared)
 }
@@ -632,6 +638,96 @@ async fn rpc_seeds(State(shared): State<Shared>) -> Json<SeedList> {
         chain_id: follower.chain_id.clone().unwrap_or_default(),
         seeds: follower.peers.clone(),
     })
+}
+
+// `.ant` reads answered from this node's own verified registry, in the same
+// shape as the producer (`docs/ANT_DOMAINS_SPEC.md` §6).
+
+fn with_domains<T>(follower: &Follower, read: impl FnOnce(&DomainRegistry) -> T) -> T {
+    match follower.ledger.as_ref() {
+        Some(ledger) => read(ledger.domains()),
+        None => read(&DomainRegistry::default()),
+    }
+}
+
+fn bad_request(message: impl ToString) -> Response {
+    (
+        StatusCode::BAD_REQUEST,
+        Json(serde_json::json!({ "error": message.to_string() })),
+    )
+        .into_response()
+}
+
+async fn rpc_domain(State(shared): State<Shared>, UrlPath(name): UrlPath<String>) -> Response {
+    let name = match domain::normalize_name(&name) {
+        Ok(name) => name,
+        Err(error) => return bad_request(error),
+    };
+    let follower = shared.read().await;
+    Json(with_domains(&follower, |domains| {
+        domains.view(&name, domain::now_ms())
+    }))
+    .into_response()
+}
+
+async fn rpc_domain_reverse(
+    State(shared): State<Shared>,
+    UrlPath(address): UrlPath<String>,
+) -> Response {
+    let address = address.trim().to_uppercase();
+    if !is_valid_anet_wallet(&address) {
+        return bad_request("invalid ANET wallet address");
+    }
+    let follower = shared.read().await;
+    let name = with_domains(&follower, |domains| {
+        domains.reverse(&address).map(str::to_owned)
+    });
+    Json(serde_json::json!({ "address": address, "name": name })).into_response()
+}
+
+async fn rpc_domains_by_owner(
+    State(shared): State<Shared>,
+    UrlPath(address): UrlPath<String>,
+) -> Response {
+    let address = address.trim().to_uppercase();
+    if !is_valid_anet_wallet(&address) {
+        return bad_request("invalid ANET wallet address");
+    }
+    let follower = shared.read().await;
+    let owned = with_domains(&follower, |domains| {
+        domains.owned_by(&address, domain::now_ms())
+    });
+    Json(serde_json::json!({ "address": address, "domains": owned })).into_response()
+}
+
+#[derive(Deserialize)]
+struct MarketQuery {
+    kind: Option<String>,
+}
+
+async fn rpc_domain_market(
+    State(shared): State<Shared>,
+    Query(query): Query<MarketQuery>,
+) -> Response {
+    let kind = query
+        .kind
+        .as_deref()
+        .map(str::trim)
+        .filter(|kind| !kind.is_empty());
+    let follower = shared.read().await;
+    let listings = with_domains(&follower, |domains| domains.market(kind, domain::now_ms()));
+    let open_bids = with_domains(&follower, |domains| domains.escrow_total().to_string());
+    let escrow = follower
+        .ledger
+        .as_ref()
+        .and_then(|ledger| ledger.account(domain::ESCROW_ADDRESS))
+        .map_or(0, |account| account.ants_balance);
+    Json(serde_json::json!({
+        "listings": listings,
+        "escrow_ants": escrow,
+        "open_bids_ants": open_bids,
+    }))
+    .into_response()
 }
 
 #[cfg(test)]

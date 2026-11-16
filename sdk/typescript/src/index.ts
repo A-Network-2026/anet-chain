@@ -216,6 +216,101 @@ export function tokenMoveRequest(key: PrivateKey, kind: "transfer" | "mint", sym
   return { auth: signAction(key, route, { route, ...normalized }, options), ...normalized };
 }
 
+// ── .ant names (docs/ANT_DOMAINS_SPEC.md) ───────────────────────────────────
+
+export const DOMAIN_ROUTES = {
+  ant_register: "/domains/register",
+  ant_transfer: "/domains/transfer",
+  ant_set_resolver: "/domains/resolver",
+  ant_set_primary: "/domains/primary",
+  ant_list: "/domains/market/list",
+  ant_cancel: "/domains/market/cancel",
+  ant_buy: "/domains/market/buy",
+  ant_bid: "/domains/market/bid",
+  ant_settle: "/domains/market/settle",
+} as const;
+export type DomainAction = keyof typeof DOMAIN_ROUTES;
+export type DomainListingKind = "fixed" | "auction" | "domain-auction";
+
+export interface DomainListing {
+  listing_id: number;
+  name: string;
+  kind: DomainListingKind;
+  seller: string;
+  price_ants: number;
+  listed_at: string;
+  ends_at: string | null;
+  ended: boolean;
+  highest_bidder: string | null;
+  highest_bid_ants: number;
+  min_next_bid_ants: number | null;
+}
+
+export interface DomainView {
+  name: string;
+  reserved: boolean;
+  registered: boolean;
+  available: boolean;
+  owner: string | null;
+  resolver: string | null;
+  is_primary: boolean;
+  registered_at: string | null;
+  updated_at: string | null;
+  listing: DomainListing | null;
+  /** Producer only: accepted but not yet sealed in a block. */
+  pending: boolean;
+}
+
+export interface DomainFields {
+  to?: string;
+  address?: string;
+  kind?: DomainListingKind;
+  priceAnts?: Amount;
+  amountAnts?: Amount;
+  durationHours?: number;
+  listingId?: Amount;
+}
+
+/** Same rules as the node's `domain::normalize_name`: ASCII only, so look-alike names are rejected. */
+export function normalizeDomain(name: string): string {
+  const lower = name.trim().replace(/[A-Z]/g, (ch) => ch.toLowerCase());
+  const label = lower.endsWith(".ant") ? lower.slice(0, -4) : lower;
+  if (!/^[a-z0-9-]{1,62}$/.test(label) || label.startsWith("-") || label.endsWith("-") || label.includes("--")) {
+    throw new Error("a .ant name needs 1-62 of a-z, 0-9 and single inner hyphens");
+  }
+  return `${label}.ant`;
+}
+
+/** True when `input` should be resolved as a `.ant` name rather than used as an address. */
+export function isDomainName(input: string): boolean {
+  return input.trim().toLowerCase().endsWith(".ant");
+}
+
+function required<T>(value: T | undefined, field: string): T {
+  if (value === undefined) throw new Error(`${field} is required`);
+  return value;
+}
+
+/** Body for a `.ant` route; the signed payload is exactly what the node rebuilds from it. */
+export function domainRequest(key: PrivateKey, action: DomainAction, name: string, fields: DomainFields, options: SignOptions) {
+  const body: Record<string, Json> = {
+    name: action === "ant_set_primary" && name.trim() === "" ? "" : normalizeDomain(name),
+  };
+  if (action === "ant_transfer") body.to = required(fields.to, "to").trim().toUpperCase();
+  if (action === "ant_set_resolver") body.address = required(fields.address, "address").trim().toUpperCase();
+  if (action === "ant_list") {
+    body.kind = required(fields.kind, "kind");
+    body.price_ants = exactAmount(required(fields.priceAnts, "priceAnts"));
+    body.duration_hours = fields.durationHours ?? 0;
+  }
+  if (action === "ant_cancel" || action === "ant_settle" || action === "ant_buy" || action === "ant_bid") {
+    body.listing_id = exactAmount(required(fields.listingId, "listingId"));
+  }
+  if (action === "ant_buy") body.price_ants = exactAmount(required(fields.priceAnts, "priceAnts"));
+  if (action === "ant_bid") body.amount_ants = exactAmount(required(fields.amountAnts, "amountAnts"));
+  return { auth: signAction(key, action, { route: action, ...body }, options), ...body };
+}
+
 export class AnetError extends Error {
   readonly status: number;
   constructor(status: number, message: string) {
@@ -302,5 +397,30 @@ export class AnetClient {
   }
   transferToken(key: PrivateKey, symbol: string, to: string, amount: Amount) {
     return this.post<Record<string, unknown>>("/tokens/anrc20/transfer", tokenMoveRequest(key, "transfer", symbol, to, amount, { chainId: this.chainId }));
+  }
+
+  domain(name: string) {
+    return this.get<DomainView>(`/domains/name/${normalizeDomain(name)}`);
+  }
+  domainHistory(name: string) {
+    return this.get<{ name: string; tip_height: number | null; events: Array<Record<string, unknown>> }>(`/domains/name/${normalizeDomain(name)}/history`);
+  }
+  reverseDomain(address: string) {
+    return this.get<{ address: string; name: string | null }>(`/domains/reverse/${address.trim().toUpperCase()}`);
+  }
+  domainsOwnedBy(address: string) {
+    return this.get<{ address: string; domains: DomainView[] }>(`/domains/owner/${address.trim().toUpperCase()}`);
+  }
+  domainMarket(kind?: DomainListingKind) {
+    return this.get<{ listings: DomainListing[]; escrow_ants: number; open_bids_ants: string }>(`/domains/market${kind ? `?kind=${kind}` : ""}`);
+  }
+  /** The wallet a `.ant` name resolves to right now. Sign transfers to this address, never to the name. */
+  async resolveDomain(name: string): Promise<string> {
+    const view = await this.domain(name);
+    if (!view.registered || !view.resolver) throw new AnetError(404, `${view.name} is not registered`);
+    return view.resolver;
+  }
+  domainAction(key: PrivateKey, action: DomainAction, name: string, fields: DomainFields = {}) {
+    return this.post<DomainView>(DOMAIN_ROUTES[action], domainRequest(key, action, name, fields, { chainId: this.chainId }));
   }
 }

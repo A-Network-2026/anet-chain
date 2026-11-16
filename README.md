@@ -46,6 +46,7 @@ Documentation:
 
 - `docs/NODE_OPERATOR_GUIDE.md` — run a follower node on macOS, Linux or Windows
 - `docs/ANRC20_SPEC.md` — the ANRC-20 native token standard
+- `docs/ANT_DOMAINS_SPEC.md` — `.ant` names: registry, resolution and domain marketplace
 - `docs/DEVELOPER_GUIDE.md` — RPC, TypeScript SDK (`sdk/typescript`), wallet and explorer integration
 - `docs/AUDIT_2026-11-13.md` — repository and infrastructure audit
 
@@ -91,10 +92,18 @@ ANRC-20 API (Layer 1 token foundation):
 - `POST /tokens/anrc20/transfer`
 - `POST /app/activity` (and `POST /ui/activity` alias)
 
+`.ant` names API (native naming module, see `docs/ANT_DOMAINS_SPEC.md`):
+
+- `GET /domains/name/:name`, `GET /domains/name/:name/history`
+- `GET /domains/reverse/:address`, `GET /domains/owner/:address`, `GET /domains/market`
+- `POST /domains/register`, `/domains/transfer`, `/domains/resolver`, `/domains/primary`
+- `POST /domains/market/list`, `/domains/market/cancel`, `/domains/market/buy`, `/domains/market/bid`, `/domains/market/settle`
+
 Notes:
 
-- Transfer, DEX, and ANRC-20 mutation routes use signed payload authorization.
+- Transfer, DEX, ANRC-20 and `.ant` mutation routes use signed payload authorization.
 - Each ANRC-20 operation seals its signed authorization in the block (`TokenTransferred` event, `op` and `auth` attributes), and every bridge export records a `NativeBurned` event, so follower nodes can verify token operations and native supply independently (see `docs/ANRC20_SPEC.md`).
+- Each `.ant` operation is sealed as an `AntDomain` event with its signed authorization; followers replay it with the same rules and check that the market escrow equals the open bids.
 - Seed phrase / private key transport is disabled for transaction authorization.
 - Explorer auth lifecycle actions now emit on-chain `AppActivity` events (`explorer_login_success`, `explorer_logout`, and consistent `explorer_login_rejected_*` outcomes) and are finalized in blocks as audit metadata.
 - Web and mobile UI telemetry can be posted to `POST /app/activity` (`source`: `web` or `inapp`, `action`: `[a-z0-9_]+`). Backend records these as on-chain `AppActivity` with `ui_` action prefix.

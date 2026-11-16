@@ -1,10 +1,10 @@
 use std::{
-    collections::{HashMap, HashSet},
+    collections::{BTreeMap, HashMap, HashSet},
     path::PathBuf,
     sync::Arc,
 };
 
-use anyhow::{anyhow, Result};
+use anyhow::{anyhow, Context, Result};
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use tokio::sync::RwLock;
@@ -18,6 +18,7 @@ use crate::{
         self, DexLiquidityResult, DexPool, DexPoolAuditView, DexPoolView, DexQuoteView,
         DexRemoveLiquidityResult, DexSwapResult,
     },
+    domain::{self, DomainRegistry, DomainView},
     events::ChainEvent,
     session_commit::{SessionInclusionProof, SessionTree},
     token::{Anrc20Token, Anrc20TokenView},
@@ -401,6 +402,80 @@ pub struct NodeState {
     /// can never strand again on an address that cannot sign. Loaded from the
     /// `wallet_migrations` table on startup and updated as migrations complete.
     pub migrated_secp: HashMap<String, String>,
+    /// `.ant` names, including operations accepted but not yet sealed.
+    pub domains: DomainRegistry,
+    /// Wallets with a sealed Layer 1 settlement (`.ant` eligibility rule 2).
+    domain_settled: HashSet<String>,
+    /// Sealed `AntDomain` events per name, as (block index, event index).
+    domain_index: HashMap<String, Vec<(usize, usize)>>,
+    pub sealed_action_nonces: SealedActionNonces,
+}
+
+/// One sealed or pending operation on a `.ant` name.
+#[derive(Debug, Clone, Serialize)]
+pub struct DomainHistoryEntry {
+    pub op: String,
+    pub sealed: bool,
+    pub block_height: Option<u64>,
+    pub block_hash: Option<String>,
+    pub confirmations: u64,
+    pub timestamp: DateTime<Utc>,
+    pub actor: String,
+    pub action_hash: String,
+    pub attributes: BTreeMap<String, String>,
+}
+
+/// Highest accepted nonce per (wallet, action) for authorizations sealed in
+/// blocks (ANRC-20 and `.ant`). The database nonce check runs before the state
+/// lock, so two concurrent actions could otherwise be sealed out of order and
+/// every follower (which requires strictly increasing nonces) would reject the
+/// block. Checking and advancing here, under the write lock, keeps sealed order
+/// strictly increasing.
+#[derive(Debug, Default)]
+pub struct SealedActionNonces(HashMap<(String, String), u64>);
+
+impl SealedActionNonces {
+    pub fn from_blocks(blocks: &[Block]) -> Self {
+        let mut nonces = Self::default();
+        for event in blocks.iter().flat_map(|block| &block.events) {
+            let op = event.attributes.get("op").map(String::as_str).unwrap_or("");
+            let action = match event.event_type.as_str() {
+                "TokenTransferred" => format!("anrc20_{op}"),
+                domain::EVENT_TYPE => domain::action_for_op(op).unwrap_or_default().to_owned(),
+                _ => continue,
+            };
+            let Some(auth) = event
+                .attributes
+                .get("auth")
+                .and_then(|auth| serde_json::from_str::<SignedActionAuthorization>(auth).ok())
+            else {
+                continue;
+            };
+            let key = (auth.wallet.trim().to_uppercase(), action);
+            let last = nonces.0.entry(key).or_insert(0);
+            *last = (*last).max(auth.nonce);
+        }
+        nonces
+    }
+
+    pub fn check(&self, wallet: &str, action: &str, nonce: u64) -> Result<()> {
+        let last = self
+            .0
+            .get(&(wallet.to_owned(), action.to_owned()))
+            .copied()
+            .unwrap_or(0);
+        if nonce <= last {
+            return Err(anyhow!(
+                "replayed or stale signed action nonce: it must be greater than {last}"
+            ));
+        }
+        Ok(())
+    }
+
+    pub fn record(&mut self, wallet: &str, action: &str, nonce: u64) {
+        self.0
+            .insert((wallet.to_owned(), action.to_owned()), nonce);
+    }
 }
 
 impl NodeState {
@@ -456,6 +531,9 @@ impl NodeState {
         // re-emit an identical commitment before the next sync rebuilds the
         // in-memory tree.
         let last_session_root = collect_last_session_root(&blocks);
+        let (domains, domain_settled, domain_index) =
+            rebuild_domains_from_blocks(&blocks, &genesis.chain_id)?;
+        let sealed_action_nonces = SealedActionNonces::from_blocks(&blocks);
 
         // Load the completed (revealed) migration map so credits to an
         // already-migrated legacy address are forwarded to its signable secp
@@ -514,6 +592,10 @@ impl NodeState {
             last_session_root,
             session_committed_at: None,
             migrated_secp,
+            domains,
+            domain_settled,
+            domain_index,
+            sealed_action_nonces,
         })
     }
 
@@ -1397,14 +1479,7 @@ impl NodeState {
             return Err(anyhow!("duplicate transaction already queued"));
         }
 
-        let pending_outgoing = self
-            .mempool
-            .iter()
-            .filter(|tx| tx.from == transaction.from)
-            .try_fold(0_u64, |sum, tx| {
-                sum.checked_add(tx.total_debit()?)
-                    .ok_or_else(|| anyhow!("pending debit overflowed"))
-            })?;
+        let pending_outgoing = self.mempool_debits(&transaction.from)?;
 
         let required = transaction.total_debit()?;
         let available = sender
@@ -1418,6 +1493,19 @@ impl NodeState {
 
         self.mempool.push(transaction);
         Ok(transaction_id)
+    }
+
+    /// ANTS that `address` has already committed to queued transfers. These
+    /// are debited only when the block is built, so anything that debits a
+    /// balance immediately must leave them covered.
+    fn mempool_debits(&self, address: &str) -> Result<u64> {
+        self.mempool
+            .iter()
+            .filter(|tx| tx.from == address)
+            .try_fold(0_u64, |sum, tx| {
+                sum.checked_add(tx.total_debit()?)
+                    .ok_or_else(|| anyhow!("pending debit overflowed"))
+            })
     }
 
     pub fn has_pending_block_work(&self) -> bool {
@@ -2706,6 +2794,119 @@ impl NodeState {
         Ok(())
     }
 
+    /// Apply a signed `.ant` operation (`docs/ANT_DOMAINS_SPEC.md`). `wallet`
+    /// is the signer the RPC layer already verified for `auth`. Eligibility is
+    /// judged on sealed state only, exactly as follower nodes re-check it.
+    pub fn domain_action(
+        &mut self,
+        action: &str,
+        wallet: &str,
+        auth: &SignedActionAuthorization,
+    ) -> Result<DomainView> {
+        let op =
+            domain::op_for_action(action).ok_or_else(|| anyhow!("unknown .ant action {action}"))?;
+        let persisted = &self.persisted_accounts;
+        let settled = &self.domain_settled;
+        let bootstrap = &self.bootstrap_validators;
+        let eligible = |candidate: &str| -> Result<()> {
+            if bootstrap.iter().any(|seat| seat == candidate) {
+                return Err(anyhow!("operator bootstrap seats cannot hold .ant names"));
+            }
+            domain::check_eligible(
+                candidate,
+                persisted
+                    .get(candidate)
+                    .map_or(0, |account| account.sessions),
+                settled.contains(candidate),
+            )
+        };
+        let prepared =
+            self.domains
+                .prepare(op, &auth.payload, wallet, domain::now_ms(), &eligible)?;
+
+        let mut touched: HashMap<String, AccountState> = HashMap::new();
+        for payment in &prepared.payments {
+            for address in [&payment.from, &payment.to] {
+                if !touched.contains_key(address) {
+                    let account = self
+                        .accounts
+                        .get(address)
+                        .cloned()
+                        .unwrap_or_else(|| empty_account_state(address.clone()));
+                    touched.insert(address.clone(), account);
+                }
+            }
+            let reserved = self.mempool_debits(&payment.from)?;
+            let payer = touched
+                .get_mut(&payment.from)
+                .ok_or_else(|| anyhow!("payer missing"))?;
+            if payer.ants_balance.saturating_sub(reserved) < payment.amount_ants {
+                return Err(anyhow!(
+                    "insufficient ANET balance: this needs {} ANTS beyond your queued transfers",
+                    payment.amount_ants
+                ));
+            }
+            debit_anet(payer, payment.amount_ants)?;
+            let payee = touched
+                .get_mut(&payment.to)
+                .ok_or_else(|| anyhow!("payee missing"))?;
+            credit_anet(payee, payment.amount_ants)?;
+        }
+
+        let event = domain::sealed_event(&prepared, auth)?;
+        let name = prepared.name.clone();
+        let label = match op {
+            "register" => "Register",
+            "transfer" => "Transfer",
+            "resolver" => "Set Resolver",
+            "primary" => "Set Primary Name",
+            "list" => "List",
+            "cancel" => "Cancel Listing",
+            "buy" => "Buy",
+            "bid" => "Bid",
+            _ => "Settle Auction",
+        };
+        self.accounts.extend(touched);
+        self.domains.commit(prepared);
+        self.emit_event(event);
+        self.pending_block_event = Some(format!("ANT: {label}"));
+        self.pending_state_commit = true;
+        Ok(self.domain_view(&name))
+    }
+
+    /// `name` must be canonical (`domain::normalize_name`).
+    pub fn domain_view(&self, name: &str) -> DomainView {
+        let mut view = self.domains.view(name, domain::now_ms());
+        view.pending = self
+            .pending_events
+            .iter()
+            .any(|event| is_domain_event_for(event, name));
+        view
+    }
+
+    /// Newest first: pending operations, then sealed ones with confirmations.
+    pub fn domain_history(&self, name: &str, limit: usize) -> Vec<DomainHistoryEntry> {
+        let tip = self.blocks.last().map(|block| block.block_height);
+        let pending = self
+            .pending_events
+            .iter()
+            .rev()
+            .filter(|event| is_domain_event_for(event, name))
+            .map(|event| domain_history_entry(event, None, tip));
+        let sealed = self
+            .domain_index
+            .get(name)
+            .into_iter()
+            .flatten()
+            .rev()
+            .filter_map(|&(block_index, event_index)| {
+                let block = self.blocks.get(block_index)?;
+                let event = block.events.get(event_index)?;
+                Some(domain_history_entry(event, Some(block), tip))
+            });
+        pending.chain(sealed).take(limit).collect()
+    }
+
     fn ensure_eligible_account(&self, address: &str) -> Result<&AccountState> {
         let bridge_funded = self.bridge_funded_accounts.contains(address);
         let account = self
@@ -2929,6 +3130,20 @@ impl NodeState {
             }
         }
         self.blocks.push(block.clone());
+        let block_index = self.blocks.len() - 1;
+        for (event_index, event) in block.events.iter().enumerate() {
+            if event.event_type != domain::EVENT_TYPE {
+                continue;
+            }
+            if let Some(name) = event.attributes.get("name").filter(|name| !name.is_empty()) {
+                self.domain_index
+                    .entry(name.clone())
+                    .or_default()
+                    .push((block_index, event_index));
+            }
+        }
+        self.domain_settled
+            .extend(domain::settlement_evidence(&block));
         // Extend the block-derived mining ledger with the proofs just sealed,
         // re-verifying each one so the live ledger is byte-identical to what a
         // cold replay of this block would independently compute.
@@ -3384,6 +3599,73 @@ fn rebuild_token_registry_from_blocks(blocks: &[Block]) -> HashMap<String, Anrc2
         .last()
         .map(|block| block.token_registry.clone())
         .unwrap_or_default()
+}
+
+type DomainIndex = HashMap<String, Vec<(usize, usize)>>;
+
+/// Rebuild the `.ant` registry, the settlement evidence and the per-name event
+/// index from sealed history, re-verifying every sealed domain operation.
+/// Eligibility was judged against the sealed state of its time; follower
+/// nodes re-check it block by block.
+fn rebuild_domains_from_blocks(
+    blocks: &[Block],
+    chain_id: &str,
+) -> Result<(DomainRegistry, HashSet<String>, DomainIndex)> {
+    let mut registry = DomainRegistry::default();
+    let mut settled = HashSet::new();
+    let mut index = DomainIndex::new();
+    for (block_index, block) in blocks.iter().enumerate() {
+        for (event_index, event) in block.events.iter().enumerate() {
+            if event.event_type != domain::EVENT_TYPE {
+                continue;
+            }
+            let op = domain::apply_sealed(&mut registry, event, chain_id, &|_| Ok(()))
+                .with_context(|| {
+                    format!("block {} has an invalid .ant operation", block.block_height)
+                })?;
+            if !op.name.is_empty() {
+                index
+                    .entry(op.name)
+                    .or_default()
+                    .push((block_index, event_index));
+            }
+        }
+        settled.extend(domain::settlement_evidence(block));
+    }
+    Ok((registry, settled, index))
+}
+
+fn is_domain_event_for(event: &ChainEvent, name: &str) -> bool {
+    event.event_type == domain::EVENT_TYPE
+        && event.attributes.get("name").map(String::as_str) == Some(name)
+}
+
+fn domain_history_entry(
+    event: &ChainEvent,
+    block: Option<&Block>,
+    tip: Option<u64>,
+) -> DomainHistoryEntry {
+    let action_hash = event
+        .attributes
+        .get("auth")
+        .and_then(|auth| serde_json::from_str::<serde_json::Value>(auth).ok())
+        .and_then(|auth| auth.get("action_hash")?.as_str().map(str::to_owned))
+        .unwrap_or_default();
+    let height = block.map(|block| block.block_height);
+    DomainHistoryEntry {
+        op: event.attributes.get("op").cloned().unwrap_or_default(),
+        sealed: block.is_some(),
+        block_height: height,
+        block_hash: block.map(|block| block.hash.clone()),
+        confirmations: match (height, tip) {
+            (Some(height), Some(tip)) => tip.saturating_sub(height) + 1,
+            _ => 0,
+        },
+        timestamp: event.timestamp,
+        actor: event.attributes.get("actor").cloned().unwrap_or_default(),
+        action_hash,
+        attributes: event.attributes.clone(),
+    }
 }
 
 fn build_dex_pool_audit(
@@ -4164,7 +4446,7 @@ mod tests {
         credit_wanet_registry_balance, debit_wanet_registry_balance, detect_session_milestones,
         dex_pool_escrow_account, ensure_anrc20_creator_eligible, move_token_registry_balance,
         rebuild_account_nonces, replay_blocks, session_activation_event, sort_transactions_for_block,
-        validate_block_sequence, AccountState, BRIDGE_CREDIT_MEMO_PREFIX,
+        validate_block_sequence, AccountState, SealedActionNonces, BRIDGE_CREDIT_MEMO_PREFIX,
         BRIDGE_TREASURY_ADDRESS, SYSTEM_FEE_RESERVE_ADDRESS, WANET_SYMBOL,
     };
     use crate::block::Block;
@@ -4172,6 +4454,60 @@ mod tests {
     use crate::session_commit::SessionTree;
     use crate::token::Anrc20Token;
     use crate::transaction::Transaction;
+
+    #[test]
+    fn sealed_action_nonces_refuse_reordered_or_replayed_authorizations() {
+        use crate::{
+            events::ChainEvent,
+            transaction::{canonical_json_string, sign_action_for_test},
+        };
+        let key = "4f3edf983ac636a65a842ce7c78d9aa706d3b113bce036f7a4f6f7d6f7f6f7f6";
+        let wallet = "ANET7BD9723DB3CE4D6BFF7E02F4DEE5B0DCE36C";
+        let at = Utc.timestamp_opt(1_800_000_000, 0).single().unwrap();
+        let auth = |action: &str, nonce: u64| {
+            let signed = sign_action_for_test(key, action, nonce, at, "c", serde_json::json!({}));
+            canonical_json_string(&serde_json::to_value(signed).unwrap()).unwrap()
+        };
+        let events = vec![
+            ChainEvent::new("TokenTransferred")
+                .attr("op", "transfer")
+                .attr("auth", auth("anrc20_transfer", 7)),
+            ChainEvent::new(crate::domain::EVENT_TYPE)
+                .attr("op", "register")
+                .attr("auth", auth("ant_register", 3)),
+            ChainEvent::new("TokenTransferred").attr("symbol", "ANET"),
+        ];
+        let block = Block::new(
+            0,
+            at,
+            at + chrono::Duration::seconds(2),
+            "GENESIS".to_owned(),
+            Vec::new(),
+            0,
+            Vec::new(),
+            None,
+            events,
+            HashMap::new(),
+            HashMap::new(),
+            HashMap::new(),
+            Vec::new(),
+            Vec::new(),
+            String::new(),
+            String::new(),
+        )
+        .unwrap();
+
+        let mut nonces = SealedActionNonces::from_blocks(&[block]);
+        assert!(nonces.check(wallet, "anrc20_transfer", 7).is_err());
+        assert!(nonces.check(wallet, "anrc20_transfer", 8).is_ok());
+        assert!(nonces.check(wallet, "ant_register", 3).is_err());
+        assert!(nonces.check(wallet, "ant_transfer", 1).is_ok());
+        // A request that reaches the state lock after a higher nonce was
+        // accepted is refused, so sealed order stays strictly increasing.
+        nonces.record(wallet, "ant_register", 10);
+        assert!(nonces.check(wallet, "ant_register", 9).is_err());
+        assert!(nonces.check(wallet, "ant_register", 11).is_ok());
+    }
 
     fn tx(from: &str, nonce: u64, ts_seconds: i64, tx_hash: &str) -> Transaction {
         Transaction {
