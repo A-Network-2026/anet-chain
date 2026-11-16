@@ -47,7 +47,7 @@
 ### AI Backend Connection
 ```
 API Endpoint: https://anetwork-ai-backend.onrender.com
-Support Token: anet-production-token-2026-security-hardened
+Support Token: (redacted)
 Status: ✅ ACTIVE and TESTED
 ```
 

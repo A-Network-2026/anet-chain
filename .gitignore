@@ -9,3 +9,6 @@
 
 # macOS Finder metadata
 .DS_Store
+
+# Live operator config with credentials (keep local only)
+scripts/payout-automation/config.live.local.json
