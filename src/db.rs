@@ -1145,6 +1145,12 @@ pub async fn ensure_blockchain_tables(client: &Client) -> Result<()> {
     client
         .batch_execute(
             r#"
+            -- Nodes sharing this database (producer and standby) run this
+            -- batch at startup, often at the same moment on deploy. The batch
+            -- is one implicit transaction, so two concurrent runs can deadlock
+            -- upgrading table locks; serialize them.
+            SELECT pg_advisory_xact_lock(hashtext('anet-chain:ensure_blockchain_tables'));
+
             CREATE TABLE IF NOT EXISTS blocks (
                 hash TEXT PRIMARY KEY,
                 previous_hash TEXT,
