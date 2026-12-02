@@ -672,21 +672,11 @@ fn default_payload() -> Value {
     Value::Object(serde_json::Map::new())
 }
 
-pub fn derive_address_from_seed(seed: &str) -> String {
-    let private_key = hash_hex(seed);
-    let public_key = hash_hex(&private_key);
-
-    let mut hasher = Ripemd160::new();
-    hasher.update(public_key.as_bytes());
-    let wallet_hash = hex::encode_upper(hasher.finalize());
-    format!("{ANET_ADDRESS_PREFIX}{}", &wallet_hash[..36])
-}
-
-/// Legacy-derivation address from a raw 32-byte private key. This is the
-/// reverse of the chain that `derive_address_from_seed` performs: the
-/// "private_key" intermediate there is `hex_lower(SHA256(seed))` — which
-/// equals `hex_lower(privkey_bytes)` for any seed-derived key (where
-/// privkey_bytes = SHA256(seed)). The downstream hash chain is identical.
+/// Legacy-derivation address from a raw 32-byte private key. The legacy
+/// derivation was seed -> "private_key" = `hex_lower(SHA256(seed))` ->
+/// `hex_lower(SHA256(private_key))` -> RIPEMD160 -> address, and that
+/// "private_key" intermediate equals `hex_lower(privkey_bytes)` for any
+/// seed-derived key (where privkey_bytes = SHA256(seed)).
 /// Used by `/wallet/migrate-legacy/reveal` to prove that a given EVM
 /// secp private key is the SAME key that controlled the legacy address.
 pub fn derive_legacy_address_from_privkey_bytes(privkey: &[u8; 32]) -> String {
@@ -700,12 +690,6 @@ pub fn derive_legacy_address_from_privkey_bytes(privkey: &[u8; 32]) -> String {
     rip.update(public_key_str.as_bytes());
     let wallet_hash = hex::encode_upper(rip.finalize());
     format!("{ANET_ADDRESS_PREFIX}{}", &wallet_hash[..36])
-}
-
-fn hash_hex(input: &str) -> String {
-    let mut hasher = Sha256::new();
-    hasher.update(input.as_bytes());
-    hex::encode(hasher.finalize())
 }
 
 pub fn is_valid_anet_wallet(address: &str) -> bool {
@@ -792,15 +776,6 @@ pub(crate) fn sign_transfer_for_test(
         signature: hex::encode(signature),
         tx_hash,
     }
-}
-
-pub fn wallet_seed_matches(address: &str, seed: &str) -> bool {
-    let normalized_address = address.trim().to_uppercase();
-    if !is_valid_anet_wallet(&normalized_address) {
-        return false;
-    }
-
-    derive_address_from_seed(seed.trim()) == normalized_address
 }
 
 #[cfg(test)]

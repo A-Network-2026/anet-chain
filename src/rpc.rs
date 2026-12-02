@@ -7,7 +7,7 @@ use std::{
 
 use anyhow::Result;
 use axum::{
-    extract::{Form, Path, Query, State as AxumState},
+    extract::{Path, Query, State as AxumState},
     http::{
         header::{HeaderName, ACCEPT, CACHE_CONTROL, CONTENT_TYPE, COOKIE, SET_COOKIE, USER_AGENT},
         HeaderMap, HeaderValue, Method, StatusCode,
@@ -34,14 +34,15 @@ use crate::{
     token::Anrc20TokenView,
     transaction::{
         verify_signed_action_authorization_for_payload, verify_tpow_proof_submission,
-        wallet_seed_matches, SignedActionAuthorization, SignedTransactionRequest,
-        TPoWProofSubmission, MAX_TPOW_DIFFICULTY_BITS, MIN_TPOW_DIFFICULTY_BITS,
+        SignedActionAuthorization, SignedTransactionRequest, TPoWProofSubmission,
+        MAX_TPOW_DIFFICULTY_BITS, MIN_TPOW_DIFFICULTY_BITS,
     },
 };
 
 const EXPLORER_CSS: &str = include_str!("explorer_assets/explorer.css");
 const EXPLORER_LOGO_PNG: &[u8] = include_bytes!("explorer_assets/logo.png");
 const EXPLORER_JS: &str = include_str!("explorer_assets/explorer.js");
+const EXPLORER_ACCOUNT_URL: &str = "https://a-network.net/portal.html";
 const EXPLORER_AUTH_COOKIE: &str = "anet_explorer_wallet";
 const L1_RESERVE_TREASURY_EVM_ADDRESS: &str = "0x9C7C1058fdc9b710f688ECb7562924D9AE771417";
 
@@ -208,18 +209,6 @@ struct ExplorerSearchQuery {
 #[derive(Debug, Deserialize, Default)]
 struct ExplorerDashboardQuery {
     view: Option<String>,
-}
-
-#[derive(Debug, Deserialize, Default)]
-struct ExplorerLoginQuery {
-    next: Option<String>,
-}
-
-#[derive(Debug, Deserialize, Default)]
-struct ExplorerLoginForm {
-    wallet: String,
-    seed_phrase: String,
-    next: Option<String>,
 }
 
 #[derive(Debug, Deserialize, Default)]
@@ -1919,125 +1908,22 @@ async fn explorer_script() -> impl IntoResponse {
     (headers, EXPLORER_JS).into_response()
 }
 
-async fn explorer_login_page(
-    Query(query): Query<ExplorerLoginQuery>,
-    headers: HeaderMap,
-) -> impl IntoResponse {
-    let next = sanitize_explorer_next_path(query.next.as_deref());
-
-    if explorer_auth_required() && authenticated_wallet_from_headers(&headers).is_some() {
-        return Redirect::to(&next).into_response();
-    }
-
-    Html(render_explorer_login_page(None, &next)).into_response()
+/// The explorer is read-only and has no login of its own any more: A Network accounts sign in once
+/// at the Member Portal (single sign-on for every A Network website). The old form asked for a
+/// wallet seed phrase; the POST route now answers 410 without reading the request body.
+async fn explorer_login_page() -> impl IntoResponse {
+    Redirect::to(EXPLORER_ACCOUNT_URL).into_response()
 }
 
-async fn explorer_login_submit(
-    AxumState(context): AxumState<RpcContext>,
-    Form(form): Form<ExplorerLoginForm>,
-) -> impl IntoResponse {
-    let next = sanitize_explorer_next_path(form.next.as_deref());
-
-    if !explorer_auth_required() {
-        return Redirect::to(&next).into_response();
-    }
-
-    if explorer_auth_secret().is_none() {
-        record_app_activity(
-            &context,
-            "explorer_login_rejected_missing_secret",
-            None,
-            Some("ANET_EXPLORER_AUTH_SECRET_unset"),
-        )
-        .await;
-        let body = render_explorer_login_page(
-            Some("Explorer auth is enabled but ANET_EXPLORER_AUTH_SECRET is not configured."),
-            &next,
-        );
-        return (StatusCode::SERVICE_UNAVAILABLE, Html(body)).into_response();
-    }
-
-    let wallet = form.wallet.trim().to_uppercase();
-    if wallet.is_empty() || form.seed_phrase.trim().is_empty() {
-        record_app_activity(
-            &context,
-            "explorer_login_rejected_missing_credentials",
-            None,
-            Some("wallet_or_seed_missing"),
-        )
-        .await;
-        let body = render_explorer_login_page(Some("Wallet and seed phrase are required."), &next);
-        return (StatusCode::BAD_REQUEST, Html(body)).into_response();
-    }
-
-    if !wallet_seed_matches(&wallet, &form.seed_phrase) {
-        record_app_activity(
-            &context,
-            "explorer_login_rejected_seed_mismatch",
-            Some(&wallet),
-            None,
-        )
-        .await;
-        let body = render_explorer_login_page(
-            Some("Seed phrase does not match the provided ANET wallet."),
-            &next,
-        );
-        return (StatusCode::UNAUTHORIZED, Html(body)).into_response();
-    }
-
-    let eligible = if allow_ineligible_wallet_test_mode() {
-        true
-    } else {
-        match load_web2_account_fast(&wallet).await {
-            Ok(Some(account)) => account.is_eligible,
-            Ok(None) => false,
-            Err(_) => {
-                record_app_activity(
-                    &context,
-                    "explorer_login_rejected_eligibility_lookup_error",
-                    Some(&wallet),
-                    None,
-                )
-                .await;
-                let body = render_explorer_login_page(
-                    Some("Unable to verify wallet eligibility right now. Please retry."),
-                    &next,
-                );
-                return (StatusCode::SERVICE_UNAVAILABLE, Html(body)).into_response();
-            }
-        }
-    };
-
-    if !eligible {
-        record_app_activity(
-            &context,
-            "explorer_login_rejected_ineligible_wallet",
-            Some(&wallet),
-            None,
-        )
-        .await;
-        let body = render_explorer_login_page(
-            Some("This wallet is not eligible yet. Complete at least 1,000 sessions in-app."),
-            &next,
-        );
-        return (StatusCode::FORBIDDEN, Html(body)).into_response();
-    }
-
-    let cookie = build_wallet_session_cookie(&wallet);
-    let mut headers = HeaderMap::new();
-    if let Ok(value) = HeaderValue::from_str(&cookie) {
-        headers.insert(SET_COOKIE, value);
-    }
-
-    record_app_activity(
-        &context,
-        "explorer_login_success",
-        Some(&wallet),
-        Some("session_cookie_issued"),
+async fn explorer_login_submit() -> impl IntoResponse {
+    (
+        StatusCode::GONE,
+        Html(layout(
+            "Explorer Sign-in Retired",
+            "<section class=\"hero compact-hero\"><h1>Sign in with your A Network account</h1><p class=\"hero-sub muted\">The explorer is read-only and never asks for a seed phrase. Sign in once in the <a href=\"https://a-network.net/portal.html\">Member Portal</a> with your A Network account.</p></section>",
+        )),
     )
-    .await;
-
-    (headers, Redirect::to(&next)).into_response()
+        .into_response()
 }
 
 async fn explorer_logout(
@@ -2056,11 +1942,7 @@ async fn explorer_logout(
             "anet_explorer_wallet=; Path=/; Max-Age=0; HttpOnly; Secure; SameSite=Lax",
         ),
     );
-    (
-        response_headers,
-        Redirect::to("/explorer/login?next=%2Fexplorer"),
-    )
-        .into_response()
+    (response_headers, Redirect::to("/explorer")).into_response()
 }
 
 async fn robots_txt() -> impl IntoResponse {
@@ -8814,54 +8696,37 @@ fn cache_control_header(value: &'static str) -> HeaderMap {
 }
 
 fn layout(title: &str, body: &str) -> String {
+    // Same app bar, Account button and footer as https://a-network.net, so the explorer looks and
+    // signs in like every other A Network site (one A Network account, managed in the Member Portal).
     format!(
         "<!DOCTYPE html>
 <html lang=\"en\">
 <head>
     <meta charset=\"utf-8\" />
-    <meta name=\"viewport\" content=\"width=device-width, initial-scale=1\" />
+    <meta name=\"viewport\" content=\"width=device-width, initial-scale=1, viewport-fit=cover\" />
     <title>{title}</title>
     <meta name=\"theme-color\" content=\"#ffffff\" />
     <link rel=\"icon\" type=\"image/png\" href=\"/explorer/assets/logo.png\" />
-    <link rel=\"preconnect\" href=\"https://fonts.googleapis.com\" />
-    <link rel=\"preconnect\" href=\"https://fonts.gstatic.com\" crossorigin />
-    <link href=\"https://fonts.googleapis.com/css2?family=Roboto:wght@400;500;700&family=Roboto+Mono:wght@400;500&display=swap\" rel=\"stylesheet\" />
     <link rel=\"stylesheet\" href=\"/explorer/assets/explorer.css\" />
 </head>
 <body>
-    <div class=\"bg-orb\"></div>
-    <div class=\"bg-orb-two\"></div>
-    <div class=\"bg-grid\"></div>
+    <header class=\"site-appbar\">
+        <div class=\"site-appbar-in\">
+            <a class=\"site-brand\" href=\"https://a-network.net/\"><img src=\"/explorer/assets/logo.png\" alt=\"\" width=\"28\" height=\"28\" /><span>A Network</span></a>
+            <nav class=\"site-nav\" aria-label=\"A Network apps\">
+                <a href=\"https://a-network.net/dex.html\">DEX</a>
+                <a href=\"https://a-network.net/identity/\">NFT Identity</a>
+                <a href=\"https://a-network.net/domains.html\">Names</a>
+                <a href=\"/explorer\" aria-current=\"page\">Explorer</a>
+            </nav>
+            <a class=\"site-round\" href=\"{account_url}\" aria-label=\"Account\"><svg viewBox=\"0 0 24 24\" width=\"20\" height=\"20\" fill=\"none\" stroke=\"currentColor\" stroke-width=\"2\" stroke-linecap=\"round\" stroke-linejoin=\"round\" aria-hidden=\"true\"><circle cx=\"12\" cy=\"8.2\" r=\"3.7\"/><path d=\"M4.8 20c.9-3.7 3.7-5.8 7.2-5.8s6.3 2.1 7.2 5.8\"/></svg></a>
+        </div>
+    </header>
     <div class=\"viewport\">
-        <aside class=\"sidebar\">
-            <div class=\"brand-stack\">
-                <img class=\"brand-mark\" src=\"/explorer/assets/logo.png\" alt=\"A Network\" width=\"54\" height=\"54\" />
-                <div class=\"brand-copy\">
-                    <strong>A-Network</strong>
-                    <span>Ant colony explorer</span>
-                </div>
-            </div>
-            <div class=\"sidebar-section\">
-                <p class=\"sidebar-label\">Navigation</p>
-                <div class=\"sidebar-nav\">
-                    <a class=\"sidebar-link {dashboard_sidebar_class}\" href=\"/explorer\"><span>Colony Overview</span><span>Live</span></a>
-                    <a class=\"sidebar-link {blocks_sidebar_class}\" href=\"/explorer/blocks\"><span>Ant Ledger</span><span>Chain</span></a>
-                    <a class=\"sidebar-link {api_sidebar_class}\" href=\"/explorer/api\"><span>Ledger API</span><span>Portal</span></a>
-                    <a class=\"sidebar-link {health_sidebar_class}\" href=\"/explorer/health\"><span>Colony Health</span><span>Monitor</span></a>
-                </div>
-            </div>
-            <div class=\"sidebar-section\">
-                <p class=\"sidebar-label\">Overview</p>
-                <div class=\"sidebar-note\">
-                    <strong>ANTS Mainnet</strong>
-                    This explorer tracks the ANTS Mainnet Ant Ledger in real time, including worker balances, block formation, validator readiness, and ANT-denominated transaction fees.
-                </div>
-            </div>
-        </aside>
         <main class=\"shell\">
-            <nav class=\"nav\">
+            <nav class=\"nav\" aria-label=\"Explorer\">
                 <a class=\"{dashboard_nav_class}\" href=\"/explorer\">Overview</a>
-                <a class=\"{blocks_nav_class}\" href=\"/explorer/blocks\">Ant Ledger</a>
+                <a class=\"{blocks_nav_class}\" href=\"/explorer/blocks\">Blocks</a>
                 <a class=\"{api_nav_class}\" href=\"/explorer/api\">API</a>
                 <a class=\"{health_nav_class}\" href=\"/explorer/health\">Health</a>
                 <a href=\"/explorer/search?q=1\">Search</a>
@@ -8869,14 +8734,22 @@ fn layout(title: &str, body: &str) -> String {
             {body}
         </main>
     </div>
+    <footer class=\"site-footer\">
+        <nav aria-label=\"More from A Network\">
+            <a href=\"https://a-network.net/\">Home</a>
+            <a href=\"https://a-network.net/scan.html\">AnetScan</a>
+            <a href=\"https://a-network.net/whitepaper.html\">Whitepaper</a>
+            <a href=\"https://a-network.net/support.html\">Support</a>
+            <a href=\"https://a-network.net/privacy.html\">Privacy Policy</a>
+            <a href=\"https://a-network.net/terms.html\">Terms of Service</a>
+        </nav>
+        <p>&copy; 2026 A Network. The explorer is read-only and never asks for a seed phrase or private key.</p>
+    </footer>
 </body>
 </html>",
         title = title,
         body = body,
-        dashboard_sidebar_class = nav_class(title == "Explorer Dashboard"),
-        blocks_sidebar_class = nav_class(title == "Explorer Blocks" || title.starts_with("Block #")),
-        api_sidebar_class = nav_class(title == "Explorer API"),
-        health_sidebar_class = nav_class(title == "Explorer Health"),
+        account_url = EXPLORER_ACCOUNT_URL,
         dashboard_nav_class = nav_class(title == "Explorer Dashboard"),
         blocks_nav_class = nav_class(title == "Explorer Blocks" || title.starts_with("Block #")),
         api_nav_class = nav_class(title == "Explorer API"),
@@ -9022,28 +8895,11 @@ fn explorer_auth_required() -> bool {
         .unwrap_or(false)
 }
 
-fn allow_ineligible_wallet_test_mode() -> bool {
-    std::env::var("ANET_ALLOW_INELIGIBLE_WALLET_TEST")
-        .map(|value| {
-            let normalized = value.trim().to_ascii_lowercase();
-            normalized == "1" || normalized == "true" || normalized == "yes" || normalized == "on"
-        })
-        .unwrap_or(false)
-}
-
 fn explorer_auth_secret() -> Option<String> {
     std::env::var("ANET_EXPLORER_AUTH_SECRET")
         .ok()
         .map(|value| value.trim().to_owned())
         .filter(|value| !value.is_empty())
-}
-
-fn explorer_wallet_session_ttl_seconds() -> u64 {
-    std::env::var("ANET_EXPLORER_AUTH_TTL_SECONDS")
-        .ok()
-        .and_then(|value| value.trim().parse::<u64>().ok())
-        .filter(|value| *value > 0)
-        .unwrap_or(43_200)
 }
 
 fn unix_now_seconds() -> u64 {
@@ -9058,19 +8914,6 @@ fn sign_wallet_session(wallet: &str, expires_at: u64, secret: &str) -> String {
     let mut hasher = Sha256::new();
     hasher.update(payload.as_bytes());
     hex::encode(hasher.finalize())
-}
-
-fn build_wallet_session_cookie(wallet: &str) -> String {
-    let secret = explorer_auth_secret().unwrap_or_default();
-    let expires_at = unix_now_seconds().saturating_add(explorer_wallet_session_ttl_seconds());
-    let signature = sign_wallet_session(wallet, expires_at, &secret);
-    let value = format!("{wallet}.{expires_at}.{signature}");
-    format!(
-        "{cookie_name}={value}; Path=/; Max-Age={max_age}; HttpOnly; Secure; SameSite=Lax",
-        cookie_name = EXPLORER_AUTH_COOKIE,
-        value = value,
-        max_age = explorer_wallet_session_ttl_seconds(),
-    )
 }
 
 fn extract_cookie_value(headers: &HeaderMap, name: &str) -> Option<String> {
@@ -9113,52 +8956,6 @@ fn authenticated_wallet_from_headers(headers: &HeaderMap) -> Option<String> {
     }
 
     Some(wallet)
-}
-
-fn sanitize_explorer_next_path(next: Option<&str>) -> String {
-    let next = next.unwrap_or("/explorer").trim();
-    if next.starts_with("/explorer") {
-        next.to_owned()
-    } else {
-        "/explorer".to_owned()
-    }
-}
-
-fn render_explorer_login_page(error: Option<&str>, next: &str) -> String {
-    let error_html = error
-        .map(|message| {
-            format!(
-                "<div class=\"tx-result error\" style=\"margin-top:0;\">{}</div>",
-                escape_html(message)
-            )
-        })
-        .unwrap_or_default();
-
-    let body = format!(
-        r#"
-<section class="hero compact-hero">
-    <p class="eyebrow">Wallet Access</p>
-    <h1>Explorer Is Read-Only</h1>
-    <p class="hero-sub muted">Wallet actions are now handled inside the authenticated A Network mobile app. Public explorer remains read-only for blocks, validators, and settlement visibility.</p>
-</section>
-<section class="card section-surface">
-    {error_html}
-    <div class="details details-strong">
-        <div><span>Wallet Actions</span><strong>App Only</strong></div>
-        <div><span>Explorer Mode</span><strong>Read-Only</strong></div>
-        <div><span>Unlock Rule</span><strong>1,000 sessions for protected actions</strong></div>
-    </div>
-    <div style="margin-top:14px;display:flex;gap:10px;flex-wrap:wrap;">
-        <a class="action-ghost" href="anetwork://invite?action=connect">Open Wallet App</a>
-        <a class="action-ghost" href="{next}">Back To Explorer</a>
-    </div>
-</section>
-"#,
-        error_html = error_html,
-        next = escape_html(next),
-    );
-
-    layout("Explorer Wallet Login", &body)
 }
 
 fn explorer_room_bot_guard_enabled() -> bool {
@@ -9571,5 +9368,30 @@ mod account_activity_tests {
 
         let (_desc, direction_as_receiver, _, _) = describe_chain_event(&e, "ANETRECEIVER");
         assert_eq!(direction_as_receiver, "incoming");
+    }
+}
+
+#[cfg(test)]
+mod explorer_sign_in_tests {
+    use super::{explorer_login_page, explorer_login_submit, layout, EXPLORER_ACCOUNT_URL};
+    use axum::{http::header::LOCATION, http::StatusCode, response::IntoResponse};
+
+    #[tokio::test]
+    async fn seed_phrase_login_is_retired() {
+        let page = explorer_login_page().await.into_response();
+        assert!(page.status().is_redirection());
+        assert_eq!(page.headers()[LOCATION], EXPLORER_ACCOUNT_URL);
+
+        let submit = explorer_login_submit().await.into_response();
+        assert_eq!(submit.status(), StatusCode::GONE);
+    }
+
+    #[test]
+    fn layout_uses_the_shared_account_shell() {
+        let html = layout("Explorer Dashboard", "<p>body</p>");
+        assert!(html.contains("class=\"site-round\" href=\"https://a-network.net/portal.html\""));
+        assert!(html.contains("<a class=\"active\" href=\"/explorer\">Overview</a>"));
+        assert!(!html.contains("seed_phrase"));
+        assert!(!html.contains("fonts.googleapis.com"));
     }
 }
