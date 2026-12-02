@@ -9393,5 +9393,6 @@ mod explorer_sign_in_tests {
         assert!(html.contains("<a class=\"active\" href=\"/explorer\">Overview</a>"));
         assert!(!html.contains("seed_phrase"));
         assert!(!html.contains("fonts.googleapis.com"));
+        assert!(!super::EXPLORER_JS.contains("seed"));
     }
 }
