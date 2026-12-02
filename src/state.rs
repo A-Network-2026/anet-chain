@@ -20,6 +20,8 @@ use crate::{
     },
     domain::{self, DomainRegistry, DomainView},
     events::ChainEvent,
+    fee,
+    nft_identity::{self, IdentityRegistry},
     session_commit::{SessionInclusionProof, SessionTree},
     token::{Anrc20Token, Anrc20TokenView},
     transaction::{
@@ -409,6 +411,13 @@ pub struct NodeState {
     /// Sealed `AntDomain` events per name, as (block index, event index).
     domain_index: HashMap<String, Vec<(usize, usize)>>,
     pub sealed_action_nonces: SealedActionNonces,
+    /// Native NFT Identity records, including claims queued but not yet sealed.
+    pub nft_identities: IdentityRegistry,
+    /// Claims the producer refused, by identity id, with the reason.
+    pub nft_identity_rejections: HashMap<String, String>,
+    /// Network fee debited for the action currently executing (payer, ANTS).
+    /// The swap-out vesting check adds it back: fees stay inside L1.
+    fee_in_flight: Option<(String, u64)>,
 }
 
 /// One sealed or pending operation on a `.ant` name.
@@ -505,7 +514,7 @@ impl NodeState {
         db::ensure_chain_initialized(chain_db.as_ref(), &genesis.chain_id, genesis.genesis_time)
             .await?;
         let blocks = db::load_chain_blocks(chain_db.as_ref()).await?;
-        validate_block_sequence(&blocks)?;
+        validate_block_sequence(&blocks, &genesis.chain_id)?;
         replay_blocks(&mut accounts, &blocks)?;
         // Replay can restore newer session snapshots, so validator selection
         // must run after replay rather than against the genesis-only accounts.
@@ -534,6 +543,7 @@ impl NodeState {
         let (domains, domain_settled, domain_index) =
             rebuild_domains_from_blocks(&blocks, &genesis.chain_id)?;
         let sealed_action_nonces = SealedActionNonces::from_blocks(&blocks);
+        let nft_identities = rebuild_nft_identities_from_blocks(&blocks, &genesis.chain_id)?;
 
         // Load the completed (revealed) migration map so credits to an
         // already-migrated legacy address are forwarded to its signable secp
@@ -596,6 +606,9 @@ impl NodeState {
             domain_settled,
             domain_index,
             sealed_action_nonces,
+            nft_identities,
+            nft_identity_rejections: HashMap::new(),
+            fee_in_flight: None,
         })
     }
 
@@ -1380,6 +1393,12 @@ impl NodeState {
 
     pub fn queue_transaction(&mut self, transaction: Transaction) -> Result<String> {
         transaction.validate_signed_for_chain(&self.chain_id)?;
+        if self.amendment_active() && transaction.fee_ants != fee::FIXED_NETWORK_FEE_ANTS {
+            return Err(anyhow!(
+                "the network fee is exactly 25,000 ANTS (0.00025 ANET): sign the transfer with fee_ants = {}",
+                fee::FIXED_NETWORK_FEE_ANTS
+            ));
+        }
 
         if self.mempool.len() >= MAX_MEMPOOL_TRANSACTIONS {
             return Err(anyhow!("mempool is full"));
@@ -1513,6 +1532,114 @@ impl NodeState {
             || self.pending_activated_supply_ants > 0
             || self.pending_state_commit
             || !self.pending_mining_proofs.is_empty()
+    }
+
+    /// Height of the block that will seal anything accepted now: the mempool
+    /// and pending events are always sealed together in the next block.
+    pub fn next_block_height(&self) -> u64 {
+        self.blocks
+            .last()
+            .map_or(0, |block| block.block_height.saturating_add(1))
+    }
+
+    /// Whether the v4.9 amendment (fixed fee, NFT Identity) governs the next block.
+    pub fn amendment_active(&self) -> bool {
+        fee::is_active(&self.chain_id, self.next_block_height())
+    }
+
+    /// Run a signed action that pays the fixed network fee. The fee is debited
+    /// from the signer before `op` runs and restored if `op` fails, so rejected
+    /// actions pay nothing; on success it is sealed as a `NetworkFee` event and
+    /// distributed with the block's fees. Below the amendment height this only
+    /// checks that the payload does not declare a fee.
+    pub fn with_network_fee<T>(
+        &mut self,
+        payer: &str,
+        route: &str,
+        auth: &SignedActionAuthorization,
+        op: impl FnOnce(&mut Self) -> Result<T>,
+    ) -> Result<T> {
+        let active = self.amendment_active();
+        fee::check_payload(route, &auth.payload, active)?;
+        if !active || !fee::is_fee_route(route) {
+            return op(self);
+        }
+        let payer = payer.trim().to_uppercase();
+        let before = self.accounts.get(&payer).cloned().ok_or_else(|| {
+            anyhow!("insufficient ANET for the 0.00025 ANET (25,000 ANTS) network fee")
+        })?;
+        let spendable = before
+            .ants_balance
+            .saturating_sub(self.mempool_debits(&payer)?);
+        if spendable < fee::FIXED_NETWORK_FEE_ANTS {
+            return Err(anyhow!(
+                "insufficient ANET for the 0.00025 ANET (25,000 ANTS) network fee"
+            ));
+        }
+        let mut charged = before.clone();
+        debit_anet(&mut charged, fee::FIXED_NETWORK_FEE_ANTS)?;
+        self.accounts.insert(payer.clone(), charged);
+        self.fee_in_flight = Some((payer.clone(), fee::FIXED_NETWORK_FEE_ANTS));
+        let result = op(self);
+        self.fee_in_flight = None;
+        match result {
+            Ok(value) => {
+                self.emit_event(fee::event(&payer, route, auth));
+                self.pending_state_commit = true;
+                Ok(value)
+            }
+            Err(error) => {
+                self.accounts.insert(payer, before);
+                Err(error)
+            }
+        }
+    }
+
+    /// Seal NFT Identity claims the backend queued after a verified payment.
+    /// Each claim is checked here exactly as followers will re-check it; a
+    /// claim that fails is recorded as rejected so the backend can resolve it.
+    pub fn queue_nft_identity_claims(
+        &mut self,
+        claims: Vec<(String, std::result::Result<SignedActionAuthorization, String>)>,
+    ) -> usize {
+        if !self.amendment_active() {
+            return 0;
+        }
+        let mut queued = 0;
+        for (identity_id, claim) in claims {
+            if self.nft_identities.by_id(&identity_id).is_some() {
+                continue;
+            }
+            let prepared = claim
+                .map_err(|reason| anyhow!(reason))
+                .and_then(|claim| self.nft_identities.prepare(&claim, &self.chain_id))
+                .and_then(|event| {
+                    if event.attributes.get("identity_id") == Some(&identity_id) {
+                        Ok(event)
+                    } else {
+                        Err(anyhow!("queued identity id does not match the signed claim"))
+                    }
+                });
+            match prepared {
+                Ok(event) => {
+                    self.nft_identities.insert(&event, None, None);
+                    self.emit_event(event);
+                    self.nft_identity_rejections.remove(&identity_id);
+                    queued += 1;
+                }
+                Err(error) => {
+                    self.nft_identity_rejections
+                        .insert(identity_id, error.to_string());
+                }
+            }
+        }
+        if queued > 0 {
+            self.pending_state_commit = true;
+            if self.pending_block_event.is_none() {
+                self.pending_block_event = Some("Identity: NFT Identity issued".to_owned());
+            }
+        }
+        queued
     }
 
     pub fn dex_pool_list(&self) -> Vec<DexPoolView> {
@@ -1729,7 +1856,13 @@ impl NodeState {
             return Err(anyhow!("burn amount must be greater than zero"));
         }
 
-        let fee_ants = crate::transaction::MIN_FEE_ANTS;
+        // From the v4.9 amendment the bridge pays the fixed network fee through
+        // `with_network_fee` instead of this legacy validator fee.
+        let fee_ants = if self.amendment_active() {
+            0
+        } else {
+            crate::transaction::MIN_FEE_ANTS
+        };
         let total_debit = amount_ants
             .checked_add(fee_ants)
             .ok_or_else(|| anyhow!("burn amount + validator fee overflowed u64"))?;
@@ -1768,11 +1901,15 @@ impl NodeState {
             fee_ants,
         )?;
 
-        self.pending_block_event = Some(format!(
-            "Bridge: Burn {amount_ants} ants from {normalized} for BSC release \
-             (+{fee_ants} ANTS validator fee, split across {} validators)",
-            validators.len()
-        ));
+        self.pending_block_event = Some(if fee_ants > 0 {
+            format!(
+                "Bridge: Burn {amount_ants} ants from {normalized} for BSC release \
+                 (+{fee_ants} ANTS validator fee, split across {} validators)",
+                validators.len()
+            )
+        } else {
+            format!("Bridge: Burn {amount_ants} ants from {normalized} for BSC release")
+        });
         // Sealed so followers can account for every unit of native ANET that
         // leaves L1 (the fee is paid to validators, not destroyed).
         self.emit_event(
@@ -2939,6 +3076,11 @@ impl NodeState {
         if account.total_activated_ants == 0 {
             return Ok(()); // bridge-only wallet: nothing mined, nothing vests
         }
+        let fee_in_flight = match &self.fee_in_flight {
+            Some((payer, fee)) if payer == address => *fee,
+            _ => 0,
+        };
+        let balance = account.ants_balance.saturating_add(fee_in_flight);
         let now_ms = Utc::now().timestamp_millis();
         let anchor_ms = self.activation_anchors.get(address).copied();
         let unvested = crate::activation::unvested_activated_ants(
@@ -2946,8 +3088,8 @@ impl NodeState {
             anchor_ms,
             now_ms,
         )
-        .min(account.ants_balance);
-        let balance_after = account.ants_balance.saturating_sub(debit_ants);
+        .min(balance);
+        let balance_after = balance.saturating_sub(debit_ants);
         if balance_after < unvested {
             let locked_over = unvested.saturating_sub(balance_after);
             let vested_bps = match anchor_ms {
@@ -3113,6 +3255,7 @@ impl NodeState {
             .collect();
         block.state_root = bitcoin_merkle_root_for_serializable(&block.account_state_changes)?;
         block.validate_structure()?;
+        validate_amendment_rules(&self.chain_id, &block)?;
         block.hash = block.compute_hash()?;
 
         if !block.validate_hash()? {
@@ -3132,6 +3275,11 @@ impl NodeState {
         self.blocks.push(block.clone());
         let block_index = self.blocks.len() - 1;
         for (event_index, event) in block.events.iter().enumerate() {
+            if event.event_type == nft_identity::EVENT_TYPE {
+                self.nft_identities
+                    .insert(event, Some(block.block_height), Some(&block.hash));
+                continue;
+            }
             if event.event_type != domain::EVENT_TYPE {
                 continue;
             }
@@ -3940,7 +4088,7 @@ fn empty_account_state(address: String) -> AccountState {
     }
 }
 
-fn validate_block_sequence(blocks: &[Block]) -> Result<()> {
+pub(crate) fn validate_block_sequence(blocks: &[Block], chain_id: &str) -> Result<()> {
     let mut previous_hash = "GENESIS".to_owned();
     let mut previous_epoch_end = None;
     let mut label_mismatch_count = 0_usize;
@@ -3956,6 +4104,7 @@ fn validate_block_sequence(blocks: &[Block]) -> Result<()> {
             ));
         }
         validate_block_commitment_roots(block)?;
+        validate_amendment_rules(chain_id, block)?;
         // The cryptographic chain (each block's hash bound to the previous
         // block's hash via `previous_hash`) is the authoritative integrity
         // check. The `block_height` field is just a label; in early production
@@ -4005,6 +4154,41 @@ fn validate_block_sequence(blocks: &[Block]) -> Result<()> {
     }
 
     Ok(())
+}
+
+/// v4.9 amendment rules every node enforces on every block: the fixed network
+/// fee, and native NFT Identity records only from the amendment height.
+pub(crate) fn validate_amendment_rules(chain_id: &str, block: &Block) -> Result<()> {
+    fee::check_block(chain_id, block)?;
+    if !fee::is_active(chain_id, block.block_height)
+        && block
+            .events
+            .iter()
+            .any(|event| event.event_type == nft_identity::EVENT_TYPE)
+    {
+        return Err(anyhow!(
+            "block {} seals an NFT Identity before the amendment height",
+            block.block_height
+        ));
+    }
+    Ok(())
+}
+
+fn rebuild_nft_identities_from_blocks(blocks: &[Block], chain_id: &str) -> Result<IdentityRegistry> {
+    let mut registry = IdentityRegistry::default();
+    for block in blocks {
+        for event in &block.events {
+            if event.event_type != nft_identity::EVENT_TYPE {
+                continue;
+            }
+            registry
+                .apply_sealed(event, chain_id, Some(block.block_height), Some(&block.hash))
+                .with_context(|| {
+                    format!("block {} has an invalid NFT Identity record", block.block_height)
+                })?;
+        }
+    }
+    Ok(registry)
 }
 
 pub(crate) fn validate_block_commitment_roots(block: &Block) -> Result<()> {
@@ -4391,7 +4575,9 @@ fn execute_bridge_burn(
     // Distribute the validator fee. If there are no validators (genesis
     // race or post-clawback empty set), the fee goes to the system fee
     // reserve so it isn't lost.
-    if validators.is_empty() {
+    if fee_ants == 0 {
+        // v4.9: the network fee is charged and distributed separately.
+    } else if validators.is_empty() {
         let reserve = next_accounts
             .entry(SYSTEM_FEE_RESERVE_ADDRESS.to_owned())
             .or_insert_with(|| empty_account_state(SYSTEM_FEE_RESERVE_ADDRESS.to_owned()));
@@ -5192,7 +5378,7 @@ mod tests {
         .expect("block hash can commit mismatched roots before replay validation");
 
         assert!(block.validate_hash().expect("hash validation"));
-        let error = validate_block_sequence(&[block])
+        let error = validate_block_sequence(&[block], "anet-test-chain")
             .expect_err("v4 replay must verify roots against committed payloads");
 
         assert!(error.to_string().contains("invalid state_root"));
@@ -5240,7 +5426,7 @@ mod tests {
 
         assert_eq!(block.hash_version, 4);
         assert!(block.validate_hash().expect("hash validation"));
-        validate_block_sequence(&[block])
+        validate_block_sequence(&[block], "anet-test-chain")
             .expect("legacy v4 blocks with empty roots must replay successfully");
     }
 

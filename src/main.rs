@@ -7,8 +7,10 @@ mod db;
 mod dex;
 mod domain;
 mod events;
+mod fee;
 mod follower;
 mod ledger;
+mod nft_identity;
 mod oracle;
 mod rpc;
 mod session_commit;
@@ -263,6 +265,9 @@ async fn main() -> Result<()> {
                     let mut interval = time::interval(Duration::from_secs(sync_interval_seconds));
                     interval.tick().await;
                     let mut last_session_commit: Option<std::time::Instant> = None;
+                    // Pages through the NFT Identity queue so rows the backend has not
+                    // yet marked done can never starve later claims.
+                    let mut nft_claim_cursor: i64 = 0;
                     loop {
                         interval.tick().await;
                         let bootstrap = parse_bootstrap_validators();
@@ -302,6 +307,34 @@ async fn main() -> Result<()> {
                                     state.seed_bootstrap_validators(&bootstrap);
                                 }
                                 tracing::warn!(?error, "failed to load PostgreSQL sync data");
+                            }
+                        }
+
+                        // NFT Identity claims queued by the backend after a
+                        // verified payment (v4.9). Non-fatal: a failure only
+                        // delays issuance to the next sync.
+                        if sync_state.read().await.amendment_active() {
+                            match load_nft_identity_claims(nft_claim_cursor).await {
+                                Ok(rows) => {
+                                    nft_claim_cursor = match rows.last() {
+                                        Some(last) if rows.len() >= 200 => last.id,
+                                        _ => 0,
+                                    };
+                                    let claims: Vec<_> = rows
+                                        .into_iter()
+                                        .map(|row| (row.identity_id, row.claim))
+                                        .collect();
+                                    if !claims.is_empty() {
+                                        let queued =
+                                            sync_state.write().await.queue_nft_identity_claims(claims);
+                                        if queued > 0 {
+                                            tracing::info!(queued, "queued NFT Identity records for sealing");
+                                        }
+                                    }
+                                }
+                                Err(error) => {
+                                    tracing::warn!(?error, "failed to load queued NFT Identity claims");
+                                }
                             }
                         }
 
@@ -505,6 +538,11 @@ async fn load_postgres_sync_data() -> Result<(Vec<activation::GenesisAccount>, V
 async fn load_session_progress_data() -> Result<Vec<(String, u64)>> {
     let client = db::connect_fresh().await?;
     db::load_all_session_progress(&client).await
+}
+
+async fn load_nft_identity_claims(after_id: i64) -> Result<Vec<db::NftIdentityClaimRow>> {
+    let client = db::connect_fresh().await?;
+    db::load_ready_nft_identity_claims(&client, after_id).await
 }
 
 fn sync_interval_seconds() -> Result<Option<u64>> {

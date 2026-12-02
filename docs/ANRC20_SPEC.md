@@ -8,7 +8,7 @@ ANRC-20 is a fixed-function token module built into the Layer 1 node. It is **no
 
 - ANRC-20 balances are recorded separately from native ANET (`ants_balance`). No ANRC-20 operation can create, destroy or move native ANET, and creating a token does not change native supply.
 - The symbols `ANET` and `WANET` are reserved. `WANET` is the internal 1:1 wrapper used by the native DEX. It changes only through wrap/unwrap, which followers account for as part of native supply.
-- ANRC-20 operations charge no fee.
+- Until the v4.9 amendment height ANRC-20 operations charged no fee; from that height create, mint and transfer each pay the fixed 25,000 ANTS network fee in native ANET (`docs/AMENDMENT_v4.9_NETWORK_FEE_AND_NFT_IDENTITY.md`).
 
 ## 2. Token identity
 

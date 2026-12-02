@@ -67,7 +67,7 @@ Lower-level helpers: `canonicalJson`, `signAction`, `signTransfer`, `verifyActio
 ## 5. Wallet integration
 
 1. Generate or import a 32-byte secp256k1 key, store it encrypted, and derive the address as in §2.
-2. **Native transfers:** read `next_nonce` from `/accounts/{address}/activity`, sign with `signTransfer`, then `POST /transactions`. Nonces are strictly sequential per sender. The minimum fee is 1,000 ANTS.
+2. **Native transfers:** read `next_nonce` from `/accounts/{address}/activity`, sign with `signTransfer`, then `POST /transactions`. Nonces are strictly sequential per sender. Before the v4.9 amendment height the minimum fee is 1,000 ANTS; from it the fee is exactly 25,000 ANTS (0.00025 ANET). Read `GET /network/fee` and show the fee before signing; signed actions on fee routes add `"network_fee_ants": 25000` to their payload once `active` is true (`docs/AMENDMENT_v4.9_NETWORK_FEE_AND_NFT_IDENTITY.md`). The SDK does both automatically.
 3. **Token actions:** `signAction` uses a millisecond nonce that must increase per wallet and action. Do not reuse an `auth` object.
 4. Show the eligibility rules to users. Spending mined ANET, receiving P2P ANET and creating tokens require ≥ 1,000 completed sessions. Moving mined ANET out of Layer 1 follows the vesting schedule.
 5. **Sending to a `.ant` name:** resolve it with `GET /domains/name/{name}` (or `client.resolveDomain`), show the name, the resolved address, amount, network and fee, and ask the user to confirm. Sign the transfer to the **address**, never to the name, and re-resolve just before signing; if the address changed since the user confirmed, stop and ask again. A signed transfer cannot be redirected by a later resolver change.

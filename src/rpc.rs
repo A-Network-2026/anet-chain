@@ -885,6 +885,8 @@ struct NetworkConsensusResponse {
     block: ConsensusBlockRules,
     verification: ConsensusVerification,
     ant_domains: serde_json::Value,
+    network_fee: serde_json::Value,
+    nft_identity: serde_json::Value,
 }
 
 #[derive(Debug, Serialize)]
@@ -971,6 +973,9 @@ pub async fn run_server(state: SharedState, bind_addr: SocketAddr) -> Result<()>
         )
         .route("/transactions", post(post_transaction))
         .route("/transaction", post(post_transaction))
+        .route("/network/fee", get(get_network_fee))
+        .route("/identity/nft/id/:identity_id", get(get_nft_identity_by_id))
+        .route("/identity/nft/owner/:wallet", get(get_nft_identity_by_owner))
         .route("/dex/pools", get(get_dex_pools))
         .route("/dex/pools/:symbol", get(get_dex_pool))
         .route("/dex/pools/:symbol/audit", get(get_dex_pool_audit))
@@ -1273,6 +1278,8 @@ async fn get_network_capabilities(AxumState(context): AxumState<RpcContext>) -> 
             "native_dex",
             "liquidity_withdrawal",
             "external_bridge_commitments",
+            "fixed_network_fee",
+            "nft_identity_records",
         ],
         tpow: TpowCapabilityResponse {
             status: "active_for_validator_proof_inclusion",
@@ -1325,7 +1332,7 @@ async fn get_network_consensus(AxumState(context): AxumState<RpcContext>) -> imp
     use crate::activation;
 
     Json(NetworkConsensusResponse {
-        chain_id,
+        chain_id: chain_id.clone(),
         profile: "bitcoin_inspired_fixed_function_l1",
         rules_are_ungovernable: true,
         issuance: ConsensusIssuanceRules {
@@ -1414,8 +1421,90 @@ async fn get_network_consensus(AxumState(context): AxumState<RpcContext>) -> imp
             "escrow_account": domain::ESCROW_ADDRESS,
             "deadline_clock": "producer_sealed_event_timestamp_ms",
             "signed_actions": domain::OPERATIONS.iter().map(|(_, action)| *action).collect::<Vec<_>>(),
+            "network_fee": "fixed network fee per signed operation from the v4.9 amendment height (see network_fee)",
+        }),
+        network_fee: network_fee_rules(&chain_id),
+        nft_identity: serde_json::json!({
+            "event_type": crate::nft_identity::EVENT_TYPE,
+            "standard": crate::nft_identity::STANDARD,
+            "claim_action": crate::nft_identity::CLAIM_ACTION,
+            "identity_id": "ANID- + first 20 uppercase hex of sha256(\"anet-nft-identity-v1|\" + OWNER)",
+            "transferable": false,
+            "per_wallet": 1,
+            "issuance": "owner-signed claim sealed by the producer after the backend verifies the one-time service payment",
+            "native_anet_moved": 0,
+            "network_fee_ants": 0,
+            "activation_height": crate::fee::amendment_height(&chain_id),
         }),
     })
+}
+
+fn network_fee_rules(chain_id: &str) -> serde_json::Value {
+    serde_json::json!({
+        "fixed_fee_ants": crate::fee::FIXED_NETWORK_FEE_ANTS,
+        "fixed_fee_anet": state::format_anet_fixed(crate::fee::FIXED_NETWORK_FEE_ANTS),
+        "activation_height": crate::fee::amendment_height(chain_id),
+        "payload_key": crate::fee::PAYLOAD_KEY,
+        "fee_routes": crate::fee::FEE_ROUTES,
+        "transfers": "signed fee_ants must equal fixed_fee_ants",
+        "sealed_as": crate::fee::EVENT_TYPE,
+        "distribution": "counted in total_fees_ants; split equally over block.miners, remainder to the fee reserve",
+        "legacy_min_fee_ants": crate::transaction::MIN_FEE_ANTS,
+        "exempt": [
+            "mining_sessions_and_session_activation",
+            "authentication_and_wallet_connection",
+            "read_only_requests",
+            "nft_identity_issuance_and_badges",
+            "system_protocol_events",
+            "rejected_or_failed_actions"
+        ],
+    })
+}
+
+async fn get_network_fee(AxumState(context): AxumState<RpcContext>) -> impl IntoResponse {
+    let state = context.state.read().await;
+    let mut rules = network_fee_rules(&state.chain_id);
+    if let Some(object) = rules.as_object_mut() {
+        object.insert("chain_id".to_owned(), serde_json::json!(state.chain_id));
+        object.insert(
+            "next_block_height".to_owned(),
+            serde_json::json!(state.next_block_height()),
+        );
+        object.insert("active".to_owned(), serde_json::json!(state.amendment_active()));
+    }
+    Json(rules)
+}
+
+fn nft_identity_response(state: &state::NodeState, identity_id: &str) -> ApiResult<Json<serde_json::Value>> {
+    if let Some(record) = state.nft_identities.by_id(identity_id) {
+        return Ok(Json(record.view()));
+    }
+    if let Some(reason) = state.nft_identity_rejections.get(identity_id) {
+        return Ok(Json(serde_json::json!({
+            "identity_id": identity_id,
+            "status": "rejected",
+            "reason": reason,
+        })));
+    }
+    Err(not_found(format!("NFT Identity {identity_id} not found")))
+}
+
+async fn get_nft_identity_by_id(
+    Path(identity_id): Path<String>,
+    AxumState(context): AxumState<RpcContext>,
+) -> ApiResult<Json<serde_json::Value>> {
+    let identity_id = identity_id.trim().to_uppercase();
+    let state = context.state.read().await;
+    nft_identity_response(&state, &identity_id)
+}
+
+async fn get_nft_identity_by_owner(
+    Path(wallet): Path<String>,
+    AxumState(context): AxumState<RpcContext>,
+) -> ApiResult<Json<serde_json::Value>> {
+    let wallet = domain_wallet_param(&wallet)?;
+    let state = context.state.read().await;
+    nft_identity_response(&state, &crate::nft_identity::identity_id_for(&wallet))
 }
 
 async fn get_network_discovery(AxumState(context): AxumState<RpcContext>) -> impl IntoResponse {
@@ -3220,7 +3309,9 @@ async fn post_bridge_burn(
     let mut state = context.state.write().await;
     let snapshot = BurnRollback::capture(&state);
     let new_balance = state
-        .bridge_burn_anet(&sender_claim, request.amount_ants)
+        .with_network_fee(&sender_claim, "bridge_burn", &request.auth, |state| {
+            state.bridge_burn_anet(&sender_claim, request.amount_ants)
+        })
         .map_err(bad_request)?;
     let row = match db::insert_bridge_burn(
         chain_db.as_ref(),
@@ -4297,13 +4388,15 @@ async fn post_dex_create_pool(
 
     let mut state = context.state.write().await;
     let result = state
-        .dex_create_pool(
-            &request.provider,
-            &token_symbol,
-            anet_amount_ants,
-            token_amount_units,
-            request.fee_bps,
-        )
+        .with_network_fee(&auth_wallet, "dex_create_pool", &request.auth, |state| {
+            state.dex_create_pool(
+                &request.provider,
+                &token_symbol,
+                anet_amount_ants,
+                token_amount_units,
+                request.fee_bps,
+            )
+        })
         .map_err(bad_request)?;
 
     Ok((StatusCode::CREATED, Json(result)).into_response())
@@ -4348,7 +4441,9 @@ async fn post_dex_wrap(
 
     let mut state = context.state.write().await;
     let wanet_balance = state
-        .dex_wrap_anet(&wallet, amount_ants)
+        .with_network_fee(&auth_wallet, "dex_wrap", &request.auth, |state| {
+            state.dex_wrap_anet(&wallet, amount_ants)
+        })
         .map_err(bad_request)?;
     let anet_balance = state
         .account_view(&wallet)
@@ -4407,7 +4502,9 @@ async fn post_dex_unwrap(
 
     let mut state = context.state.write().await;
     let anet_raw_balance = state
-        .dex_unwrap_wanet(&wallet, amount_units)
+        .with_network_fee(&auth_wallet, "dex_unwrap", &request.auth, |state| {
+            state.dex_unwrap_wanet(&wallet, amount_units)
+        })
         .map_err(bad_request)?;
     let wanet_balance = state
         .accounts
@@ -4474,12 +4571,14 @@ async fn post_dex_add_liquidity(
 
     let mut state = context.state.write().await;
     let result = state
-        .dex_add_liquidity(
-            &request.provider,
-            &token_symbol,
-            anet_amount_ants,
-            token_amount_units,
-        )
+        .with_network_fee(&auth_wallet, "dex_add_liquidity", &request.auth, |state| {
+            state.dex_add_liquidity(
+                &request.provider,
+                &token_symbol,
+                anet_amount_ants,
+                token_amount_units,
+            )
+        })
         .map_err(bad_request)?;
 
     Ok((StatusCode::OK, Json(result)).into_response())
@@ -4528,7 +4627,9 @@ async fn post_dex_remove_liquidity(
 
     let mut state = context.state.write().await;
     let result = state
-        .dex_remove_liquidity(&request.provider, &token_symbol, lp_units)
+        .with_network_fee(&auth_wallet, "dex_remove_liquidity", &request.auth, |state| {
+            state.dex_remove_liquidity(&request.provider, &token_symbol, lp_units)
+        })
         .map_err(bad_request)?;
 
     Ok((StatusCode::OK, Json(result)).into_response())
@@ -4599,14 +4700,16 @@ async fn post_dex_swap_execute(
 
     let mut state = context.state.write().await;
     let result = state
-        .dex_swap(
-            &request.trader,
-            &token_symbol,
-            amount_in,
-            request.anet_to_token,
-            min_amount_out,
-            request.deadline_block,
-        )
+        .with_network_fee(&auth_wallet, "dex_swap", &request.auth, |state| {
+            state.dex_swap(
+                &request.trader,
+                &token_symbol,
+                amount_in,
+                request.anet_to_token,
+                min_amount_out,
+                request.deadline_block,
+            )
+        })
         .map_err(bad_request)?;
 
     Ok((StatusCode::OK, Json(result)).into_response())
@@ -4678,15 +4781,17 @@ async fn post_anrc20_create(
         .check(&owner, "anrc20_create", request.auth.nonce)
         .map_err(conflict)?;
     let token = state
-        .anrc20_create_token(
-            &owner,
-            &symbol,
-            &request.name,
-            request.decimals,
-            initial_supply,
-            request.mintable.unwrap_or(false),
-            &request.auth,
-        )
+        .with_network_fee(&owner, "anrc20_create", &request.auth, |state| {
+            state.anrc20_create_token(
+                &owner,
+                &symbol,
+                &request.name,
+                request.decimals,
+                initial_supply,
+                request.mintable.unwrap_or(false),
+                &request.auth,
+            )
+        })
         .map_err(bad_request)?;
     state
         .sealed_action_nonces
@@ -4721,7 +4826,9 @@ async fn post_anrc20_mint(
         .check(&caller, "anrc20_mint", request.auth.nonce)
         .map_err(conflict)?;
     let token = state
-        .anrc20_mint(&caller, &to, &symbol, amount, &request.auth)
+        .with_network_fee(&caller, "anrc20_mint", &request.auth, |state| {
+            state.anrc20_mint(&caller, &to, &symbol, amount, &request.auth)
+        })
         .map_err(bad_request)?;
     state
         .sealed_action_nonces
@@ -4756,7 +4863,9 @@ async fn post_anrc20_transfer(
         .check(&from, "anrc20_transfer", request.auth.nonce)
         .map_err(conflict)?;
     state
-        .anrc20_transfer(&from, &to, &symbol, amount, &request.auth)
+        .with_network_fee(&from, "anrc20_transfer", &request.auth, |state| {
+            state.anrc20_transfer(&from, &to, &symbol, amount, &request.auth)
+        })
         .map_err(bad_request)?;
     state
         .sealed_action_nonces
@@ -4845,7 +4954,9 @@ async fn domain_post(
         .check(&wallet, action, request.auth.nonce)
         .map_err(conflict)?;
     let view = state
-        .domain_action(action, &wallet, &request.auth)
+        .with_network_fee(&wallet, action, &request.auth, |state| {
+            state.domain_action(action, &wallet, &request.auth)
+        })
         .map_err(bad_request)?;
     state
         .sealed_action_nonces
@@ -5301,7 +5412,9 @@ async fn post_bridge_portal_lock(
     let mut state = context.state.write().await;
     let snapshot = BurnRollback::capture(&state);
     state
-        .bridge_burn_anet(&sender, request.amount_ants)
+        .with_network_fee(&sender, "portal_lock", &request.auth, |state| {
+            state.bridge_burn_anet(&sender, request.amount_ants)
+        })
         .map_err(bad_request)?;
     let row = match db::insert_portal_lock(
         chain_db.as_ref(),
@@ -7889,12 +8002,25 @@ async fn verify_bound_action(
     context: &RpcContext,
     action_type: &str,
     auth: &SignedActionAuthorization,
-    expected_payload: serde_json::Value,
+    mut expected_payload: serde_json::Value,
 ) -> Result<String, (StatusCode, Json<ApiError>)> {
-    let (chain_id, chain_db) = {
+    let (chain_id, chain_db, fee_active) = {
         let state = context.state.read().await;
-        (state.chain_id.clone(), state.chain_db.clone())
+        (
+            state.chain_id.clone(),
+            state.chain_db.clone(),
+            state.amendment_active(),
+        )
     };
+    // v4.9: fee routes must sign the fixed network fee once it applies.
+    if fee_active && crate::fee::is_fee_route(action_type) {
+        if let Some(object) = expected_payload.as_object_mut() {
+            object.insert(
+                crate::fee::PAYLOAD_KEY.to_owned(),
+                serde_json::json!(crate::fee::FIXED_NETWORK_FEE_ANTS),
+            );
+        }
+    }
     let wallet = verify_signed_action_authorization_for_payload(
         action_type,
         auth,

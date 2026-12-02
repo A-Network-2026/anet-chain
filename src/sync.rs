@@ -361,6 +361,45 @@ mod tests {
     use chrono::{Duration as ChronoDuration, TimeZone, Utc};
     use std::collections::HashMap;
 
+    /// Offline replay of a downloaded history through the follower checks and
+    /// the producer's startup validation, to prove a consensus change keeps
+    /// every historical block valid. `ANET_VERIFY_DIR` holds `head.json` (from
+    /// `/sync/head`) and `page-*.json` pages (`/blocks?from=&to=&position=true`):
+    /// `ANET_VERIFY_DIR=dir cargo test --release -- --ignored verify_downloaded_history`
+    #[test]
+    #[ignore]
+    fn verify_downloaded_history() {
+        let dir = std::env::var("ANET_VERIFY_DIR").expect("set ANET_VERIFY_DIR");
+        let read = |name: &str| std::fs::read(format!("{dir}/{name}")).expect("readable file");
+        let head: crate::state::SyncHead = serde_json::from_slice(&read("head.json")).expect("head");
+        let mut pages: Vec<String> = std::fs::read_dir(&dir)
+            .expect("directory")
+            .filter_map(|entry| entry.ok()?.file_name().into_string().ok())
+            .filter(|name| name.starts_with("page-"))
+            .collect();
+        pages.sort();
+        let mut blocks: Vec<Block> = Vec::new();
+        for page in &pages {
+            blocks.extend(serde_json::from_slice::<Vec<Block>>(&read(page)).expect("page"));
+        }
+        assert_eq!(blocks.len() as u64, head.block_count, "downloaded history is incomplete");
+
+        let mut ledger = crate::ledger::LedgerVerifier::new(&head.chain_id);
+        let mut previous_hash = "GENESIS".to_owned();
+        let mut previous_epoch_end = None;
+        for (position, block) in blocks.iter().enumerate() {
+            verify_block_against_prev(block, &previous_hash, previous_epoch_end, &head.chain_id)
+                .and_then(|_| ledger.apply(position as u64, block))
+                .unwrap_or_else(|error| panic!("position {position}: {error:#}"));
+            previous_hash = block.hash.clone();
+            previous_epoch_end = Some(block.epoch_end);
+        }
+        assert_eq!(previous_hash, head.tip_hash);
+        assert_eq!(blocks[0].hash, head.genesis_hash);
+        crate::state::validate_block_sequence(&blocks, &head.chain_id).expect("producer startup validation");
+        println!("verified {} blocks: {:?}", blocks.len(), ledger.report());
+    }
+
     const TEST_CHAIN_ID: &str = "anet-private-mainnet-1";
 
     fn test_block(height: u64, previous_hash: &str, epoch_index: i64) -> Block {

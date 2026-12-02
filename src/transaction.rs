@@ -751,6 +751,49 @@ pub(crate) fn sign_action_for_test(
     }
 }
 
+/// Sign a native transfer exactly as a wallet does (test support).
+#[cfg(test)]
+pub(crate) fn sign_transfer_for_test(
+    private_key_hex: &str,
+    to: &str,
+    amount_ants: u64,
+    fee_ants: u64,
+    nonce: u64,
+    chain_id: &str,
+) -> Transaction {
+    let secp = Secp256k1::new();
+    let secret = secp256k1::SecretKey::from_slice(&hex::decode(private_key_hex).expect("key hex"))
+        .expect("secret key");
+    let from = derive_address_from_public_key(&PublicKey::from_secret_key(&secp, &secret));
+    let timestamp = Utc::now();
+    let payload = serde_json::json!({});
+    let preimage = canonical_signing_bytes(
+        "transfer", &from, to, amount_ants, fee_ants, nonce, timestamp, chain_id, &payload,
+    )
+    .expect("transfer preimage");
+    let tx_hash = hex::encode(Sha256::digest(preimage));
+    let message = Message::from_digest_slice(&hex::decode(&tx_hash).expect("hash")).expect("digest");
+    let (recovery_id, compact) = secp
+        .sign_ecdsa_recoverable(&message, &secret)
+        .serialize_compact();
+    let mut signature = compact.to_vec();
+    signature.push(recovery_id.to_i32() as u8);
+    Transaction {
+        tx_type: "transfer".to_owned(),
+        from,
+        to: to.to_owned(),
+        amount_ants,
+        fee_ants,
+        nonce,
+        memo: String::new(),
+        timestamp,
+        chain_id: chain_id.to_owned(),
+        payload,
+        signature: hex::encode(signature),
+        tx_hash,
+    }
+}
+
 pub fn wallet_seed_matches(address: &str, seed: &str) -> bool {
     let normalized_address = address.trim().to_uppercase();
     if !is_valid_anet_wallet(&normalized_address) {

@@ -41,7 +41,7 @@ Owners can always transfer, update the resolver, list and cancel. Every way of a
 
 ## 4. Fees and payments
 
-- No registration fee, no renewal fee and no marketplace commission. Domain actions carry no network fee, like ANRC-20. Any future fee needs a published, versioned protocol rule.
+- No registration fee, no renewal fee and no marketplace commission. Until the v4.9 amendment height domain actions carried no network fee; from that height every signed domain action pays the fixed 25,000 ANTS network fee (`docs/AMENDMENT_v4.9_NETWORK_FEE_AND_NFT_IDENTITY.md`).
 - Marketplace payments are native ANET (integer ANTS) moved by the node: buyer → seller for a sale; bidder → escrow → seller for an auction.
 - Escrow is the pseudo-account `__ant_market_escrow__`. It has no key and is not a valid wallet address. Its balance always equals the sum of the highest bids on open auctions.
 - Domain operations never create or destroy ANET.

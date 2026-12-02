@@ -149,6 +149,59 @@ kill "$PID_f1"; sleep 1
 node "$ROOT/scripts/devnet/sdk-ops.ts" "$PRODUCER" "$CHAIN" offline >/dev/null || fail "failover-phase operations"
 converged "$F2" "$F3" && pass "followers fail over to discovered peers when a peer goes down" || fail "failover"
 
+# v4.9 amendment: every node restarts with a published activation height a few
+# blocks ahead, then the chain crosses it live
+# (docs/AMENDMENT_v4.9_NETWORK_FEE_AND_NFT_IDENTITY.md).
+tip="$(curl -sf "$PRODUCER/sync/head" | json "d['tip_height']")"
+export ANET_TEST_AMENDMENT_HEIGHT=$((tip + 6))
+kill "$PID_producer" "$PID_f2" "$PID_f3"; sleep 2
+start producer --bootstrap --start-node --bind 127.0.0.1:18080
+for _ in $(seq 1 30); do curl -sf --max-time 3 "$PRODUCER/health" >/dev/null && break; sleep 2; done
+follower f2 "$PRODUCER" 18082
+follower f3 "http://127.0.0.1:18082" 18083
+$PSQL -d anet_devnet -c "CREATE TABLE nft_identity_issuance (id BIGSERIAL PRIMARY KEY, user_id BIGINT NOT NULL,
+  owner_wallet TEXT NOT NULL, identity_id TEXT UNIQUE NOT NULL, metadata_hash TEXT NOT NULL, artwork_hash TEXT NOT NULL,
+  claim_auth JSONB NOT NULL, status TEXT NOT NULL DEFAULT 'ready', failure_reason TEXT, issued_block_height BIGINT,
+  created_at TIMESTAMPTZ DEFAULT NOW(), updated_at TIMESTAMPTZ DEFAULT NOW())"
+node "$ROOT/scripts/devnet/amendment-ops.ts" "$PRODUCER" "$CHAIN" pre || FAILED=$((FAILED + 1))
+node "$ROOT/scripts/devnet/amendment-ops.ts" "$PRODUCER" "$CHAIN" fees || FAILED=$((FAILED + 1))
+
+queue_claim() { # claim JSON from amendment-ops.ts → queued row, prints its identity id
+  local id owner claim
+  id="$(echo "$1" | json "d['identity_id']")"
+  owner="$(echo "$1" | json "d['owner']")"
+  claim="$(echo "$1" | json "json.dumps(d['claim'])")"
+  echo "INSERT INTO nft_identity_issuance (user_id, owner_wallet, identity_id, metadata_hash, artwork_hash, claim_auth)
+        VALUES (1, :'owner', :'id', repeat('ab', 32), repeat('cd', 32), (:'claim')::jsonb)" \
+    | $PSQL -d anet_devnet -v owner="$owner" -v id="$id" -v claim="$claim" >/dev/null
+  echo "$id"
+}
+nft_status() { curl -sf "$1/identity/nft/id/$2" | json "d['status']" 2>/dev/null; }
+genuine="$(queue_claim "$(node "$ROOT/scripts/devnet/amendment-ops.ts" "$PRODUCER" "$CHAIN" claim)")"
+forged="$(queue_claim "$(node "$ROOT/scripts/devnet/amendment-ops.ts" "$PRODUCER" "$CHAIN" forged-claim)")"
+for _ in $(seq 1 30); do [ "$(nft_status "$PRODUCER" "$genuine")" = sealed ] && break; sleep 2; done
+[ "$(nft_status "$PRODUCER" "$genuine")" = sealed ] && pass "a 999-session wallet with no ANET receives its NFT Identity record, fee-free" \
+  || fail "NFT Identity $genuine was not sealed"
+unreadable="ANID-00000000000000000BAD"
+echo "INSERT INTO nft_identity_issuance (user_id, owner_wallet, identity_id, metadata_hash, artwork_hash, claim_auth)
+      VALUES (1, 'ANET55F4D76633104076B891E2DD56F391EC84BF', :'id', repeat('ab', 32), repeat('cd', 32),
+              '{\"timestamp\": \"2026-02-30T24:00:00.000Z\"}'::jsonb)" | $PSQL -d anet_devnet -v id="$unreadable" >/dev/null
+for _ in $(seq 1 15); do [ "$(nft_status "$PRODUCER" "$unreadable")" = rejected ] && break; sleep 2; done
+[ "$(nft_status "$PRODUCER" "$unreadable")" = rejected ] && pass "an unreadable queued claim is rejected visibly instead of blocking the queue" \
+  || fail "unreadable claim $unreadable was not rejected"
+for _ in $(seq 1 15); do [ "$(nft_status "$PRODUCER" "$forged")" = rejected ] && break; sleep 2; done
+[ "$(nft_status "$PRODUCER" "$forged")" = rejected ] && pass "a claim not signed by its owner is refused" || fail "forged claim $forged was not refused"
+converged "$F2" "$F3" && pass "followers converge across the amendment height" || fail "no convergence after the amendment"
+owner_view() { curl -sf "$1/identity/nft/owner/ANET55F4D76633104076B891E2DD56F391EC84BF" | json "d['identity_id'], d['status'], d['block_height']" 2>/dev/null; }
+want="$(owner_view "$PRODUCER")"
+[ -n "$want" ] && [ "$(owner_view "$F2")" = "$want" ] && [ "$(owner_view "$F3")" = "$want" ] \
+  && pass "followers serve the same NFT Identity record from their own verified ledger: $want" || fail "NFT Identity views differ: $want"
+reports="$(for url in "$F2" "$F3"; do curl -sf "$url/node/status" | json "(d['ledger']['native_supply_ants'], d['ledger']['network_fees_ants'], d['ledger']['nft_identities'])"; done | sort -u)"
+[ "$(echo "$reports" | wc -l | tr -d ' ')" = 1 ] \
+  && echo "$reports" | python3 -c "import sys,ast; s,f,n=ast.literal_eval(sys.stdin.read()); sys.exit(0 if (s,f,n)==($supply,25000,1) else 1)" \
+  && pass "followers verified the 25,000 ANTS action fee record, 1 NFT Identity and unchanged native supply" \
+  || fail "amendment ledger reports $reports (supply before: $supply)"
+
 python3 "$ROOT/scripts/devnet/rogue-peer.py" "$F2" 18091 tamper >"$WORK/rogue-tamper.log" 2>&1 & PIDS="$PIDS $!"
 python3 "$ROOT/scripts/devnet/rogue-peer.py" "$F2" 18092 mint >"$WORK/rogue-mint.log" 2>&1 & PIDS="$PIDS $!"
 sleep 3

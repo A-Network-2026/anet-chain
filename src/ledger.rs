@@ -32,6 +32,7 @@ use crate::{
     dex::DexPool,
     domain::{self, DomainRegistry},
     events::ChainEvent,
+    nft_identity::{self, IdentityRegistry},
     state::{self, AccountState, SYSTEM_FEE_RESERVE_ADDRESS, WANET_SYMBOL},
     token::Anrc20Token,
     transaction::{verify_signed_action_authorization, SignedActionAuthorization},
@@ -78,6 +79,9 @@ pub struct LedgerReport {
     pub token_auth_required_from: Option<u64>,
     pub domains: usize,
     pub domain_ops_verified: u64,
+    pub nft_identities: usize,
+    pub network_fees_ants: u64,
+    pub amendment_height: Option<u64>,
 }
 
 pub struct LedgerVerifier {
@@ -88,6 +92,7 @@ pub struct LedgerVerifier {
     tokens: HashMap<String, Anrc20Token>,
     action_nonces: HashMap<(String, &'static str), u64>,
     domains: DomainRegistry,
+    identities: IdentityRegistry,
     /// Wallets with a sealed Layer 1 settlement in an earlier block.
     settled: HashSet<String>,
     report: LedgerReport,
@@ -113,10 +118,12 @@ impl LedgerVerifier {
             tokens: HashMap::new(),
             action_nonces: HashMap::new(),
             domains: DomainRegistry::default(),
+            identities: IdentityRegistry::default(),
             settled: HashSet::new(),
             report: LedgerReport {
                 max_supply_ants: MAX_SUPPLY_ANTS,
                 issuance_checkpoint: checkpoint.map(|c| c.position),
+                amendment_height: crate::fee::amendment_height(chain_id),
                 ..LedgerReport::default()
             },
         }
@@ -132,6 +139,7 @@ impl LedgerVerifier {
             tokens: self.tokens.clone(),
             action_nonces: self.action_nonces.clone(),
             domains: self.domains.clone(),
+            identities: self.identities.clone(),
             settled: self.settled.clone(),
             report: self.report.clone(),
         }
@@ -142,11 +150,16 @@ impl LedgerVerifier {
         report.accounts = self.accounts.len();
         report.tokens = self.tokens.len();
         report.domains = self.domains.count();
+        report.nft_identities = self.identities.count();
         report
     }
 
     pub fn domains(&self) -> &DomainRegistry {
         &self.domains
+    }
+
+    pub fn identities(&self) -> &IdentityRegistry {
+        &self.identities
     }
 
     pub fn account(&self, address: &str) -> Option<&AccountState> {
@@ -178,7 +191,21 @@ impl LedgerVerifier {
         let destroyed = recorded_destruction(block)?;
         let touched = touched_accounts(block);
         let before = self.native_total(&touched)?;
+        state::validate_amendment_rules(&self.chain_id, block)
+            .with_context(|| format!("block at position {position} breaks the v4.9 amendment rules"))?;
         self.check_domains(position, block)?;
+        for event in &block.events {
+            if event.event_type == nft_identity::EVENT_TYPE {
+                self.identities
+                    .apply_sealed(event, &self.chain_id, Some(block.block_height), Some(&block.hash))
+                    .with_context(|| format!("block at position {position}: invalid NFT Identity record"))?;
+            }
+        }
+        self.report.network_fees_ants = self
+            .report
+            .network_fees_ants
+            .checked_add(crate::fee::sealed_total(&block.events)?)
+            .ok_or_else(|| anyhow!("network fee total overflowed"))?;
 
         state::replay_block_incremental(&mut self.accounts, block)
             .with_context(|| format!("block at position {position} failed ledger replay"))?;
@@ -1170,5 +1197,74 @@ mod tests {
             .unwrap();
         assert_eq!(ledger.report().domain_ops_verified, 4);
         assert_eq!(ledger.report().native_supply_ants, 2 * credit);
+    }
+
+    #[test]
+    fn followers_enforce_the_network_fee_and_nft_identity_records() {
+        use crate::{
+            fee::{self, FIXED_NETWORK_FEE_ANTS, TEST_CHAIN, TEST_HEIGHT},
+            nft_identity::{self, IdentityRegistry},
+            state::SYSTEM_FEE_RESERVE_ADDRESS,
+        };
+        let sign = |key: &str, action: &str, payload: serde_json::Value| {
+            sign_action_for_test(key, action, 1, Utc::now(), TEST_CHAIN, payload)
+        };
+        let a = sign(KEY_A, "probe", json!({})).wallet;
+        let b = sign(KEY_B, "probe", json!({})).wallet;
+        let credit = 1_000 * LAUNCH_REWARD_ANTS;
+        let mut ledger = LedgerVerifier::new(TEST_CHAIN);
+        ledger
+            .apply(0, &block(0, credit, vec![activation(&a, 1_000, credit, credit)], vec![account(&a, credit, 1_000)], HashMap::new()))
+            .unwrap();
+
+        // A zero-session wallet's NFT Identity: not before the amendment height.
+        let claim = sign(
+            KEY_B,
+            nft_identity::CLAIM_ACTION,
+            json!({
+                "route": nft_identity::CLAIM_ACTION,
+                "identity_id": nft_identity::identity_id_for(&b),
+                "owner": b,
+                "metadata_hash": "ab".repeat(32),
+                "artwork_hash": "cd".repeat(32),
+            }),
+        );
+        let record = IdentityRegistry::default().prepare(&claim, TEST_CHAIN).unwrap();
+        let early = block(TEST_HEIGHT - 1, 0, vec![record.clone()], vec![], HashMap::new());
+        assert!(ledger.clone_for_test().apply(1, &early).is_err());
+
+        // From the amendment height an ANRC-20 create pays the fixed fee.
+        let create = sign(
+            KEY_A,
+            "anrc20_create",
+            json!({"route": "anrc20_create", "symbol": "TKN", "name": "TKN token", "decimals": 8,
+                   "initial_supply": 100, "mintable": false, "network_fee_ants": FIXED_NETWORK_FEE_ANTS}),
+        );
+        let op = sealed_token_event("create", "TKN", "MINT", &a, 100, &create).unwrap();
+        let fee_event = fee::event(&a, "anrc20_create", &create);
+        let tokens = HashMap::from([("TKN".to_owned(), token("TKN", &a, false, &[(&a, 100)]))]);
+        let mut payer = account(&a, credit - FIXED_NETWORK_FEE_ANTS, 1_000);
+        payer.asset_balances.insert("TKN".to_owned(), 100);
+        let mut reserve = account(SYSTEM_FEE_RESERVE_ADDRESS, FIXED_NETWORK_FEE_ANTS, 0);
+        (reserve.activated_ants, reserve.total_activated_ants) = (0, 0);
+
+        let unpaid = block(TEST_HEIGHT, 0, vec![op.clone()], vec![payer.clone()], tokens.clone());
+        assert!(ledger.clone_for_test().apply(1, &unpaid).is_err(), "fee cannot be bypassed");
+        let mut not_debited = payer.clone();
+        not_debited.ants_balance = credit;
+        let minted = block(TEST_HEIGHT, 0, vec![op.clone(), fee_event.clone()], vec![not_debited, reserve.clone()], tokens.clone());
+        assert!(ledger.clone_for_test().apply(1, &minted).is_err(), "a fee cannot create ANET");
+
+        let paid = block(TEST_HEIGHT, 0, vec![op, fee_event, record.clone()], vec![payer, reserve], tokens);
+        assert_eq!(paid.total_fees_ants, FIXED_NETWORK_FEE_ANTS);
+        ledger.apply(1, &paid).expect("paid fee and NFT Identity are accepted");
+        let report = ledger.report();
+        assert_eq!(report.native_supply_ants, credit, "fees move ANET, never create it");
+        assert_eq!(report.network_fees_ants, FIXED_NETWORK_FEE_ANTS);
+        assert_eq!(report.nft_identities, 1);
+        assert_eq!(ledger.identities().by_owner(&b).unwrap().block_height, Some(TEST_HEIGHT));
+
+        let duplicate = block(TEST_HEIGHT + 1, 0, vec![record], vec![], HashMap::new());
+        assert!(ledger.apply(2, &duplicate).is_err(), "one NFT Identity per wallet");
     }
 }

@@ -14,6 +14,16 @@ export const MAINNET_CHAIN_ID = "anet-private-mainnet-1";
 export const MAINNET_RPC = "https://explorer.a-network.net";
 export const ANTS_PER_ANET = 100_000_000n;
 export const MIN_FEE_ANTS = 1_000;
+/** Fixed network fee from the v4.9 amendment height (`GET /network/fee`). */
+export const FIXED_NETWORK_FEE_ANTS = 25_000;
+export const NETWORK_FEE_KEY = "network_fee_ants";
+/** Signed actions that pay the fixed fee once it is active. */
+export const FEE_ROUTES: readonly string[] = [
+  "dex_wrap", "dex_unwrap", "dex_create_pool", "dex_add_liquidity", "dex_remove_liquidity", "dex_swap",
+  "bridge_burn", "portal_lock", "anrc20_create", "anrc20_mint", "anrc20_transfer",
+  "ant_register", "ant_transfer", "ant_set_resolver", "ant_set_primary", "ant_list", "ant_cancel",
+  "ant_buy", "ant_bid", "ant_settle",
+];
 
 export type Json = null | boolean | number | bigint | string | Json[] | { [key: string]: Json };
 export type Amount = bigint | number | string;
@@ -47,6 +57,24 @@ export interface SignOptions {
   chainId: string;
   nonce?: number;
   timestamp?: Date;
+  /** True once the fixed network fee applies (`GET /network/fee` → `active`). */
+  networkFeeActive?: boolean;
+}
+
+/** Adds the signed fee to a fee-route payload once active; never otherwise. */
+export function withNetworkFee(route: string, payload: { [key: string]: Json }, active = false): { [key: string]: Json } {
+  const out = { ...payload };
+  delete out[NETWORK_FEE_KEY];
+  if (active && FEE_ROUTES.includes(route)) out[NETWORK_FEE_KEY] = FIXED_NETWORK_FEE_ANTS;
+  return out;
+}
+
+export interface NetworkFeeInfo {
+  active: boolean;
+  fixed_fee_ants: number;
+  activation_height: number | null;
+  next_block_height?: number;
+  fee_routes?: string[];
 }
 
 /** Canonical JSON identical to the node's `canonical_json_string`. */
@@ -172,7 +200,7 @@ export interface TransferRequest {
 export function signTransfer(key: PrivateKey, request: TransferRequest, options: SignOptions): SignedTransfer {
   const from = addressFromPrivateKey(key);
   const to = request.to.trim().toUpperCase();
-  const fee = request.feeAnts ?? MIN_FEE_ANTS;
+  const fee = request.feeAnts ?? (options.networkFeeActive ? FIXED_NETWORK_FEE_ANTS : MIN_FEE_ANTS);
   const payload: Json = request.memo ? { memo: request.memo } : {};
   const timestamp = options.timestamp ?? new Date();
   const preimage = `v1|transfer|${from}|${to}|${request.amountAnts}|${fee}|${request.nonce}|${timestamp.getTime()}|${options.chainId}|${canonicalJson(payload)}`;
@@ -205,7 +233,7 @@ export function createTokenRequest(key: PrivateKey, request: CreateTokenRequest,
   const symbol = normalizeSymbol(request.symbol);
   const name = request.name.trim();
   const initial_supply = exactAmount(request.initialSupply);
-  const payload = { route: "anrc20_create", symbol, name, decimals: request.decimals, initial_supply, mintable: request.mintable };
+  const payload = withNetworkFee("anrc20_create", { route: "anrc20_create", symbol, name, decimals: request.decimals, initial_supply, mintable: request.mintable }, options.networkFeeActive);
   return { auth: signAction(key, "anrc20_create", payload, options), symbol, name, decimals: request.decimals, initial_supply, mintable: request.mintable };
 }
 
@@ -213,7 +241,7 @@ export function createTokenRequest(key: PrivateKey, request: CreateTokenRequest,
 export function tokenMoveRequest(key: PrivateKey, kind: "transfer" | "mint", symbol: string, to: string, amount: Amount, options: SignOptions) {
   const route = `anrc20_${kind}`;
   const normalized = { symbol: normalizeSymbol(symbol), to: to.trim().toUpperCase(), amount: exactAmount(amount) };
-  return { auth: signAction(key, route, { route, ...normalized }, options), ...normalized };
+  return { auth: signAction(key, route, withNetworkFee(route, { route, ...normalized }, options.networkFeeActive), options), ...normalized };
 }
 
 // ── .ant names (docs/ANT_DOMAINS_SPEC.md) ───────────────────────────────────
@@ -308,7 +336,7 @@ export function domainRequest(key: PrivateKey, action: DomainAction, name: strin
   }
   if (action === "ant_buy") body.price_ants = exactAmount(required(fields.priceAnts, "priceAnts"));
   if (action === "ant_bid") body.amount_ants = exactAmount(required(fields.amountAnts, "amountAnts"));
-  return { auth: signAction(key, action, { route: action, ...body }, options), ...body };
+  return { auth: signAction(key, action, withNetworkFee(action, { route: action, ...body }, options.networkFeeActive), options), ...body };
 }
 
 export class AnetError extends Error {
@@ -379,6 +407,20 @@ export class AnetClient {
   token(symbol: string) {
     return this.get<Record<string, unknown>>(`/tokens/anrc20/${normalizeSymbol(symbol)}`);
   }
+  /** Fixed network fee rules; `active: false` on nodes older than 0.4.0. */
+  async networkFee(): Promise<NetworkFeeInfo> {
+    try {
+      return await this.get<NetworkFeeInfo>("/network/fee");
+    } catch (error) {
+      if (error instanceof AnetError && error.status === 404) {
+        return { active: false, fixed_fee_ants: FIXED_NETWORK_FEE_ANTS, activation_height: null };
+      }
+      throw error;
+    }
+  }
+  private async signOptions(): Promise<SignOptions> {
+    return { chainId: this.chainId, networkFeeActive: (await this.networkFee()).active };
+  }
   /** Follower nodes only: verification report, peers and ledger invariants. */
   nodeStatus() {
     return this.get<Record<string, unknown>>("/node/status");
@@ -387,16 +429,16 @@ export class AnetClient {
   async transfer(key: PrivateKey, to: string, amountAnts: number, memo?: string) {
     const nonce = await this.nextNonce(addressFromPrivateKey(key));
     const request: TransferRequest = memo === undefined ? { to, amountAnts, nonce } : { to, amountAnts, nonce, memo };
-    return this.post<{ tx_hash?: string }>("/transactions", signTransfer(key, request, { chainId: this.chainId }));
+    return this.post<{ tx_hash?: string }>("/transactions", signTransfer(key, request, await this.signOptions()));
   }
-  createToken(key: PrivateKey, request: CreateTokenRequest) {
-    return this.post<Record<string, unknown>>("/tokens/anrc20/create", createTokenRequest(key, request, { chainId: this.chainId }));
+  async createToken(key: PrivateKey, request: CreateTokenRequest) {
+    return this.post<Record<string, unknown>>("/tokens/anrc20/create", createTokenRequest(key, request, await this.signOptions()));
   }
-  mintToken(key: PrivateKey, symbol: string, to: string, amount: Amount) {
-    return this.post<Record<string, unknown>>("/tokens/anrc20/mint", tokenMoveRequest(key, "mint", symbol, to, amount, { chainId: this.chainId }));
+  async mintToken(key: PrivateKey, symbol: string, to: string, amount: Amount) {
+    return this.post<Record<string, unknown>>("/tokens/anrc20/mint", tokenMoveRequest(key, "mint", symbol, to, amount, await this.signOptions()));
   }
-  transferToken(key: PrivateKey, symbol: string, to: string, amount: Amount) {
-    return this.post<Record<string, unknown>>("/tokens/anrc20/transfer", tokenMoveRequest(key, "transfer", symbol, to, amount, { chainId: this.chainId }));
+  async transferToken(key: PrivateKey, symbol: string, to: string, amount: Amount) {
+    return this.post<Record<string, unknown>>("/tokens/anrc20/transfer", tokenMoveRequest(key, "transfer", symbol, to, amount, await this.signOptions()));
   }
 
   domain(name: string) {
@@ -420,7 +462,7 @@ export class AnetClient {
     if (!view.registered || !view.resolver) throw new AnetError(404, `${view.name} is not registered`);
     return view.resolver;
   }
-  domainAction(key: PrivateKey, action: DomainAction, name: string, fields: DomainFields = {}) {
-    return this.post<DomainView>(DOMAIN_ROUTES[action], domainRequest(key, action, name, fields, { chainId: this.chainId }));
+  async domainAction(key: PrivateKey, action: DomainAction, name: string, fields: DomainFields = {}) {
+    return this.post<DomainView>(DOMAIN_ROUTES[action], domainRequest(key, action, name, fields, await this.signOptions()));
   }
 }

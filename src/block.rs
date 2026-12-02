@@ -149,11 +149,13 @@ impl Block {
             transaction.validate()?;
         }
 
-        let total_fees_ants = transactions.iter().try_fold(0_u64, |total, transaction| {
-            total
-                .checked_add(transaction.fee_ants)
-                .ok_or_else(|| anyhow::anyhow!("block transaction fees overflowed"))
-        })?;
+        let total_fees_ants = transactions
+            .iter()
+            .try_fold(crate::fee::sealed_total(&events)?, |total, transaction| {
+                total
+                    .checked_add(transaction.fee_ants)
+                    .ok_or_else(|| anyhow::anyhow!("block transaction fees overflowed"))
+            })?;
         let fee_per_miner = if miners.is_empty() {
             0
         } else {
@@ -404,14 +406,14 @@ impl Block {
             }
         }
 
-        let expected_total_fees =
-            self.transactions
-                .iter()
-                .try_fold(0_u64, |total, transaction| {
-                    total
-                        .checked_add(transaction.fee_ants)
-                        .ok_or_else(|| anyhow::anyhow!("stored block transaction fees overflowed"))
-                })?;
+        let expected_total_fees = self.transactions.iter().try_fold(
+            crate::fee::sealed_total(&self.events)?,
+            |total, transaction| {
+                total
+                    .checked_add(transaction.fee_ants)
+                    .ok_or_else(|| anyhow::anyhow!("stored block transaction fees overflowed"))
+            },
+        )?;
         if self.total_fees_ants != expected_total_fees {
             anyhow::bail!(
                 "stored block {} has invalid total_fees_ants",

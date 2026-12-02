@@ -293,6 +293,8 @@ pub async fn load_genesis_accounts(client: &Client) -> Result<Vec<MiningAccountR
         FROM ledger
         WHERE wallet_address IS NOT NULL
           AND is_deleted = false
+          AND is_banned = false
+          AND is_flagged = false
                     AND effective_sessions >= {min_sessions}::bigint
         ORDER BY wallet_address ASC
                 "#,
@@ -2031,6 +2033,46 @@ pub async fn record_action_authorization_nonce(
         .context("failed to persist signed action nonce")?;
 
     Ok(rows_affected > 0)
+}
+
+/// One page of NFT Identity claims the A Network backend queued after
+/// verifying the one-time service payment (`nft_identity_issuance`, owned by
+/// the backend; read-only here), after row `after_id`. A claim that is not a
+/// signed authorization is returned as an error so it is rejected visibly.
+/// Returns nothing until the backend has created the table.
+pub async fn load_ready_nft_identity_claims(
+    client: &Client,
+    after_id: i64,
+) -> Result<Vec<NftIdentityClaimRow>> {
+    let rows = match client
+        .query(
+            "SELECT id, identity_id, claim_auth::text FROM nft_identity_issuance \
+             WHERE status = 'ready' AND id > $1 ORDER BY id ASC LIMIT 200",
+            &[&after_id],
+        )
+        .await
+    {
+        Ok(rows) => rows,
+        Err(error) if error.code() == Some(&tokio_postgres::error::SqlState::UNDEFINED_TABLE) => {
+            return Ok(Vec::new())
+        }
+        Err(error) => return Err(error).context("failed to load queued NFT Identity claims"),
+    };
+    Ok(rows
+        .into_iter()
+        .map(|row| NftIdentityClaimRow {
+            id: row.get(0),
+            identity_id: row.get(1),
+            claim: serde_json::from_str(&row.get::<_, String>(2))
+                .map_err(|error| format!("claim is not a signed authorization: {error}")),
+        })
+        .collect())
+}
+
+pub struct NftIdentityClaimRow {
+    pub id: i64,
+    pub identity_id: String,
+    pub claim: std::result::Result<crate::transaction::SignedActionAuthorization, String>,
 }
 
 pub async fn get_last_hash(client: &Client) -> Result<Option<String>> {

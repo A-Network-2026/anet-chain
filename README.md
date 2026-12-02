@@ -47,6 +47,7 @@ Documentation:
 - `docs/NODE_OPERATOR_GUIDE.md` — run a follower node on macOS, Linux or Windows
 - `docs/ANRC20_SPEC.md` — the ANRC-20 native token standard
 - `docs/ANT_DOMAINS_SPEC.md` — `.ant` names: registry, resolution and domain marketplace
+- `docs/AMENDMENT_v4.9_NETWORK_FEE_AND_NFT_IDENTITY.md` — fixed 25,000 ANTS network fee and native NFT Identity records (0.4.0)
 - `docs/DEVELOPER_GUIDE.md` — RPC, TypeScript SDK (`sdk/typescript`), wallet and explorer integration
 - `docs/AUDIT_2026-11-13.md` — repository and infrastructure audit
 
@@ -69,6 +70,8 @@ Use `.env.example` as the template for PostgreSQL and runtime settings.
 - `GET /account/full/:address`
 - `GET /network/treasury`
 - `GET /network/capabilities`
+- `GET /network/fee` — fixed network fee rules and whether they apply to the next block
+- `GET /identity/nft/id/:identity_id`, `GET /identity/nft/owner/:wallet` — native NFT Identity records
 
 Native DEX API (Layer 1):
 

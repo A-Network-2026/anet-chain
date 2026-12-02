@@ -509,6 +509,8 @@ fn rpc_router(shared: Shared) -> Router {
         .route("/domains/reverse/:address", get(rpc_domain_reverse))
         .route("/domains/owner/:address", get(rpc_domains_by_owner))
         .route("/domains/market", get(rpc_domain_market))
+        .route("/identity/nft/id/:identity_id", get(rpc_nft_identity_by_id))
+        .route("/identity/nft/owner/:wallet", get(rpc_nft_identity_by_owner))
         .route("/network/seeds", get(rpc_seeds))
         .with_state(shared)
 }
@@ -638,6 +640,45 @@ async fn rpc_seeds(State(shared): State<Shared>) -> Json<SeedList> {
         chain_id: follower.chain_id.clone().unwrap_or_default(),
         seeds: follower.peers.clone(),
     })
+}
+
+// NFT Identity authenticity, answered from this node's own verified records.
+fn nft_identity_reply(record: Option<&crate::nft_identity::IdentityRecord>) -> Response {
+    match record {
+        Some(record) => Json(record.view()).into_response(),
+        None => (StatusCode::NOT_FOUND, "NFT Identity not found").into_response(),
+    }
+}
+
+async fn rpc_nft_identity_by_id(
+    State(shared): State<Shared>,
+    UrlPath(identity_id): UrlPath<String>,
+) -> Response {
+    let follower = shared.read().await;
+    let identity_id = identity_id.trim().to_uppercase();
+    nft_identity_reply(
+        follower
+            .ledger
+            .as_ref()
+            .and_then(|ledger| ledger.identities().by_id(&identity_id)),
+    )
+}
+
+async fn rpc_nft_identity_by_owner(
+    State(shared): State<Shared>,
+    UrlPath(wallet): UrlPath<String>,
+) -> Response {
+    let wallet = wallet.trim().to_uppercase();
+    if !is_valid_anet_wallet(&wallet) {
+        return bad_request("invalid ANET wallet address");
+    }
+    let follower = shared.read().await;
+    nft_identity_reply(
+        follower
+            .ledger
+            .as_ref()
+            .and_then(|ledger| ledger.identities().by_owner(&wallet)),
+    )
 }
 
 // `.ant` reads answered from this node's own verified registry, in the same

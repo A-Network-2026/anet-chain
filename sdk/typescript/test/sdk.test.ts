@@ -16,6 +16,9 @@ import {
   signTransfer,
   tokenMoveRequest,
   verifyAction,
+  withNetworkFee,
+  FIXED_NETWORK_FEE_ANTS,
+  MIN_FEE_ANTS,
 } from "../src/index.ts";
 
 // Shared with the Rust test `signatures_match_the_typescript_sdk_test_vector`.
@@ -96,4 +99,25 @@ test(".ant request bodies sign exactly the payload the node rebuilds", () => {
   assert.equal(transfer.to, TO);
   assert.deepEqual(domainRequest(KEY, "ant_set_primary", "", {}, { chainId: CHAIN }).auth.payload, { route: "ant_set_primary", name: "" });
   assert.throws(() => domainRequest(KEY, "ant_buy", "gold", { listingId: 1 }, { chainId: CHAIN }), /priceAnts/);
+});
+
+test("the fixed network fee is signed only on fee routes and only once active", () => {
+  const payload = { route: "anrc20_transfer", symbol: "TKN" };
+  assert.deepEqual(withNetworkFee("anrc20_transfer", payload, false), payload);
+  assert.deepEqual(withNetworkFee("anrc20_transfer", payload, true), { ...payload, network_fee_ants: 25_000 });
+  assert.deepEqual(withNetworkFee("anrc20_transfer", { ...payload, network_fee_ants: 1 }, false), payload);
+  assert.deepEqual(withNetworkFee("app_activity", { route: "app_activity" }, true), { route: "app_activity" });
+
+  const legacy = tokenMoveRequest(KEY, "transfer", "tkn", TO, 5, { chainId: CHAIN, nonce: 1, timestamp: AT });
+  const active = tokenMoveRequest(KEY, "transfer", "tkn", TO, 5, { chainId: CHAIN, nonce: 1, timestamp: AT, networkFeeActive: true });
+  assert.equal((legacy.auth.payload as Record<string, unknown>).network_fee_ants, undefined);
+  assert.equal((active.auth.payload as Record<string, unknown>).network_fee_ants, FIXED_NETWORK_FEE_ANTS);
+  assert.equal(verifyAction(active.auth, "anrc20_transfer"), addressFromPrivateKey(KEY));
+  const domain = domainRequest(KEY, "ant_register", "fee", {}, { chainId: CHAIN, nonce: 2, timestamp: AT, networkFeeActive: true });
+  assert.equal((domain.auth.payload as Record<string, unknown>).network_fee_ants, FIXED_NETWORK_FEE_ANTS);
+
+  const transfer = (networkFeeActive: boolean) =>
+    signTransfer(KEY, { to: TO, amountAnts: 100, nonce: 1 }, { chainId: CHAIN, timestamp: AT, networkFeeActive });
+  assert.equal(transfer(false).fee_ants, MIN_FEE_ANTS);
+  assert.equal(transfer(true).fee_ants, FIXED_NETWORK_FEE_ANTS);
 });
