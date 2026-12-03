@@ -477,7 +477,7 @@ fn validate_epoch_seconds(epoch_seconds: u64) -> Result<u64> {
     Ok(epoch_seconds)
 }
 
-fn consensus_enabled() -> bool {
+pub(crate) fn consensus_enabled() -> bool {
     std::env::var("ANET_ENABLE_CONSENSUS")
         .map(|value| {
             let normalized = value.trim().to_ascii_lowercase();

@@ -1234,10 +1234,6 @@ impl NodeState {
         })
     }
 
-    pub fn all_blocks(&self) -> Vec<Block> {
-        self.blocks.clone()
-    }
-
     pub fn latest_blocks(&self, limit: usize) -> Vec<Block> {
         self.blocks.iter().rev().take(limit).cloned().collect()
     }
@@ -1525,6 +1521,20 @@ impl NodeState {
                 sum.checked_add(tx.total_debit()?)
                     .ok_or_else(|| anyhow!("pending debit overflowed"))
             })
+    }
+
+    /// Immediate debits (DEX, bridge) must leave queued transfers funded.
+    fn ensure_spendable(&self, address: &str, amount_ants: u64) -> Result<()> {
+        let balance = self
+            .accounts
+            .get(address)
+            .map_or(0, |account| account.ants_balance);
+        if balance.saturating_sub(self.mempool_debits(address)?) < amount_ants {
+            return Err(anyhow!(
+                "insufficient ANET balance: this needs {amount_ants} ANTS beyond your queued transfers"
+            ));
+        }
+        Ok(())
     }
 
     pub fn has_pending_block_work(&self) -> bool {
@@ -1890,6 +1900,7 @@ impl NodeState {
         }
         // Bridging out to wANET honors the mined-coin vesting schedule.
         self.ensure_vested_for_swap_out(&normalized, total_debit)?;
+        self.ensure_spendable(&normalized, total_debit)?;
 
         // Snapshot validator set before mutable account borrows.
         let validators: Vec<String> = self.eligible_miners.clone();
@@ -2118,6 +2129,7 @@ impl NodeState {
             dex::initial_lp_units(u128::from(anet_amount_ants), u128::from(token_amount_units))?;
 
         let mut account = self.ensure_eligible_account(&provider)?.clone();
+        self.ensure_spendable(&provider, anet_amount_ants)?;
         debit_anet(&mut account, anet_amount_ants)?;
         debit_asset(&mut account, &symbol, token_amount_units)?;
         move_token_registry_balance(
@@ -2171,6 +2183,7 @@ impl NodeState {
         // it honors the mined-coin vesting schedule.
         self.ensure_vested_for_swap_out(&wallet, amount_ants)?;
         let mut account = self.ensure_eligible_account(&wallet)?.clone();
+        self.ensure_spendable(&wallet, amount_ants)?;
         debit_anet(&mut account, amount_ants)?;
         credit_asset(&mut account, WANET_SYMBOL, amount_ants)?;
         credit_wanet_registry_balance(&mut self.token_registry, &wallet, amount_ants)?;
@@ -2247,6 +2260,7 @@ impl NodeState {
         }
 
         let mut account = self.ensure_eligible_account(&provider)?.clone();
+        self.ensure_spendable(&provider, anet_amount_ants)?;
         debit_anet(&mut account, anet_amount_ants)?;
         debit_asset(&mut account, &pool_token_symbol, token_amount_units)?;
         move_token_registry_balance(
@@ -2530,6 +2544,7 @@ impl NodeState {
             u64::try_from(amount_out).map_err(|_| anyhow!("swap output overflowed"))?;
         let mut account = self.ensure_eligible_account(&trader)?.clone();
         if anet_to_token {
+            self.ensure_spendable(&trader, amount_in)?;
             debit_anet(&mut account, amount_in)?;
             credit_asset(&mut account, &pool_token_symbol, amount_out_u64)?;
             move_token_registry_balance(
@@ -3194,6 +3209,13 @@ impl NodeState {
         let miners = self.eligible_miners.clone();
         let mut transactions = self.mempool.clone();
         sort_transactions_for_block(&mut transactions);
+        let dropped = retain_applicable_transactions(&self.accounts, &mut transactions);
+        if dropped > 0 {
+            tracing::warn!(
+                dropped,
+                "dropped queued transfers whose funds were spent before sealing"
+            );
+        }
         let activated_supply_ants = self.pending_activated_supply_ants;
         let pending_block_event = self.pending_block_event.clone();
         let mut events = self.pending_events.clone();
@@ -4242,6 +4264,40 @@ fn is_legacy_blank_genesis_roots(block: &Block) -> bool {
         && block.tpow_proofs.is_empty()
         && block.state_root.is_empty()
         && block.proof_root.is_empty()
+}
+
+/// Drops queued transfers that no longer apply in block order, mirroring
+/// `apply_block`. Otherwise one unfundable transfer fails every block attempt
+/// and stalls the chain, because the mempool is only cleared after a block
+/// is sealed. Returns how many were dropped.
+fn retain_applicable_transactions(
+    accounts: &HashMap<String, AccountState>,
+    transactions: &mut Vec<Transaction>,
+) -> usize {
+    let before = transactions.len();
+    let mut balances: HashMap<String, Option<u64>> = HashMap::new();
+    transactions.retain(|transaction| {
+        let Ok(debit) = transaction.total_debit() else {
+            return false;
+        };
+        let sender = balances
+            .entry(transaction.from.clone())
+            .or_insert_with(|| accounts.get(&transaction.from).map(|a| a.ants_balance));
+        let Some(remaining) = sender.and_then(|balance| balance.checked_sub(debit)) else {
+            return false;
+        };
+        *sender = Some(remaining);
+        let recipient = balances
+            .entry(transaction.to.clone())
+            .or_insert_with(|| accounts.get(&transaction.to).map(|a| a.ants_balance));
+        *recipient = Some(
+            recipient
+                .unwrap_or(0)
+                .saturating_add(transaction.amount_ants),
+        );
+        true
+    });
+    before - transactions.len()
 }
 
 fn apply_block(accounts: &mut HashMap<String, AccountState>, block: &Block) -> Result<()> {
@@ -5633,6 +5689,38 @@ mod tests {
             sessions,
             asset_balances: std::collections::HashMap::new(),
         }
+    }
+
+    #[test]
+    fn unfunded_queued_transfers_are_dropped_instead_of_failing_the_block() {
+        let a = "ANETAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA";
+        let b = "ANETBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBB";
+        let mut accounts = HashMap::new();
+        let mut funded = account(a, 0);
+        funded.ants_balance = 5_000;
+        accounts.insert(a.to_owned(), funded);
+
+        // a -> b (4,000 debit); b forwards using that credit (3,000 debit);
+        // a's second transfer (1,500) exceeds the 1,000 a has left.
+        let mut first = tx(a, 1, 10, "h1");
+        first.to = b.to_owned();
+        first.amount_ants = 3_000;
+        let mut second = tx(b, 1, 11, "h2");
+        second.amount_ants = 2_000;
+        let mut third = tx(a, 2, 12, "h3");
+        third.amount_ants = 500;
+        let mut transactions = vec![first, second, third];
+
+        assert_eq!(
+            super::retain_applicable_transactions(&accounts, &mut transactions),
+            1
+        );
+        let kept: Vec<_> = transactions.iter().map(|t| t.tx_hash.as_str()).collect();
+        assert_eq!(kept, ["h1", "h2"]);
+        let block = historical_block(1, "GENESIS", transactions);
+        super::apply_block(&mut accounts, &block).expect("filtered block applies");
+        assert_eq!(accounts[a].ants_balance, 1_000);
+        assert_eq!(accounts[b].ants_balance, 0);
     }
 
     #[test]

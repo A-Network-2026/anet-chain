@@ -7,7 +7,7 @@ use std::{
 
 use anyhow::Result;
 use axum::{
-    extract::{Path, Query, State as AxumState},
+    extract::{DefaultBodyLimit, Path, Query, State as AxumState},
     http::{
         header::{HeaderName, ACCEPT, CACHE_CONTROL, CONTENT_TYPE, COOKIE, SET_COOKIE, USER_AGENT},
         HeaderMap, HeaderValue, Method, StatusCode,
@@ -1055,8 +1055,14 @@ pub async fn run_server(state: SharedState, bind_addr: SocketAddr) -> Result<()>
         .route("/domains/market/buy", domain_route("ant_buy"))
         .route("/domains/market/bid", domain_route("ant_bid"))
         .route("/domains/market/settle", domain_route("ant_settle"))
-        .route("/app/activity", post(post_app_activity))
-        .route("/ui/activity", post(post_app_activity))
+        .route(
+            "/app/activity",
+            post(post_app_activity).layer(DefaultBodyLimit::max(APP_ACTIVITY_BODY_LIMIT)),
+        )
+        .route(
+            "/ui/activity",
+            post(post_app_activity).layer(DefaultBodyLimit::max(APP_ACTIVITY_BODY_LIMIT)),
+        )
         .route("/pi/settlement", post(post_pi_settlement))
         .route("/web2/account/:address", get(get_web2_account))
         .route("/account/full/:address", get(get_full_account))
@@ -2029,13 +2035,17 @@ async fn get_blocks(
             .into_response();
     }
 
-    let blocks = match query.limit.filter(|limit| *limit > 0) {
-        Some(limit) => {
-            let mut blocks = state.latest_blocks(limit.min(128));
-            blocks.reverse();
-            blocks
-        }
-        None => state.all_blocks(),
+    let blocks = {
+        // Without a limit this used to serialize the whole chain (~90 MB).
+        // Full history is paged through `from`/`to` above.
+        let limit = query
+            .limit
+            .filter(|limit| *limit > 0)
+            .unwrap_or(128)
+            .min(128);
+        let mut blocks = state.latest_blocks(limit);
+        blocks.reverse();
+        blocks
     };
 
     (
@@ -2491,45 +2501,60 @@ async fn post_app_activity(
         ))
     })?;
     let action = normalize_app_activity_action(&request.action)?;
+    if app_activity_field_too_long(&request) {
+        return Err(bad_request(anyhow::anyhow!(
+            "screen, status and client_version must be at most {APP_ACTIVITY_FIELD_MAX} characters; detail at most {APP_ACTIVITY_DETAIL_MAX}"
+        )));
+    }
 
+    // Every recorded entry is sealed into a block forever, so anonymous or
+    // throwaway-key callers must not be able to write them.
     let wallet = request
         .wallet
         .as_deref()
         .map(str::trim)
         .filter(|value| !value.is_empty())
-        .map(|value| value.to_uppercase());
-
-    if let Some(wallet) = wallet.as_deref() {
-        if let Some(auth) = request.auth.as_ref() {
-            let auth_wallet = verify_bound_action(
-                &context,
-                "app_activity",
-                auth,
-                serde_json::json!({
-                    "route": "app_activity",
-                    "source": source,
-                    "action": action.clone(),
-                    "wallet": wallet,
-                    "screen": request.screen.as_deref().map(str::trim),
-                    "status": request.status.as_deref().map(str::trim),
-                    "client_version": request.client_version.as_deref().map(str::trim),
-                    "detail": request.detail.as_deref().map(str::trim),
-                }),
+        .map(|value| value.to_uppercase())
+        .ok_or_else(|| {
+            unauthorized(
+                "app activity requires a wallet with signed auth or an explorer session".to_owned(),
             )
-            .await?;
-            if auth_wallet != wallet {
-                return Err(unauthorized(
-                    "action wallet must match app activity wallet".to_owned(),
-                ));
-            }
-        } else {
-            let session_wallet = authenticated_wallet_from_headers(&headers);
-            if session_wallet.as_deref() != Some(wallet) {
-                return Err(unauthorized(
-                    "wallet-scoped app activity requires signed auth or matching explorer session"
-                        .to_owned(),
-                ));
-            }
+        })?;
+    if !context.state.read().await.accounts.contains_key(&wallet) {
+        return Err(unauthorized(
+            "app activity is limited to existing L1 accounts".to_owned(),
+        ));
+    }
+
+    if let Some(auth) = request.auth.as_ref() {
+        let auth_wallet = verify_bound_action(
+            &context,
+            "app_activity",
+            auth,
+            serde_json::json!({
+                "route": "app_activity",
+                "source": source,
+                "action": action.clone(),
+                "wallet": wallet,
+                "screen": request.screen.as_deref().map(str::trim),
+                "status": request.status.as_deref().map(str::trim),
+                "client_version": request.client_version.as_deref().map(str::trim),
+                "detail": request.detail.as_deref().map(str::trim),
+            }),
+        )
+        .await?;
+        if auth_wallet != wallet {
+            return Err(unauthorized(
+                "action wallet must match app activity wallet".to_owned(),
+            ));
+        }
+    } else {
+        let session_wallet = authenticated_wallet_from_headers(&headers);
+        if session_wallet.as_deref() != Some(wallet.as_str()) {
+            return Err(unauthorized(
+                "wallet-scoped app activity requires signed auth or matching explorer session"
+                    .to_owned(),
+            ));
         }
     }
 
@@ -2577,7 +2602,7 @@ async fn post_app_activity(
     record_app_activity(
         &context,
         &onchain_action,
-        wallet.as_deref(),
+        Some(&wallet),
         Some(&detail_string),
     )
     .await;
@@ -2656,13 +2681,6 @@ async fn post_admin_bridge_evm_credit(
     // Historical credits remain sealed in blocks and replay normally.
     let one_way_bridge_policy = true;
     if one_way_bridge_policy {
-        record_app_activity(
-            &context,
-            "bridge_evm_credit_rejected_one_way_policy",
-            Some(&request.recipient),
-            Some("/admin/bridge/evm/credit"),
-        )
-        .await;
         return Err((
             StatusCode::GONE,
             Json(ApiError {
@@ -2694,13 +2712,6 @@ async fn post_admin_bridge_evm_credit(
 
     let expected_key = dex_admin_key_required()?;
     if !constant_time_key_eq(request.admin_key.trim(), &expected_key) {
-        record_app_activity(
-            &context,
-            "bridge_evm_credit_rejected_invalid_admin_key",
-            Some(&request.recipient),
-            Some("/admin/bridge/evm/credit"),
-        )
-        .await;
         return Err(unauthorized("invalid admin key".to_owned()));
     }
 
@@ -2865,13 +2876,6 @@ async fn post_admin_evm_activity(
 
     let expected_key = dex_admin_key_required()?;
     if !constant_time_key_eq(request.admin_key.trim(), &expected_key) {
-        record_app_activity(
-            &context,
-            "evm_activity_rejected_invalid_admin_key",
-            request.anet_address.as_deref(),
-            Some("/admin/evm/activity"),
-        )
-        .await;
         return Err(unauthorized("invalid admin key".to_owned()));
     }
 
@@ -2990,13 +2994,6 @@ async fn post_admin_protocol_update(
 
     let expected_key = dex_admin_key_required()?;
     if !constant_time_key_eq(request.admin_key.trim(), &expected_key) {
-        record_app_activity(
-            &context,
-            "protocol_update_rejected_invalid_admin_key",
-            None,
-            Some("/admin/protocol/update"),
-        )
-        .await;
         return Err(unauthorized("invalid admin key".to_owned()));
     }
 
@@ -3116,6 +3113,13 @@ async fn post_bridge_burn(
     Json(request): Json<BridgeBurnRequest>,
 ) -> Result<(StatusCode, Json<BridgeBurnResponse>), (StatusCode, Json<ApiError>)> {
     bridge_burn_enabled()?;
+    // A non-producing node's in-memory balances can be stale, and its burn
+    // rows would still be paid out by the relayer from the shared database.
+    if !crate::consensus_enabled() {
+        return Err(not_found(
+            "bridge burns are accepted only by the block-producing node".to_owned(),
+        ));
+    }
     if request_prefers_html(&headers) {
         return Err(bad_request(
             "HTML requests are not supported for this endpoint",
@@ -5952,7 +5956,7 @@ async fn explorer_dashboard(
         </a>
 "#,
                     slug = territory_slug(&row.country),
-                    country = row.country,
+                    country = escape_html(&row.country),
                     workers = format_integer(row.workers),
                     width = width,
                 )
@@ -6920,9 +6924,24 @@ async fn explorer_room(
     Ok(Html(layout(&format!("Room {}", room.owner_label), &body)))
 }
 
-async fn explorer_blocks(AxumState(context): AxumState<RpcContext>) -> Html<String> {
+#[derive(Debug, Deserialize)]
+struct ExplorerBlocksQuery {
+    #[serde(default)]
+    page: usize,
+}
+
+const EXPLORER_BLOCKS_PAGE_SIZE: usize = 100;
+
+async fn explorer_blocks(
+    Query(query): Query<ExplorerBlocksQuery>,
+    AxumState(context): AxumState<RpcContext>,
+) -> Html<String> {
     let state = context.state.read().await;
-    let blocks = state.all_blocks();
+    let total = state.blocks.len();
+    let pages = total.div_ceil(EXPLORER_BLOCKS_PAGE_SIZE).max(1);
+    let page = query.page.min(pages - 1);
+    let end = total.saturating_sub(page * EXPLORER_BLOCKS_PAGE_SIZE);
+    let blocks = &state.blocks[end.saturating_sub(EXPLORER_BLOCKS_PAGE_SIZE)..end];
 
     let rows = if blocks.is_empty() {
         "<p class=\"muted\">No blocks yet.</p>".to_owned()
@@ -6951,12 +6970,25 @@ async fn explorer_blocks(AxumState(context): AxumState<RpcContext>) -> Html<Stri
                     tx_count = block.transactions.len(),
                     activated_supply = format_integer(block.activated_supply_ants),
                     activated_supply_anet = state::format_anet_fixed(block.activated_supply_ants),
-                    block_kind = block_kind,
+                    block_kind = escape_html(&block_kind),
                 )
             })
             .collect::<Vec<_>>()
             .join("")
     };
+    let mut pager = Vec::new();
+    if page > 0 {
+        pager.push(format!(
+            "<a class=\"action-ghost\" href=\"/explorer/blocks?page={}\">Newer blocks</a>",
+            page - 1
+        ));
+    }
+    if page + 1 < pages {
+        pager.push(format!(
+            "<a class=\"action-ghost\" href=\"/explorer/blocks?page={}\">Older blocks</a>",
+            page + 1
+        ));
+    }
 
     Html(layout(
         "Explorer Blocks",
@@ -6968,11 +7000,15 @@ async fn explorer_blocks(AxumState(context): AxumState<RpcContext>) -> Html<Stri
     <p class="hero-sub muted">A complete colony ledger view with block timestamps, ant-fee totals, and worker settlement activity.</p>
 </section>
 <section class="card section-surface">
-    <div class="section-head"><div><p class="eyebrow">Ledger</p><h2>All Blocks</h2></div><a class="action-ghost" href="/explorer">Colony overview</a></div>
+    <div class="section-head"><div><p class="eyebrow">Ledger</p><h2>Blocks</h2></div><span class="muted">Page {page_number} of {pages}</span><a class="action-ghost" href="/explorer">Colony overview</a></div>
     <div class="list">{rows}</div>
+    <div class="section-head" style="margin-top: 14px;">{pager}</div>
 </section>
 "#,
             rows = rows,
+            page_number = page + 1,
+            pages = pages,
+            pager = pager.join(""),
         ),
     ))
 }
@@ -7067,7 +7103,7 @@ async fn explorer_api(AxumState(context): AxumState<RpcContext>) -> Html<String>
             <span class="muted">Ethereum-style endpoint index, adapted to worker epochs and ANTS accounting.</span>
         </div>
         <div class="list">
-            <a class="list-row" href="/blocks"><span>GET /blocks</span><span>All blocks</span><span>Raw JSON</span><span>Ledger feed</span></a>
+            <a class="list-row" href="/blocks"><span>GET /blocks</span><span>Latest 128 blocks</span><span>Raw JSON</span><span>Ledger feed</span></a>
             <a class="list-row" href="/explorer/blocks"><span>/explorer/blocks</span><span>Human view</span><span>Styled</span><span>Ledger explorer</span></a>
             <a class="list-row" href="/stats/investor"><span>GET /stats/investor</span><span>Metrics</span><span>Raw JSON</span><span>Investor data</span></a>
             <a class="list-row" href="{account_endpoint}"><span>{account_endpoint}</span><span>Wallet state</span><span>Raw JSON</span><span>Account endpoint</span></a>
@@ -7548,7 +7584,7 @@ async fn explorer_block(
 "#,
             height = block.block_height,
             block_kind = if let Some(ref event) = block.block_event {
-                format!("{} Block", event)
+                format!("{} Block", escape_html(event))
             } else if block.transactions.is_empty() {
                 if block.activated_supply_ants > 0 {
                     "Settlement Block".to_string()
@@ -7582,11 +7618,10 @@ async fn explorer_account(
     Path(address): Path<String>,
     AxumState(context): AxumState<RpcContext>,
 ) -> Result<Html<String>, (StatusCode, Json<ApiError>)> {
-    let (onchain, blocks, mempool, summary) = {
+    let (onchain, mempool, summary) = {
         let state = context.state.read().await;
         (
             state.account_view(&address),
-            state.all_blocks(),
             state.mempool.clone(),
             state.network_summary(),
         )
@@ -7642,7 +7677,9 @@ async fn explorer_account(
     let mut pending_incoming_history = Vec::new();
     let mut pending_outgoing_history = Vec::new();
 
-    for block in &blocks {
+    // Scan in place: cloning every block per page view was ~90 MB.
+    let state = context.state.read().await;
+    for block in &state.blocks {
         let mut touched = false;
 
         if block.miners.iter().any(|miner| miner == &address) {
@@ -7680,6 +7717,7 @@ async fn explorer_account(
             last_activity_at = Some(block.epoch_end.to_rfc3339());
         }
     }
+    drop(state);
 
     for tx in &mempool {
         if tx.from == address {
@@ -7930,6 +7968,21 @@ async fn verify_bound_action(
     }
 
     Ok(wallet)
+}
+
+const APP_ACTIVITY_BODY_LIMIT: usize = 16 * 1024;
+const APP_ACTIVITY_FIELD_MAX: usize = 64;
+const APP_ACTIVITY_DETAIL_MAX: usize = 160;
+
+fn app_activity_field_too_long(request: &AppActivityRequest) -> bool {
+    [
+        (request.screen.as_deref(), APP_ACTIVITY_FIELD_MAX),
+        (request.status.as_deref(), APP_ACTIVITY_FIELD_MAX),
+        (request.client_version.as_deref(), APP_ACTIVITY_FIELD_MAX),
+        (request.detail.as_deref(), APP_ACTIVITY_DETAIL_MAX),
+    ]
+    .into_iter()
+    .any(|(value, max)| value.is_some_and(|value| value.trim().chars().count() > max))
 }
 
 fn normalize_app_activity_source(source: &str) -> Option<&'static str> {
@@ -8786,7 +8839,7 @@ fn layout(title: &str, body: &str) -> String {
     </footer>
 </body>
 </html>",
-        title = title,
+        title = escape_html(title),
         body = body,
         account_url = EXPLORER_ACCOUNT_URL,
         dashboard_nav_class = nav_class(title == "Explorer Dashboard"),
@@ -9310,6 +9363,34 @@ PY</pre>
         signature = signature,
     );
     Html(body)
+}
+
+#[cfg(test)]
+mod app_activity_limit_tests {
+    use super::{app_activity_field_too_long, AppActivityRequest};
+
+    fn request(screen: &str, detail: &str) -> AppActivityRequest {
+        AppActivityRequest {
+            source: "web".to_owned(),
+            action: "web_dex_swap".to_owned(),
+            wallet: None,
+            screen: Some(screen.to_owned()),
+            status: None,
+            client_version: None,
+            detail: Some(detail.to_owned()),
+            auth: None,
+        }
+    }
+
+    #[test]
+    fn caps_free_text_fields_that_would_be_sealed_forever() {
+        assert!(!app_activity_field_too_long(&request("dex", "ANET->WANET")));
+        let longest = request(&"s".repeat(64), &"d".repeat(160));
+        assert!(!app_activity_field_too_long(&longest));
+        assert!(app_activity_field_too_long(&request(&"s".repeat(65), "ok")));
+        let long_detail = request("dex", &"d".repeat(161));
+        assert!(app_activity_field_too_long(&long_detail));
+    }
 }
 
 #[cfg(test)]
