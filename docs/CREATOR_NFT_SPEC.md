@@ -1,6 +1,6 @@
 # Creator NFTs — `anet-creator-nft-v1`
 
-Node release: **0.5.0** · Protocol amendment: **v4.10** · Chain: `anet-private-mainnet-1` ·
+Node release: **0.5.0** · Protocol amendment: **5.1** (whitepaper Version 5.1) · Chain: `anet-private-mainnet-1` ·
 Activation: block height **`45,000`** (`src/creator_nft.rs`, `CREATOR_NFT_ACTIVATION_HEIGHT`).
 
 Creator NFTs are native 1/1 artworks on A-Network Layer 1. Owners of a sealed NFT Identity publish

@@ -32,7 +32,7 @@ use crate::{
 pub const STANDARD: &str = "anet-creator-nft-v1";
 pub const EVENT_TYPE: &str = "CreatorNft";
 /// First block of `anet-private-mainnet-1` that may seal a Creator NFT action
-/// (protocol amendment v4.10, node 0.5.0). Changing it is a consensus change.
+/// (protocol amendment 5.1, node 0.5.0). Changing it is a consensus change.
 pub const CREATOR_NFT_ACTIVATION_HEIGHT: u64 = 45_000;
 /// Devnets may move the activation height with this variable. It is ignored on
 /// the published chain (and in unit tests).

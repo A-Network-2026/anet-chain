@@ -4297,7 +4297,7 @@ pub(crate) fn validate_block_sequence(blocks: &[Block], chain_id: &str) -> Resul
 
 /// Protocol amendment rules every node enforces on every block: the fixed
 /// network fee and native NFT Identity records only from the v4.9 amendment
-/// height, and Creator NFT operations only from their activation height (v4.10).
+/// height, and Creator NFT operations only from their activation height (5.1).
 pub(crate) fn validate_amendment_rules(chain_id: &str, block: &Block) -> Result<()> {
     fee::check_block(chain_id, block)?;
     if !fee::is_active(chain_id, block.block_height)

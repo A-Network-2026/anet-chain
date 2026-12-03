@@ -48,7 +48,7 @@ Documentation:
 - `docs/ANRC20_SPEC.md` — the ANRC-20 native token standard
 - `docs/ANT_DOMAINS_SPEC.md` — `.ant` names: registry, resolution and domain marketplace
 - `docs/AMENDMENT_v4.9_NETWORK_FEE_AND_NFT_IDENTITY.md` — fixed 25,000 ANTS network fee and native NFT Identity records (0.4.0)
-- `docs/CREATOR_NFT_SPEC.md` and `docs/AMENDMENT_v4.10_CREATOR_NFTS.md` — Creator NFTs: 1/1 artworks with royalties and an on-chain fixed-price market (0.5.0, from block 45,000)
+- `docs/CREATOR_NFT_SPEC.md` and `docs/AMENDMENT_v5.1_CREATOR_NFTS.md` — Creator NFTs: 1/1 artworks with royalties and an on-chain fixed-price market (0.5.0, from block 45,000)
 - `docs/DEVELOPER_GUIDE.md` — RPC, TypeScript SDK (`sdk/typescript`), wallet and explorer integration
 - `docs/AUDIT_2026-11-13.md` — repository and infrastructure audit
 

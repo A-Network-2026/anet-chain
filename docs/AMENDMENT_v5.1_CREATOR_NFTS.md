@@ -1,4 +1,4 @@
-# Protocol amendment v4.10 — Creator NFTs
+# Protocol amendment 5.1 — Creator NFTs (whitepaper Version 5.1)
 
 Node release: **0.5.0** · Chain: `anet-private-mainnet-1` · Activation: block height **`45,000`**
 (`src/creator_nft.rs`). Blocks below that height are validated with the earlier rules, so the whole
