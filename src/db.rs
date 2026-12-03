@@ -396,7 +396,7 @@ pub async fn load_web2_account(client: &Client, address: &str) -> Result<Option<
     } else {
         "0::bigint"
     };
-    let query = build_ledger_query(
+    let query = build_ledger_query_scoped(
         &capabilities,
         &format!(
             r#"
@@ -412,6 +412,7 @@ pub async fn load_web2_account(client: &Client, address: &str) -> Result<Option<
             min_sessions = MIN_SESSIONS_FOR_ANET,
             referrals_expr = referrals_expr,
         ),
+        true,
     );
 
     let row = client
@@ -997,6 +998,17 @@ async fn table_exists(client: &Client, table_name: &str) -> Result<bool> {
 }
 
 fn build_ledger_query(capabilities: &LedgerCapabilities, selection_sql: &str) -> String {
+    build_ledger_query_scoped(capabilities, selection_sql, false)
+}
+
+/// With `single_wallet` the ledger and its session count only cover the users whose wallet is `$1`,
+/// so an account lookup does not aggregate the mining sessions of the whole user base (30+ seconds
+/// on mainnet, longer than any explorer budget).
+fn build_ledger_query_scoped(
+    capabilities: &LedgerCapabilities,
+    selection_sql: &str,
+    single_wallet: bool,
+) -> String {
     let wallet_address_expr = if capabilities.has_migration_wallet_address {
         "COALESCE(NULLIF(BTRIM(u.wallet_address), ''), NULLIF(BTRIM(u.migration_wallet_address), ''))"
     } else {
@@ -1041,6 +1053,13 @@ fn build_ledger_query(capabilities: &LedgerCapabilities, selection_sql: &str) ->
     } else {
         "WHERE ms.is_completed = true"
     };
+    let (users_source, session_scope) = if single_wallet {
+        let users = format!("(SELECT * FROM users u WHERE {wallet_address_expr} = $1)");
+        let scope = format!("WHERE ms.user_id IN (SELECT u.id FROM {users} u)");
+        (users, scope)
+    } else {
+        ("users".to_owned(), String::new())
+    };
 
     format!(
         r#"
@@ -1049,6 +1068,7 @@ fn build_ledger_query(capabilities: &LedgerCapabilities, selection_sql: &str) ->
                 ms.user_id,
                 COUNT(ms.id) FILTER ({completed_sessions_filter})::bigint AS completed_sessions
             FROM mining_sessions ms
+            {session_scope}
             GROUP BY ms.user_id
         ),
         ledger AS (
@@ -1067,7 +1087,7 @@ fn build_ledger_query(capabilities: &LedgerCapabilities, selection_sql: &str) ->
                     {successful_sessions_expr},
                     COALESCE(sc.completed_sessions, 0)::bigint
                 ) AS effective_sessions
-            FROM users u
+            FROM {users_source} u
             LEFT JOIN session_counts sc
                 ON u.id = sc.user_id
         )
@@ -1077,6 +1097,8 @@ fn build_ledger_query(capabilities: &LedgerCapabilities, selection_sql: &str) ->
         total_sessions_expr = total_sessions_expr,
         successful_sessions_expr = successful_sessions_expr,
         completed_sessions_filter = completed_sessions_filter,
+        session_scope = session_scope,
+        users_source = users_source,
         stored_ants_balance_expr = stored_ants_balance_expr,
         is_banned_expr = is_banned_expr,
         is_deleted_expr = is_deleted_expr,
@@ -2267,4 +2289,37 @@ pub async fn ensure_chain_initialized(
 
     tracing::info!("Created genesis block");
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const ALL: LedgerCapabilities = LedgerCapabilities {
+        has_ant_balance: true,
+        has_ants_balance: true,
+        has_is_banned: true,
+        has_is_deleted: true,
+        has_is_flagged: true,
+        has_migration_wallet_address: true,
+        has_ms_is_flagged: true,
+        has_successful_sessions: true,
+        has_total_sessions: true,
+        has_referred_by: true,
+    };
+
+    #[test]
+    fn account_lookup_counts_only_the_sessions_of_that_wallet() {
+        let wallet = "COALESCE(NULLIF(BTRIM(u.wallet_address), ''), NULLIF(BTRIM(u.migration_wallet_address), ''))";
+        let users = format!("(SELECT * FROM users u WHERE {wallet} = $1)");
+        let scoped = build_ledger_query_scoped(&ALL, "SELECT * FROM ledger", true);
+        assert!(scoped.contains(&format!("WHERE ms.user_id IN (SELECT u.id FROM {users} u)")));
+        assert!(scoped.contains(&format!(
+            "FROM {users} u\n            LEFT JOIN session_counts sc"
+        )));
+
+        let full = build_ledger_query(&ALL, "SELECT * FROM ledger");
+        assert!(!full.contains("$1"));
+        assert!(full.contains("FROM users u\n            LEFT JOIN session_counts sc"));
+    }
 }

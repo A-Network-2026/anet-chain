@@ -8456,7 +8456,7 @@ async fn load_web2_account_fast(
     }
 
     let timeout_window = explorer_db_timeout();
-    let client = timeout(timeout_window, db::connect())
+    let client = timeout(timeout_window, explorer_read_client(timeout_window))
         .await
         .map_err(|_| {
             service_unavailable(format!(
