@@ -8011,6 +8011,41 @@ fn explorer_db_timeout() -> Duration {
 /// /explorer/colonies/<slug> to return 503
 /// "failed to load room profiles for colony <name>".
 /// Mirrors the same pattern already used by `explorer_dashboard_db_timeout`.
+/// Heavy explorer reads (territory, colony and room aggregations, dashboard fallbacks) never use the
+/// shared client: block persistence runs on it while the consensus task holds the state lock, so a
+/// slow read queued ahead of it froze the whole node (Dec 3, 2026: a 23-minute territory query).
+/// Each read gets its own connection, a server-side statement timeout equal to its budget, and one
+/// of two slots so crawlers cannot open unbounded connections.
+static EXPLORER_READ_SLOTS: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(2);
+
+struct ExplorerReadClient {
+    client: tokio_postgres::Client,
+    _slot: tokio::sync::SemaphorePermit<'static>,
+}
+
+impl std::ops::Deref for ExplorerReadClient {
+    type Target = tokio_postgres::Client;
+
+    fn deref(&self) -> &Self::Target {
+        &self.client
+    }
+}
+
+async fn explorer_read_client(budget: Duration) -> Result<ExplorerReadClient> {
+    let slot = EXPLORER_READ_SLOTS.acquire().await?;
+    let client = db::connect_fresh().await?;
+    client
+        .batch_execute(&format!(
+            "SET statement_timeout = {}",
+            budget.as_millis().max(1)
+        ))
+        .await?;
+    Ok(ExplorerReadClient {
+        client,
+        _slot: slot,
+    })
+}
+
 fn explorer_detail_db_timeout() -> Duration {
     explorer_db_timeout().max(Duration::from_millis(8000))
 }
@@ -8273,7 +8308,7 @@ async fn load_territory_colony_usage_fast(
     }
 
     let timeout_window = explorer_db_timeout();
-    let client = timeout(timeout_window, db::connect())
+    let client = timeout(timeout_window, explorer_read_client(timeout_window))
         .await
         .map_err(|_| {
             service_unavailable(format!(
@@ -8311,7 +8346,7 @@ async fn load_territory_room_profiles_fast(
     }
 
     let timeout_window = explorer_detail_db_timeout();
-    let client = timeout(timeout_window, db::connect())
+    let client = timeout(timeout_window, explorer_read_client(timeout_window))
         .await
         .map_err(|_| {
             service_unavailable(format!(
@@ -8349,7 +8384,7 @@ async fn load_colony_room_profiles_fast(
     }
 
     let timeout_window = explorer_detail_db_timeout();
-    let client = timeout(timeout_window, db::connect())
+    let client = timeout(timeout_window, explorer_read_client(timeout_window))
         .await
         .map_err(|_| {
             service_unavailable(format!(
@@ -8385,7 +8420,7 @@ async fn load_colony_room_profile_fast(
     }
 
     let timeout_window = explorer_db_timeout();
-    let client = timeout(timeout_window, db::connect())
+    let client = timeout(timeout_window, explorer_read_client(timeout_window))
         .await
         .map_err(|_| {
             service_unavailable(format!(
@@ -8549,8 +8584,10 @@ async fn try_load_network_stats_snapshot_fast() -> Option<db::NetworkStatsSnapsh
 
     let timeout_window = explorer_network_stats_soft_timeout();
     let snapshot = timeout(timeout_window, async {
-        let client = db::connect().await.map_err(service_unavailable)?;
-        db::load_network_stats_snapshot(client.as_ref())
+        let client = explorer_read_client(timeout_window)
+            .await
+            .map_err(service_unavailable)?;
+        db::load_network_stats_snapshot(&client)
             .await
             .map_err(service_unavailable)
     })
@@ -8598,8 +8635,10 @@ async fn try_load_explorer_community_snapshot_fast() -> Option<db::ExplorerCommu
 
     let timeout_window = explorer_community_soft_timeout();
     let snapshot = timeout(timeout_window, async {
-        let client = db::connect().await.map_err(service_unavailable)?;
-        db::load_explorer_community_snapshot(client.as_ref())
+        let client = explorer_read_client(timeout_window)
+            .await
+            .map_err(service_unavailable)?;
+        db::load_explorer_community_snapshot(&client)
             .await
             .map_err(service_unavailable)
     })
