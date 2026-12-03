@@ -51,7 +51,14 @@ async function sealedSince(fromCount: number): Promise<Block[]> {
   }
   return (await client.blocks(fromCount, head.block_count - 1)) as Block[];
 }
-const tick = () => client.post("/app/activity", { source: "web", action: "devnet_tick" });
+/** Signed app activity from A, an existing L1 account: fee-exempt work that makes the producer seal a block. */
+let activityNonce = Date.now();
+function activity(action: string) {
+  const payload = { route: "app_activity", source: "web", action, wallet: A, screen: null, status: null, client_version: null, detail: null };
+  activityNonce += 1;
+  return client.post("/app/activity", { source: "web", action, wallet: A, auth: signAction(KEY_A, "app_activity", payload, { chainId, nonce: activityNonce }) });
+}
+const tick = () => activity("devnet_tick");
 
 function claim(key: string, owner = addressFromPrivateKey(key), nonce = Date.now()) {
   const digest = createHash("sha256").update(`anet-nft-identity-v1|${owner}`).digest("hex");
@@ -87,7 +94,7 @@ if (phase === "pre") {
 
   await client.transfer(KEY_C, A, 100_000, "fixed fee transfer");
   await client.transferToken(KEY_A, "DEVT", C, 10);
-  await client.post("/app/activity", { source: "web", action: "devnet_exempt" });
+  await activity("devnet_exempt");
   const blocks = await sealedSince(start);
   const fees = blocks.flatMap((b) => b.events.filter((e) => e.event_type === "NetworkFee"));
   const txFees = blocks.flatMap((b) => b.transactions.map((t) => t.fee_ants));

@@ -28,6 +28,7 @@ use tokio::sync::RwLock;
 
 use crate::{
     block::Block,
+    creator_nft::{self, CreatorNftRegistry},
     domain::{self, DomainRegistry},
     ledger::{LedgerReport, LedgerVerifier},
     state::SyncHead,
@@ -553,6 +554,11 @@ fn rpc_router(shared: Shared) -> Router {
         .route("/domains/market", get(rpc_domain_market))
         .route("/identity/nft/id/:identity_id", get(rpc_nft_identity_by_id))
         .route("/identity/nft/owner/:wallet", get(rpc_nft_identity_by_owner))
+        .route("/creator-nft/config", get(rpc_creator_nft_config))
+        .route("/creator-nft/token/:token_id", get(rpc_creator_nft_token))
+        .route("/creator-nft/owner/:wallet", get(rpc_creator_nfts_by_owner))
+        .route("/creator-nft/creator/:wallet", get(rpc_creator_nfts_by_creator))
+        .route("/creator-nft/listings", get(rpc_creator_nft_listings))
         .route("/network/seeds", get(rpc_seeds))
         .with_state(shared)
 }
@@ -810,6 +816,122 @@ async fn rpc_domain_market(
         "escrow_ants": escrow,
         "open_bids_ants": open_bids,
     }))
+    .into_response()
+}
+
+// Creator NFT reads answered from this node's own verified registry, in the
+// same shape as the producer (`docs/CREATOR_NFT_SPEC.md` §6).
+
+fn with_creator_nfts<T>(follower: &Follower, read: impl FnOnce(&CreatorNftRegistry) -> T) -> T {
+    match follower.ledger.as_ref() {
+        Some(ledger) => read(ledger.creator_nfts()),
+        None => read(&CreatorNftRegistry::default()),
+    }
+}
+
+#[derive(Deserialize)]
+struct PageQuery {
+    limit: Option<String>,
+    offset: Option<String>,
+}
+
+impl PageQuery {
+    fn page(&self) -> Result<creator_nft::Page, Response> {
+        creator_nft::Page::parse(self.limit.as_deref(), self.offset.as_deref())
+            .map_err(bad_request)
+    }
+}
+
+async fn rpc_creator_nft_config(State(shared): State<Shared>) -> Response {
+    let follower = shared.read().await;
+    let next_block_height = follower
+        .tip
+        .as_ref()
+        .map_or(0, |tip| tip.block_height.saturating_add(1));
+    let chain_id = follower.chain_id.clone().unwrap_or_default();
+    Json(creator_nft::config_json(&chain_id, next_block_height)).into_response()
+}
+
+async fn rpc_creator_nft_token(
+    State(shared): State<Shared>,
+    UrlPath(token_id): UrlPath<String>,
+) -> Response {
+    let token_id = token_id.trim().to_uppercase();
+    if !creator_nft::is_token_id(&token_id) {
+        return bad_request("token_id must be ACN- followed by 20 hex characters");
+    }
+    let follower = shared.read().await;
+    match with_creator_nfts(&follower, |nfts| nfts.view(&token_id)) {
+        Some(view) => Json(view).into_response(),
+        None => (
+            StatusCode::NOT_FOUND,
+            Json(serde_json::json!({ "error": format!("Creator NFT {token_id} not found") })),
+        )
+            .into_response(),
+    }
+}
+
+async fn rpc_creator_nfts_by_owner(
+    State(shared): State<Shared>,
+    UrlPath(wallet): UrlPath<String>,
+    Query(query): Query<PageQuery>,
+) -> Response {
+    creator_nft_wallet_page(&shared, &wallet, &query, false).await
+}
+
+async fn rpc_creator_nfts_by_creator(
+    State(shared): State<Shared>,
+    UrlPath(wallet): UrlPath<String>,
+    Query(query): Query<PageQuery>,
+) -> Response {
+    creator_nft_wallet_page(&shared, &wallet, &query, true).await
+}
+
+async fn creator_nft_wallet_page(
+    shared: &Shared,
+    wallet: &str,
+    query: &PageQuery,
+    created: bool,
+) -> Response {
+    let wallet = wallet.trim().to_uppercase();
+    if !is_valid_anet_wallet(&wallet) {
+        return bad_request("invalid ANET wallet address");
+    }
+    let page = match query.page() {
+        Ok(page) => page,
+        Err(response) => return response,
+    };
+    let follower = shared.read().await;
+    let (total, tokens) = with_creator_nfts(&follower, |nfts| {
+        if created {
+            nfts.created_by(&wallet, page)
+        } else {
+            nfts.owned_by(&wallet, page)
+        }
+    });
+    Json(creator_nft::page_json(
+        Some(&wallet),
+        "tokens",
+        total,
+        page,
+        tokens,
+    ))
+    .into_response()
+}
+
+async fn rpc_creator_nft_listings(
+    State(shared): State<Shared>,
+    Query(query): Query<PageQuery>,
+) -> Response {
+    let page = match query.page() {
+        Ok(page) => page,
+        Err(response) => return response,
+    };
+    let follower = shared.read().await;
+    let (total, listings) = with_creator_nfts(&follower, |nfts| nfts.listings(page));
+    Json(creator_nft::page_json(
+        None, "listings", total, page, listings,
+    ))
     .into_response()
 }
 

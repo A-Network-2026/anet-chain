@@ -3,6 +3,7 @@ mod bitcoin;
 mod block;
 mod bridge_vault;
 mod consensus;
+mod creator_nft;
 mod db;
 mod dex;
 mod domain;

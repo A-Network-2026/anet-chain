@@ -27,7 +27,9 @@ use tower_http::{
 };
 
 use crate::{
-    bridge_vault, db,
+    bridge_vault,
+    creator_nft::{self, CreatorNftView},
+    db,
     domain::{self, DomainView},
     events::ChainEvent,
     state::{self, AccountView, DomainHistoryEntry, SharedState},
@@ -660,6 +662,35 @@ struct DomainListQuery {
     limit: Option<usize>,
 }
 
+/// Body of every Creator NFT mutation. Which fields are required, and how
+/// they enter the signed payload, depends on the action (`creator_nft_post`).
+#[derive(Debug, Deserialize)]
+struct CreatorNftActionRequest {
+    auth: SignedActionAuthorization,
+    #[serde(default)]
+    token_id: Option<String>,
+    #[serde(default)]
+    content_hash: Option<String>,
+    #[serde(default)]
+    metadata_hash: Option<String>,
+    #[serde(default)]
+    royalty_bps: Option<JsonU64Amount>,
+    #[serde(default)]
+    to: Option<String>,
+    #[serde(default)]
+    price_ants: Option<JsonU64Amount>,
+}
+
+/// Raw `limit` / `offset`, parsed by `creator_nft::Page` so a malformed value
+/// gets the JSON error shape.
+#[derive(Debug, Deserialize, Default)]
+struct CreatorNftPageQuery {
+    #[serde(default)]
+    limit: Option<String>,
+    #[serde(default)]
+    offset: Option<String>,
+}
+
 #[derive(Debug, Deserialize)]
 struct AppActivityRequest {
     source: String,
@@ -878,6 +909,7 @@ struct NetworkConsensusResponse {
     ant_domains: serde_json::Value,
     network_fee: serde_json::Value,
     nft_identity: serde_json::Value,
+    creator_nft: serde_json::Value,
 }
 
 #[derive(Debug, Serialize)]
@@ -1057,6 +1089,16 @@ pub async fn run_server(state: SharedState, bind_addr: SocketAddr) -> Result<()>
         .route("/domains/market/buy", domain_route("ant_buy"))
         .route("/domains/market/bid", domain_route("ant_bid"))
         .route("/domains/market/settle", domain_route("ant_settle"))
+        .route("/creator-nft/config", get(get_creator_nft_config))
+        .route("/creator-nft/token/:token_id", get(get_creator_nft_token))
+        .route("/creator-nft/owner/:wallet", get(get_creator_nfts_by_owner))
+        .route("/creator-nft/creator/:wallet", get(get_creator_nfts_by_creator))
+        .route("/creator-nft/listings", get(get_creator_nft_listings))
+        .route("/creator-nft/mint", creator_nft_route("cnft_mint"))
+        .route("/creator-nft/transfer", creator_nft_route("cnft_transfer"))
+        .route("/creator-nft/list", creator_nft_route("cnft_list"))
+        .route("/creator-nft/cancel", creator_nft_route("cnft_cancel"))
+        .route("/creator-nft/buy", creator_nft_route("cnft_buy"))
         .route(
             "/app/activity",
             post(post_app_activity).layer(DefaultBodyLimit::max(APP_ACTIVITY_BODY_LIMIT)),
@@ -1277,6 +1319,7 @@ async fn get_network_capabilities(AxumState(context): AxumState<RpcContext>) -> 
             "external_bridge_commitments",
             "fixed_network_fee",
             "nft_identity_records",
+            "creator_nfts",
         ],
         tpow: TpowCapabilityResponse {
             status: "active_for_validator_proof_inclusion",
@@ -1397,6 +1440,7 @@ async fn get_network_consensus(AxumState(context): AxumState<RpcContext>) -> imp
                 "anrc20_supply_identity_and_signed_authorizations",
                 "ant_domain_rules_signatures_and_escrow_backing",
                 "blocks_signed_by_pinned_producer",
+                "creator_nft_rules_signatures_and_fees",
             ],
             block_producer: crate::block::producer_address(),
         },
@@ -1434,6 +1478,23 @@ async fn get_network_consensus(AxumState(context): AxumState<RpcContext>) -> imp
             "native_anet_moved": 0,
             "network_fee_ants": 0,
             "activation_height": crate::fee::amendment_height(&chain_id),
+        }),
+        creator_nft: serde_json::json!({
+            "spec": "docs/CREATOR_NFT_SPEC.md",
+            "standard": creator_nft::STANDARD,
+            "event_type": creator_nft::EVENT_TYPE,
+            "activation_height": creator_nft::activation_height(&chain_id),
+            "token_id": "ACN- + first 20 uppercase hex of sha256(\"anet-creator-nft-v1|\" + CREATOR + \"|\" + content_hash)",
+            "edition": "1/1; content_hash unique across all Creator NFTs",
+            "minter": "owner of an NFT Identity sealed in an earlier block",
+            "royalty_bps": [0, creator_nft::MAX_ROYALTY_BPS],
+            "royalty": "floor(price_ants * royalty_bps / 10000) to the creator on every sale; the seller receives the rest",
+            "listing": "fixed price in ANTS, one per token, replaced by a new listing, removed by transfer, cancel or sale",
+            "price_ants": [creator_nft::MIN_PRICE_ANTS, creator_nft::MAX_PRICE_ANTS],
+            "buyer": "not the owner; same eligibility and spendable-balance rules as ant_buy; price_ants must equal the listing price",
+            "signed_actions": creator_nft::OPERATIONS.iter().map(|(_, action)| *action).collect::<Vec<_>>(),
+            "network_fee": "every signed action is a network-fee route (see network_fee)",
+            "platform_fee_ants": 0,
         }),
     })
 }
@@ -2180,6 +2241,9 @@ fn chain_event_wallet_match(event: &ChainEvent, address: &str) -> bool {
         "AntDomain" => ["actor", "from", "to", "refund_to", "address"]
             .iter()
             .any(|key| event.attributes.get(*key).map(String::as_str) == Some(address)),
+        creator_nft::EVENT_TYPE => ["actor", "from", "to", "creator"]
+            .iter()
+            .any(|key| event.attributes.get(*key).map(String::as_str) == Some(address)),
         _ => false,
     }
 }
@@ -2260,6 +2324,24 @@ fn describe_chain_event(event: &ChainEvent, address: &str) -> (String, String, S
                 "bid" => format!("Bid {} ANTS on {name}", get("amount_ants")),
                 _ if get("to").is_empty() => format!("Auction of {name} closed without bids"),
                 _ => format!("Auction of {name} settled for {} ANTS", get("price_ants")),
+            };
+            (text, "activity".to_owned(), get("from"), get("to"))
+        }
+        creator_nft::EVENT_TYPE => {
+            let token_id = get("token_id");
+            let text = match get("op").as_str() {
+                "mint" => format!("Published Creator NFT {token_id}"),
+                "transfer" => format!("Transferred Creator NFT {token_id} to {}", get("to")),
+                "list" => format!(
+                    "Listed Creator NFT {token_id} for {} ANTS",
+                    get("price_ants")
+                ),
+                "cancel" => format!("Cancelled the listing of Creator NFT {token_id}"),
+                _ => format!(
+                    "Creator NFT {token_id} sold for {} ANTS ({} ANTS royalty to the creator)",
+                    get("price_ants"),
+                    get("royalty_ants")
+                ),
             };
             (text, "activity".to_owned(), get("from"), get("to"))
         }
@@ -4954,6 +5036,163 @@ async fn get_domain_market(
         "escrow_ants": state.accounts.get(domain::ESCROW_ADDRESS).map_or(0, |account| account.ants_balance),
         "open_bids_ants": state.domains.escrow_total().to_string(),
     })))
+}
+
+fn creator_nft_route(action: &'static str) -> axum::routing::MethodRouter<RpcContext> {
+    post(
+        move |context: AxumState<RpcContext>, Json(request): Json<CreatorNftActionRequest>| {
+            creator_nft_post(context, action, request)
+        },
+    )
+}
+
+/// Signed Creator NFT mutation (`docs/CREATOR_NFT_SPEC.md` §5), through the
+/// same envelope path as `.ant` operations: the signed payload must equal the
+/// payload rebuilt from the request, its nonce is recorded and re-checked
+/// under the state lock, and the network fee is charged atomically.
+async fn creator_nft_post(
+    AxumState(context): AxumState<RpcContext>,
+    action: &'static str,
+    request: CreatorNftActionRequest,
+) -> ApiResult<(StatusCode, Json<CreatorNftView>)> {
+    let op = creator_nft::op_for_action(action)
+        .ok_or_else(|| bad_request(format!("unknown Creator NFT action {action}")))?;
+    {
+        let state = context.state.read().await;
+        creator_nft::check_active(&state.chain_id, state.next_block_height())
+            .map_err(bad_request)?;
+    }
+    let upper = |value: &Option<String>| value.as_deref().map(|v| v.trim().to_uppercase().into());
+    let lower = |value: &Option<String>| {
+        value
+            .as_deref()
+            .map(|v| v.trim().to_ascii_lowercase().into())
+    };
+    let mut payload = serde_json::json!({ "route": action });
+    for key in creator_nft::signed_fields(op) {
+        let value = match *key {
+            "token_id" => upper(&request.token_id),
+            "to" => upper(&request.to),
+            "content_hash" => lower(&request.content_hash),
+            "metadata_hash" => lower(&request.metadata_hash),
+            "royalty_bps" => request
+                .royalty_bps
+                .as_ref()
+                .map(JsonU64Amount::payload_value),
+            _ => request
+                .price_ants
+                .as_ref()
+                .map(JsonU64Amount::payload_value),
+        };
+        payload[*key] = value.ok_or_else(|| bad_request(format!("{key} is required")))?;
+    }
+    // Malformed fields are refused before the nonce is recorded.
+    creator_nft::check_request(op, &payload).map_err(bad_request)?;
+
+    let wallet = verify_bound_action(&context, action, &request.auth, payload).await?;
+    let mut state = context.state.write().await;
+    state
+        .sealed_action_nonces
+        .check(&wallet, action, request.auth.nonce)
+        .map_err(conflict)?;
+    let view = state
+        .with_network_fee(&wallet, action, &request.auth, |state| {
+            state.creator_nft_action(action, &wallet, &request.auth)
+        })
+        .map_err(bad_request)?;
+    state
+        .sealed_action_nonces
+        .record(&wallet, action, request.auth.nonce);
+    // Accepted: a committed operation always has a token view.
+    let view = view.ok_or_else(|| service_unavailable("accepted, but the token view is unavailable"))?;
+    let status = if action == "cnft_mint" {
+        StatusCode::CREATED
+    } else {
+        StatusCode::OK
+    };
+    Ok((status, Json(view)))
+}
+
+fn creator_nft_page_param(query: &CreatorNftPageQuery) -> ApiResult<creator_nft::Page> {
+    creator_nft::Page::parse(query.limit.as_deref(), query.offset.as_deref()).map_err(bad_request)
+}
+
+async fn get_creator_nft_config(AxumState(context): AxumState<RpcContext>) -> impl IntoResponse {
+    let state = context.state.read().await;
+    Json(creator_nft::config_json(
+        &state.chain_id,
+        state.next_block_height(),
+    ))
+}
+
+async fn get_creator_nft_token(
+    Path(token_id): Path<String>,
+    AxumState(context): AxumState<RpcContext>,
+) -> ApiResult<Json<CreatorNftView>> {
+    let token_id = token_id.trim().to_uppercase();
+    if !creator_nft::is_token_id(&token_id) {
+        return Err(bad_request(
+            "token_id must be ACN- followed by 20 hex characters",
+        ));
+    }
+    let state = context.state.read().await;
+    state
+        .creator_nft_view(&token_id)
+        .map(Json)
+        .ok_or_else(|| not_found(format!("Creator NFT {token_id} not found")))
+}
+
+async fn get_creator_nfts_by_owner(
+    Path(wallet): Path<String>,
+    Query(query): Query<CreatorNftPageQuery>,
+    AxumState(context): AxumState<RpcContext>,
+) -> ApiResult<Json<serde_json::Value>> {
+    creator_nft_wallet_page(&context, &wallet, &query, false).await
+}
+
+async fn get_creator_nfts_by_creator(
+    Path(wallet): Path<String>,
+    Query(query): Query<CreatorNftPageQuery>,
+    AxumState(context): AxumState<RpcContext>,
+) -> ApiResult<Json<serde_json::Value>> {
+    creator_nft_wallet_page(&context, &wallet, &query, true).await
+}
+
+async fn creator_nft_wallet_page(
+    context: &RpcContext,
+    wallet: &str,
+    query: &CreatorNftPageQuery,
+    created: bool,
+) -> ApiResult<Json<serde_json::Value>> {
+    let wallet = domain_wallet_param(wallet)?;
+    let page = creator_nft_page_param(query)?;
+    let state = context.state.read().await;
+    let (total, mut tokens) = if created {
+        state.creator_nfts.created_by(&wallet, page)
+    } else {
+        state.creator_nfts.owned_by(&wallet, page)
+    };
+    state.mark_creator_nft_pending(&mut tokens);
+    Ok(Json(creator_nft::page_json(
+        Some(&wallet),
+        "tokens",
+        total,
+        page,
+        tokens,
+    )))
+}
+
+async fn get_creator_nft_listings(
+    Query(query): Query<CreatorNftPageQuery>,
+    AxumState(context): AxumState<RpcContext>,
+) -> ApiResult<Json<serde_json::Value>> {
+    let page = creator_nft_page_param(&query)?;
+    let state = context.state.read().await;
+    let (total, mut listings) = state.creator_nfts.listings(page);
+    state.mark_creator_nft_pending(&mut listings);
+    Ok(Json(creator_nft::page_json(
+        None, "listings", total, page, listings,
+    )))
 }
 
 async fn post_pi_settlement(
@@ -9529,6 +9768,33 @@ mod account_activity_tests {
 
         let (_desc, direction_as_receiver, _, _) = describe_chain_event(&e, "ANETRECEIVER");
         assert_eq!(direction_as_receiver, "incoming");
+    }
+
+    #[test]
+    fn creator_nft_sale_shows_for_buyer_seller_and_creator() {
+        let e = event(
+            crate::creator_nft::EVENT_TYPE,
+            &[
+                ("op", "buy"),
+                ("token_id", "ACN-6C3E44EB491C5F619A2C"),
+                ("actor", "ANETBUYER"),
+                ("from", "ANETSELLER"),
+                ("to", "ANETBUYER"),
+                ("creator", "ANETCREATOR"),
+                ("price_ants", "50000"),
+                ("royalty_ants", "2500"),
+            ],
+        );
+        for wallet in ["ANETBUYER", "ANETSELLER", "ANETCREATOR"] {
+            assert!(chain_event_wallet_match(&e, wallet), "{wallet}");
+        }
+        assert!(!chain_event_wallet_match(&e, "ANETBYSTANDER"));
+        let (description, _, from, to) = describe_chain_event(&e, "ANETCREATOR");
+        assert_eq!(
+            description,
+            "Creator NFT ACN-6C3E44EB491C5F619A2C sold for 50000 ANTS (2500 ANTS royalty to the creator)"
+        );
+        assert_eq!((from.as_str(), to.as_str()), ("ANETSELLER", "ANETBUYER"));
     }
 }
 

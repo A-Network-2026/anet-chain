@@ -15,7 +15,7 @@ use serde_json::Value;
 
 use crate::{
     block::Block,
-    domain,
+    creator_nft, domain,
     events::ChainEvent,
     transaction::{is_valid_anet_wallet, SignedActionAuthorization},
 };
@@ -46,6 +46,11 @@ pub const FEE_ROUTES: &[&str] = &[
     "ant_buy",
     "ant_bid",
     "ant_settle",
+    "cnft_mint",
+    "cnft_transfer",
+    "cnft_list",
+    "cnft_cancel",
+    "cnft_buy",
 ];
 
 struct Amendment {
@@ -159,8 +164,9 @@ pub fn check_block(chain_id: &str, block: &Block) -> Result<()> {
             );
         }
     }
-    // ANRC-20 and `.ant` operations seal their signed authorization, so the
-    // payment of their fee is checked against the signer's own payload.
+    // ANRC-20, `.ant` and Creator NFT operations seal their signed
+    // authorization, so the payment of their fee is checked against the
+    // signer's own payload.
     for event in &block.events {
         let Some((route, auth)) = sealed_authorization(event)? else {
             continue;
@@ -185,6 +191,12 @@ fn sealed_authorization(event: &ChainEvent) -> Result<Option<(String, SignedActi
             let op = event.attributes.get("op").map(String::as_str).unwrap_or("");
             domain::action_for_op(op)
                 .ok_or_else(|| anyhow!("unknown .ant operation {op:?}"))?
+                .to_owned()
+        }
+        creator_nft::EVENT_TYPE => {
+            let op = event.attributes.get("op").map(String::as_str).unwrap_or("");
+            creator_nft::action_for_op(op)
+                .ok_or_else(|| anyhow!("unknown Creator NFT operation {op:?}"))?
                 .to_owned()
         }
         _ => return Ok(None),

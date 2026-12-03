@@ -13,6 +13,7 @@ use crate::{
     activation::{GenesisConfig, ANTS_PER_ANET},
     bitcoin,
     block::Block,
+    creator_nft::{self, CreatorNftRegistry, CreatorNftView},
     db,
     dex::{
         self, DexLiquidityResult, DexPool, DexPoolAuditView, DexPoolView, DexQuoteView,
@@ -415,6 +416,8 @@ pub struct NodeState {
     pub nft_identities: IdentityRegistry,
     /// Claims the producer refused, by identity id, with the reason.
     pub nft_identity_rejections: HashMap<String, String>,
+    /// Creator NFTs, including operations accepted but not yet sealed.
+    pub creator_nfts: CreatorNftRegistry,
     /// Network fee debited for the action currently executing (payer, ANTS).
     /// The swap-out vesting check adds it back: fees stay inside L1.
     fee_in_flight: Option<(String, u64)>,
@@ -435,11 +438,11 @@ pub struct DomainHistoryEntry {
 }
 
 /// Highest accepted nonce per (wallet, action) for authorizations sealed in
-/// blocks (ANRC-20 and `.ant`). The database nonce check runs before the state
-/// lock, so two concurrent actions could otherwise be sealed out of order and
-/// every follower (which requires strictly increasing nonces) would reject the
-/// block. Checking and advancing here, under the write lock, keeps sealed order
-/// strictly increasing.
+/// blocks (ANRC-20, `.ant` and Creator NFT). The database nonce check runs
+/// before the state lock, so two concurrent actions could otherwise be sealed
+/// out of order and every follower (which requires strictly increasing nonces)
+/// would reject the block. Checking and advancing here, under the write lock,
+/// keeps sealed order strictly increasing.
 #[derive(Debug, Default)]
 pub struct SealedActionNonces(HashMap<(String, String), u64>);
 
@@ -451,6 +454,9 @@ impl SealedActionNonces {
             let action = match event.event_type.as_str() {
                 "TokenTransferred" => format!("anrc20_{op}"),
                 domain::EVENT_TYPE => domain::action_for_op(op).unwrap_or_default().to_owned(),
+                creator_nft::EVENT_TYPE => {
+                    creator_nft::action_for_op(op).unwrap_or_default().to_owned()
+                }
                 _ => continue,
             };
             let Some(auth) = event
@@ -544,6 +550,8 @@ impl NodeState {
             rebuild_domains_from_blocks(&blocks, &genesis.chain_id)?;
         let sealed_action_nonces = SealedActionNonces::from_blocks(&blocks);
         let nft_identities = rebuild_nft_identities_from_blocks(&blocks, &genesis.chain_id)?;
+        let creator_nfts =
+            rebuild_creator_nfts_from_blocks(&blocks, &genesis.chain_id, &nft_identities)?;
 
         // Load the completed (revealed) migration map so credits to an
         // already-migrated legacy address are forwarded to its signable secp
@@ -608,6 +616,7 @@ impl NodeState {
             sealed_action_nonces,
             nft_identities,
             nft_identity_rejections: HashMap::new(),
+            creator_nfts,
             fee_in_flight: None,
         })
     }
@@ -2996,34 +3005,9 @@ impl NodeState {
             self.domains
                 .prepare(op, &auth.payload, wallet, domain::now_ms(), &eligible)?;
 
-        let mut touched: HashMap<String, AccountState> = HashMap::new();
-        for payment in &prepared.payments {
-            for address in [&payment.from, &payment.to] {
-                if !touched.contains_key(address) {
-                    let account = self
-                        .accounts
-                        .get(address)
-                        .cloned()
-                        .unwrap_or_else(|| empty_account_state(address.clone()));
-                    touched.insert(address.clone(), account);
-                }
-            }
-            let reserved = self.mempool_debits(&payment.from)?;
-            let payer = touched
-                .get_mut(&payment.from)
-                .ok_or_else(|| anyhow!("payer missing"))?;
-            if payer.ants_balance.saturating_sub(reserved) < payment.amount_ants {
-                return Err(anyhow!(
-                    "insufficient ANET balance: this needs {} ANTS beyond your queued transfers",
-                    payment.amount_ants
-                ));
-            }
-            debit_anet(payer, payment.amount_ants)?;
-            let payee = touched
-                .get_mut(&payment.to)
-                .ok_or_else(|| anyhow!("payee missing"))?;
-            credit_anet(payee, payment.amount_ants)?;
-        }
+        let touched = stage_payments(&self.accounts, &prepared.payments, &|address| {
+            self.mempool_debits(address)
+        })?;
 
         let event = domain::sealed_event(&prepared, auth)?;
         let name = prepared.name.clone();
@@ -3077,6 +3061,98 @@ impl NodeState {
                 Some(domain_history_entry(event, Some(block), tip))
             });
         pending.chain(sealed).take(limit).collect()
+    }
+
+    /// Apply a signed Creator NFT operation (`docs/CREATOR_NFT_SPEC.md`).
+    /// `wallet` is the signer the RPC layer already verified for `auth`. The
+    /// rules are judged for the block that will seal the operation and on
+    /// sealed records (NFT Identity, buyer eligibility), exactly as follower
+    /// nodes re-check them; a purchase moves ANET like `ant_buy`. Nothing can
+    /// fail once state changes, so the network fee and the sealed operation
+    /// always go together.
+    pub fn creator_nft_action(
+        &mut self,
+        action: &str,
+        wallet: &str,
+        auth: &SignedActionAuthorization,
+    ) -> Result<Option<CreatorNftView>> {
+        let op = creator_nft::op_for_action(action)
+            .ok_or_else(|| anyhow!("unknown Creator NFT action {action}"))?;
+        let height = self.next_block_height();
+        let identities = &self.nft_identities;
+        let persisted = &self.persisted_accounts;
+        let settled = &self.domain_settled;
+        let bootstrap = &self.bootstrap_validators;
+        let identity =
+            |creator: &str| creator_nft::check_identity(identities, creator, height);
+        let eligible = |buyer: &str| -> Result<()> {
+            if bootstrap.iter().any(|seat| seat == buyer) {
+                return Err(anyhow!("operator bootstrap seats cannot buy Creator NFTs"));
+            }
+            domain::check_eligible(
+                buyer,
+                persisted.get(buyer).map_or(0, |account| account.sessions),
+                settled.contains(buyer),
+            )
+        };
+        let context = creator_nft::Context {
+            chain_id: &self.chain_id,
+            height,
+            at_ms: domain::now_ms(),
+            identity: &identity,
+            eligible: &eligible,
+        };
+        let prepared = self
+            .creator_nfts
+            .prepare(op, &auth.payload, wallet, &context)?;
+
+        let fee_ants = match &self.fee_in_flight {
+            Some((payer, fee)) if *payer == prepared.actor => *fee,
+            _ => 0,
+        };
+        let touched = stage_creator_nft_payments(
+            &self.accounts,
+            &prepared,
+            &|address| self.mempool_debits(address),
+            fee_ants,
+        )?;
+
+        let event = creator_nft::sealed_event(&prepared, auth)?;
+        let token_id = prepared.token_id.clone();
+        let label = match prepared.op {
+            "mint" => "Mint",
+            "transfer" => "Transfer",
+            "list" => "List",
+            "cancel" => "Cancel Listing",
+            _ => "Buy",
+        };
+        self.accounts.extend(touched);
+        self.creator_nfts.commit(prepared);
+        self.emit_event(event);
+        self.pending_block_event = Some(format!("Creator NFT: {label}"));
+        self.pending_state_commit = true;
+        Ok(self.creator_nft_view(&token_id))
+    }
+
+    /// `token_id` must be canonical (`creator_nft::is_token_id`).
+    pub fn creator_nft_view(&self, token_id: &str) -> Option<CreatorNftView> {
+        let mut view = self.creator_nfts.view(token_id)?;
+        view.pending = self.creator_nft_pending(token_id);
+        Some(view)
+    }
+
+    /// Flag views of tokens with an accepted operation that awaits sealing.
+    pub fn mark_creator_nft_pending(&self, views: &mut [CreatorNftView]) {
+        for view in views {
+            view.pending = self.creator_nft_pending(&view.token_id);
+        }
+    }
+
+    fn creator_nft_pending(&self, token_id: &str) -> bool {
+        self.pending_events.iter().any(|event| {
+            event.event_type == creator_nft::EVENT_TYPE
+                && event.attributes.get("token_id").map(String::as_str) == Some(token_id)
+        })
     }
 
     fn ensure_eligible_account(&self, address: &str) -> Result<&AccountState> {
@@ -4219,8 +4295,9 @@ pub(crate) fn validate_block_sequence(blocks: &[Block], chain_id: &str) -> Resul
     Ok(())
 }
 
-/// v4.9 amendment rules every node enforces on every block: the fixed network
-/// fee, and native NFT Identity records only from the amendment height.
+/// Protocol amendment rules every node enforces on every block: the fixed
+/// network fee and native NFT Identity records only from the v4.9 amendment
+/// height, and Creator NFT operations only from their activation height (v4.10).
 pub(crate) fn validate_amendment_rules(chain_id: &str, block: &Block) -> Result<()> {
     fee::check_block(chain_id, block)?;
     if !fee::is_active(chain_id, block.block_height)
@@ -4232,6 +4309,18 @@ pub(crate) fn validate_amendment_rules(chain_id: &str, block: &Block) -> Result<
         return Err(anyhow!(
             "block {} seals an NFT Identity before the amendment height",
             block.block_height
+        ));
+    }
+    if !creator_nft::is_active(chain_id, block.block_height)
+        && block
+            .events
+            .iter()
+            .any(|event| event.event_type == creator_nft::EVENT_TYPE)
+    {
+        return Err(anyhow!(
+            "block {} seals a Creator NFT operation before Creator NFTs activate at block {}",
+            block.block_height,
+            creator_nft::activation_height(chain_id)
         ));
     }
     Ok(())
@@ -4249,6 +4338,32 @@ fn rebuild_nft_identities_from_blocks(blocks: &[Block], chain_id: &str) -> Resul
                 .with_context(|| {
                     format!("block {} has an invalid NFT Identity record", block.block_height)
                 })?;
+        }
+    }
+    Ok(registry)
+}
+
+/// Rebuild the Creator NFT registry from sealed history, re-verifying every
+/// sealed operation, including the creator's NFT Identity sealed in an earlier
+/// block. Buyer eligibility was judged against the sealed state of its time;
+/// follower nodes re-check it block by block.
+fn rebuild_creator_nfts_from_blocks(
+    blocks: &[Block],
+    chain_id: &str,
+    identities: &IdentityRegistry,
+) -> Result<CreatorNftRegistry> {
+    let mut registry = CreatorNftRegistry::default();
+    for block in blocks {
+        let height = block.block_height;
+        let identity = |creator: &str| creator_nft::check_identity(identities, creator, height);
+        for event in &block.events {
+            if event.event_type != creator_nft::EVENT_TYPE {
+                continue;
+            }
+            creator_nft::apply_sealed(&mut registry, event, chain_id, height, &identity, &|_| {
+                Ok(())
+            })
+            .with_context(|| format!("block {height} has an invalid Creator NFT operation"))?;
         }
     }
     Ok(registry)
@@ -4452,6 +4567,72 @@ fn credit_anet(account: &mut AccountState, amount: u64) -> Result<()> {
         .checked_add(amount)
         .ok_or_else(|| anyhow!("ANET balance overflowed"))?;
     Ok(())
+}
+
+/// Apply native ANET payments, in order, to copies of the accounts they touch.
+/// Each payer must cover its payment beyond the ANTS it has already committed
+/// to queued transfers. `.ant` and Creator NFT operations share it, so both
+/// move ANET by exactly the same rules.
+fn stage_payments(
+    accounts: &HashMap<String, AccountState>,
+    payments: &[domain::Payment],
+    queued_debits: &dyn Fn(&str) -> Result<u64>,
+) -> Result<HashMap<String, AccountState>> {
+    let mut touched: HashMap<String, AccountState> = HashMap::new();
+    for payment in payments {
+        for address in [&payment.from, &payment.to] {
+            if !touched.contains_key(address) {
+                let account = accounts
+                    .get(address)
+                    .cloned()
+                    .unwrap_or_else(|| empty_account_state(address.clone()));
+                touched.insert(address.clone(), account);
+            }
+        }
+        let reserved = queued_debits(&payment.from)?;
+        let payer = touched
+            .get_mut(&payment.from)
+            .ok_or_else(|| anyhow!("payer missing"))?;
+        if payer.ants_balance.saturating_sub(reserved) < payment.amount_ants {
+            return Err(anyhow!(
+                "insufficient ANET balance: this needs {} ANTS beyond your queued transfers",
+                payment.amount_ants
+            ));
+        }
+        debit_anet(payer, payment.amount_ants)?;
+        let payee = touched
+            .get_mut(&payment.to)
+            .ok_or_else(|| anyhow!("payee missing"))?;
+        credit_anet(payee, payment.amount_ants)?;
+    }
+    Ok(touched)
+}
+
+/// A Creator NFT purchase must be covered as a whole (the network fee,
+/// `fee_ants`, is already debited from `accounts`) before its payments to the
+/// seller and the creator are staged like `.ant` payments.
+fn stage_creator_nft_payments(
+    accounts: &HashMap<String, AccountState>,
+    prepared: &creator_nft::Prepared,
+    queued_debits: &dyn Fn(&str) -> Result<u64>,
+    fee_ants: u64,
+) -> Result<HashMap<String, AccountState>> {
+    let balance = accounts
+        .get(&prepared.actor)
+        .map_or(0, |account| account.ants_balance);
+    if balance.saturating_sub(queued_debits(&prepared.actor)?) < prepared.spend_ants {
+        let fee = if fee_ants > 0 {
+            format!(" plus the {fee_ants} ANTS network fee")
+        } else {
+            String::new()
+        };
+        return Err(anyhow!(
+            "insufficient ANET balance: buying {} needs {} ANTS{fee} beyond your queued transfers",
+            prepared.token_id,
+            prepared.spend_ants
+        ));
+    }
+    stage_payments(accounts, &prepared.payments, queued_debits)
 }
 
 fn debit_asset(account: &mut AccountState, symbol: &str, amount: u64) -> Result<()> {
@@ -5895,5 +6076,203 @@ mod tests {
         assert_eq!(validators.len(), super::BOOTSTRAP_SUNSET_ORGANIC_QUORUM);
         assert!(!validators.contains(&"BOOT1".to_owned()));
         assert!(!validators.contains(&"BOOT2".to_owned()));
+    }
+
+    const CNFT_KEY_A: &str = "4f3edf983ac636a65a842ce7c78d9aa706d3b113bce036f7a4f6f7d6f7f6f7f6";
+    const CNFT_KEY_B: &str = "1c3edf983ac636a65a842ce7c78d9aa706d3b113bce036f7a4f6f7d6f7f6f7a1";
+    const CNFT_A: &str = "ANET7BD9723DB3CE4D6BFF7E02F4DEE5B0DCE36C";
+    const CNFT_B: &str = "ANET55F4D76633104076B891E2DD56F391EC84BF";
+    const CNFT_S: &str = "ANETC97F3D380594DB96CB67FF4202BC4E49CA98";
+
+    /// Creator NFT payload as a wallet signs it while the network fee applies.
+    fn cnft_payload(op: &str, mut payload: Value) -> Value {
+        payload["route"] = serde_json::json!(crate::creator_nft::action_for_op(op).unwrap());
+        payload[crate::fee::PAYLOAD_KEY] = serde_json::json!(crate::fee::FIXED_NETWORK_FEE_ANTS);
+        payload
+    }
+
+    #[test]
+    fn creator_nft_purchases_need_the_whole_price_and_move_anet_like_ant_buy() {
+        use crate::creator_nft::{Context, CreatorNftRegistry, CREATOR_NFT_ACTIVATION_HEIGHT};
+        use serde_json::json;
+
+        let anyone = |_: &str| -> anyhow::Result<()> { Ok(()) };
+        let cx = Context {
+            chain_id: crate::fee::TEST_CHAIN,
+            height: CREATOR_NFT_ACTIVATION_HEIGHT,
+            at_ms: 1_800_000_000_000,
+            identity: &anyone,
+            eligible: &anyone,
+        };
+        let mut reg = CreatorNftRegistry::default();
+        let mut run = |op: &str, payload: Value, signer: &str| {
+            let prepared = reg.prepare(op, &cnft_payload(op, payload), signer, &cx).unwrap();
+            reg.commit(prepared.clone());
+            prepared
+        };
+        let mint = json!({"content_hash": "ab".repeat(32), "metadata_hash": "cd".repeat(32), "royalty_bps": 1_000});
+        let id = run("mint", mint, CNFT_A).token_id;
+        run("transfer", json!({"token_id": id, "to": CNFT_S}), CNFT_A);
+        run("list", json!({"token_id": id, "price_ants": 100_000}), CNFT_S);
+        let buy = reg
+            .prepare("buy", &cnft_payload("buy", json!({"token_id": id, "price_ants": 100_000})), CNFT_B, &cx)
+            .unwrap();
+
+        // The buyer's network fee is already debited when the purchase runs.
+        let fee = crate::fee::FIXED_NETWORK_FEE_ANTS;
+        let accounts = |buyer_ants: u64| {
+            HashMap::from([
+                (CNFT_B.to_owned(), account_with_balance(CNFT_B, buyer_ants)),
+                (CNFT_A.to_owned(), account_with_balance(CNFT_A, 7)),
+            ])
+        };
+        let none = |_: &str| -> anyhow::Result<u64> { Ok(0) };
+        let queued_one = |wallet: &str| -> anyhow::Result<u64> { Ok(u64::from(wallet == CNFT_B)) };
+
+        let short = super::stage_creator_nft_payments(&accounts(99_999), &buy, &none, fee).unwrap_err();
+        assert_eq!(
+            short.to_string(),
+            format!("insufficient ANET balance: buying {id} needs 100000 ANTS plus the 25000 ANTS network fee beyond your queued transfers")
+        );
+        assert!(
+            super::stage_creator_nft_payments(&accounts(100_000), &buy, &queued_one, fee).is_err(),
+            "ANET committed to queued transfers cannot pay"
+        );
+
+        let touched = super::stage_creator_nft_payments(&accounts(100_000), &buy, &none, fee).unwrap();
+        assert_eq!(touched[CNFT_B].ants_balance, 0);
+        assert_eq!(touched[CNFT_B].activated_ants, 0);
+        assert_eq!(touched[CNFT_S].ants_balance, 90_000, "the seller gets price - royalty");
+        assert_eq!(touched[CNFT_A].ants_balance, 7 + 10_000, "the creator gets the 10% royalty");
+        let total: u64 = touched.values().map(|account| account.ants_balance).sum();
+        assert_eq!(total, 100_000 + 7, "a sale moves ANET, never creates it");
+
+        // Exactly the `.ant` mechanics: the same staging rejects the same shortfall.
+        let ant_sale = [crate::domain::Payment { from: CNFT_B.into(), to: CNFT_S.into(), amount_ants: 100_000 }];
+        let err = super::stage_payments(&accounts(99_999), &ant_sale, &none).unwrap_err();
+        assert!(err.to_string().contains("needs 100000 ANTS beyond your queued transfers"));
+    }
+
+    fn account_with_balance(address: &str, ants: u64) -> AccountState {
+        AccountState {
+            address: address.to_owned(),
+            ants_balance: ants,
+            activated_ants: ants,
+            total_activated_ants: ants,
+            sessions: 1_000,
+            asset_balances: HashMap::new(),
+        }
+    }
+
+    #[test]
+    fn creator_nfts_persist_with_their_blocks_and_rebuild_identically() {
+        use crate::{
+            creator_nft::{self, CreatorNftRegistry, CREATOR_NFT_ACTIVATION_HEIGHT as ACT},
+            events::ChainEvent,
+            fee::{self, TEST_CHAIN},
+            nft_identity::{self, IdentityRegistry},
+            transaction::sign_action_for_test,
+        };
+        use serde_json::json;
+
+        let at = |height: u64| Utc.timestamp_millis_opt(1_800_000_000_000 + height as i64 * 1_000).unwrap();
+        let claim = sign_action_for_test(
+            CNFT_KEY_A,
+            nft_identity::CLAIM_ACTION,
+            1,
+            at(0),
+            TEST_CHAIN,
+            json!({
+                "route": nft_identity::CLAIM_ACTION,
+                "identity_id": nft_identity::identity_id_for(CNFT_A),
+                "owner": CNFT_A,
+                "metadata_hash": "ab".repeat(32),
+                "artwork_hash": "cd".repeat(32),
+            }),
+        );
+        let identity_record = IdentityRegistry::default().prepare(&claim, TEST_CHAIN).unwrap();
+        // What the producer holds once the identity block (height 11) is sealed.
+        let mut identities = IdentityRegistry::default();
+        identities.insert(&identity_record, Some(11), Some("sealed"));
+
+        let mut live = CreatorNftRegistry::default();
+        let mut seal = |key: &str, nonce: u64, op: &str, payload: Value, height: u64| -> Vec<ChainEvent> {
+            let action = creator_nft::action_for_op(op).unwrap();
+            let payload = cnft_payload(op, payload);
+            let auth = sign_action_for_test(key, action, nonce, at(height), TEST_CHAIN, payload.clone());
+            let identity = |wallet: &str| creator_nft::check_identity(&identities, wallet, height);
+            let anyone = |_: &str| -> anyhow::Result<()> { Ok(()) };
+            let cx = creator_nft::Context {
+                chain_id: TEST_CHAIN,
+                height,
+                at_ms: at(height).timestamp_millis(),
+                identity: &identity,
+                eligible: &anyone,
+            };
+            let prepared = live.prepare(op, &payload, &auth.wallet, &cx).unwrap();
+            let event = creator_nft::sealed_event(&prepared, &auth).unwrap();
+            live.commit(prepared);
+            vec![event, fee::event(&auth.wallet, action, &auth)]
+        };
+        let art = |byte: u8| json!({"content_hash": format!("{byte:02x}").repeat(32), "metadata_hash": "ee".repeat(32), "royalty_bps": 500});
+        let first = creator_nft::token_id_for(CNFT_A, &"01".repeat(32));
+        let second = creator_nft::token_id_for(CNFT_A, &"02".repeat(32));
+        let mut sealed_events = vec![(0, Vec::new()), (11, vec![identity_record.clone()])];
+        sealed_events.push((ACT, seal(CNFT_KEY_A, 1, "mint", art(1), ACT)));
+        let mut listed = seal(CNFT_KEY_A, 1, "list", json!({"token_id": first, "price_ants": 50_000}), ACT + 1);
+        listed.extend(seal(CNFT_KEY_A, 2, "mint", art(2), ACT + 1));
+        sealed_events.push((ACT + 1, listed));
+        let mut sold = seal(CNFT_KEY_B, 1, "buy", json!({"token_id": first, "price_ants": 50_000}), ACT + 2);
+        sold.extend(seal(CNFT_KEY_A, 1, "transfer", json!({"token_id": second, "to": CNFT_B}), ACT + 2));
+        sealed_events.push((ACT + 2, sold));
+
+        let mut blocks: Vec<Block> = Vec::new();
+        for (height, events) in sealed_events {
+            let previous = blocks.last().map_or("GENESIS".to_owned(), |block| block.hash.clone());
+            let start = at(height);
+            blocks.push(
+                Block::new(height, start, start + chrono::Duration::milliseconds(500), previous, Vec::new(), 0, Vec::new(), None, events,
+                    HashMap::new(), HashMap::new(), HashMap::new(), Vec::new(), Vec::new(), String::new(), String::new())
+                .unwrap(),
+            );
+        }
+        // Stored and loaded exactly as `db::store_block_and_update_tip` / `db::load_chain_blocks` do.
+        let stored: Vec<Block> = blocks
+            .iter()
+            .map(|block| serde_json::from_value(serde_json::to_value(block).unwrap()).unwrap())
+            .collect();
+        validate_block_sequence(&stored, TEST_CHAIN).expect("startup validation of the stored chain");
+
+        let identities = super::rebuild_nft_identities_from_blocks(&stored, TEST_CHAIN).unwrap();
+        let rebuilt = super::rebuild_creator_nfts_from_blocks(&stored, TEST_CHAIN, &identities).unwrap();
+        assert_eq!(rebuilt, live);
+        assert_eq!(rebuilt.view(&first).unwrap().owner, CNFT_B);
+        assert_eq!(rebuilt.view(&first).unwrap().last_sale_ants, Some(50_000));
+        assert_eq!(rebuilt.view(&second).unwrap().owner, CNFT_B);
+        let nonces = SealedActionNonces::from_blocks(&stored);
+        assert!(nonces.check(CNFT_A, "cnft_mint", 2).is_err());
+        assert!(nonces.check(CNFT_A, "cnft_mint", 3).is_ok());
+        assert!(nonces.check(CNFT_B, "cnft_buy", 1).is_err());
+
+        // No Creator NFT operation below the activation height, on any node.
+        let mint = &blocks[2].events;
+        let early = Block::new(ACT - 1, at(ACT - 1), at(ACT), "x".to_owned(), Vec::new(), 0, Vec::new(), None, mint.clone(),
+            HashMap::new(), HashMap::new(), HashMap::new(), Vec::new(), Vec::new(), String::new(), String::new())
+        .unwrap();
+        let err = super::validate_amendment_rules(TEST_CHAIN, &early).unwrap_err();
+        assert!(err.to_string().contains("before Creator NFTs activate"), "{err}");
+
+        // A creator whose identity is sealed in the mint's own block is refused on rebuild.
+        let mut same_block = stored[..1].to_vec();
+        let mut events = vec![identity_record];
+        events.extend(mint.iter().cloned());
+        same_block.push(
+            Block::new(ACT, at(ACT), at(ACT + 1), stored[0].hash.clone(), Vec::new(), 0, Vec::new(), None, events,
+                HashMap::new(), HashMap::new(), HashMap::new(), Vec::new(), Vec::new(), String::new(), String::new())
+            .unwrap(),
+        );
+        let identities = super::rebuild_nft_identities_from_blocks(&same_block, TEST_CHAIN).unwrap();
+        let err = super::rebuild_creator_nfts_from_blocks(&same_block, TEST_CHAIN, &identities).unwrap_err();
+        assert!(format!("{err:#}").contains("not sealed yet"), "{err:#}");
     }
 }

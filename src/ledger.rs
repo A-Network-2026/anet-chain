@@ -15,7 +15,10 @@
 //!   holder signature;
 //! * every `.ant` name operation carries a valid, non-replayed signature, obeys
 //!   the naming, ownership, eligibility and market rules, and the market escrow
-//!   always equals the open auction bids.
+//!   always equals the open auction bids;
+//! * every Creator NFT operation carries a valid, non-replayed signature, is
+//!   sealed at or above its activation height, obeys the identity, ownership,
+//!   listing, price, royalty and buyer-eligibility rules, and pays its fee.
 //!
 //! Native ANET is the conserved quantity "account balances + DEX pool ANET
 //! reserves + WANET supply": wrapping moves ANET into WANET 1:1.
@@ -29,6 +32,7 @@ use serde_json::Value;
 use crate::{
     activation::{LAUNCH_REWARD_ANTS, MAX_SUPPLY_ANTS, MIN_SESSIONS_FOR_ANET},
     block::Block,
+    creator_nft::{self, CreatorNftRegistry},
     dex::DexPool,
     domain::{self, DomainRegistry},
     events::ChainEvent,
@@ -82,6 +86,9 @@ pub struct LedgerReport {
     pub nft_identities: usize,
     pub network_fees_ants: u64,
     pub amendment_height: Option<u64>,
+    pub creator_nfts: usize,
+    pub creator_nft_ops_verified: u64,
+    pub creator_nft_activation_height: u64,
 }
 
 pub struct LedgerVerifier {
@@ -93,6 +100,7 @@ pub struct LedgerVerifier {
     action_nonces: HashMap<(String, &'static str), u64>,
     domains: DomainRegistry,
     identities: IdentityRegistry,
+    creator_nfts: CreatorNftRegistry,
     /// Wallets with a sealed Layer 1 settlement in an earlier block.
     settled: HashSet<String>,
     report: LedgerReport,
@@ -119,11 +127,13 @@ impl LedgerVerifier {
             action_nonces: HashMap::new(),
             domains: DomainRegistry::default(),
             identities: IdentityRegistry::default(),
+            creator_nfts: CreatorNftRegistry::default(),
             settled: HashSet::new(),
             report: LedgerReport {
                 max_supply_ants: MAX_SUPPLY_ANTS,
                 issuance_checkpoint: checkpoint.map(|c| c.position),
                 amendment_height: crate::fee::amendment_height(chain_id),
+                creator_nft_activation_height: creator_nft::activation_height(chain_id),
                 ..LedgerReport::default()
             },
         }
@@ -140,6 +150,7 @@ impl LedgerVerifier {
             action_nonces: self.action_nonces.clone(),
             domains: self.domains.clone(),
             identities: self.identities.clone(),
+            creator_nfts: self.creator_nfts.clone(),
             settled: self.settled.clone(),
             report: self.report.clone(),
         }
@@ -151,6 +162,7 @@ impl LedgerVerifier {
         report.tokens = self.tokens.len();
         report.domains = self.domains.count();
         report.nft_identities = self.identities.count();
+        report.creator_nfts = self.creator_nfts.count();
         report
     }
 
@@ -160,6 +172,10 @@ impl LedgerVerifier {
 
     pub fn identities(&self) -> &IdentityRegistry {
         &self.identities
+    }
+
+    pub fn creator_nfts(&self) -> &CreatorNftRegistry {
+        &self.creator_nfts
     }
 
     pub fn account(&self, address: &str) -> Option<&AccountState> {
@@ -192,8 +208,11 @@ impl LedgerVerifier {
         let touched = touched_accounts(block);
         let before = self.native_total(&touched)?;
         state::validate_amendment_rules(&self.chain_id, block)
-            .with_context(|| format!("block at position {position} breaks the v4.9 amendment rules"))?;
+            .with_context(|| format!("block at position {position} breaks the protocol amendment rules"))?;
         self.check_domains(position, block)?;
+        // Before this block's NFT Identity records: a creator's identity must
+        // be sealed in an earlier block, as the producer judges it.
+        self.check_creator_nfts(position, block)?;
         for event in &block.events {
             if event.event_type == nft_identity::EVENT_TYPE {
                 self.identities
@@ -307,6 +326,54 @@ impl LedgerVerifier {
             }
             *last = op.nonce;
             self.report.domain_ops_verified += 1;
+        }
+        Ok(())
+    }
+
+    /// Creator NFT operations (`docs/CREATOR_NFT_SPEC.md` §8): each sealed
+    /// event must carry a valid, non-replayed signature and replay to exactly
+    /// its sealed attributes at this block's height. The creator's NFT
+    /// Identity must be sealed in an earlier block and a buyer must be
+    /// eligible on the state before this block, as the producer judges both.
+    fn check_creator_nfts(&mut self, position: u64, block: &Block) -> Result<()> {
+        let height = block.block_height;
+        for event in &block.events {
+            if event.event_type != creator_nft::EVENT_TYPE {
+                continue;
+            }
+            let accounts = &self.accounts;
+            let settled = &self.settled;
+            let identities = &self.identities;
+            let identity =
+                |creator: &str| creator_nft::check_identity(identities, creator, height);
+            let eligible = |buyer: &str| {
+                domain::check_eligible(
+                    buyer,
+                    accounts.get(buyer).map_or(0, |account| account.sessions),
+                    settled.contains(buyer),
+                )
+            };
+            let op = creator_nft::apply_sealed(
+                &mut self.creator_nfts,
+                event,
+                &self.chain_id,
+                height,
+                &identity,
+                &eligible,
+            )
+            .with_context(|| format!("block at position {position}: invalid Creator NFT operation"))?;
+            let last = self
+                .action_nonces
+                .entry((op.wallet, op.action))
+                .or_insert(0);
+            if op.nonce <= *last {
+                bail!(
+                    "block at position {position}: Creator NFT authorization nonce {} was already used",
+                    op.nonce
+                );
+            }
+            *last = op.nonce;
+            self.report.creator_nft_ops_verified += 1;
         }
         Ok(())
     }
@@ -1266,5 +1333,150 @@ mod tests {
 
         let duplicate = block(TEST_HEIGHT + 1, 0, vec![record], vec![], HashMap::new());
         assert!(ledger.apply(2, &duplicate).is_err(), "one NFT Identity per wallet");
+    }
+
+    /// Seal one Creator NFT action as the producer does: the rule engine, the
+    /// `CreatorNft` event and its `NetworkFee` record. The producer's identity
+    /// and eligibility checks are left to the follower under test.
+    fn cnft(
+        producer: &mut crate::creator_nft::CreatorNftRegistry,
+        key: &str,
+        nonce: u64,
+        op: &str,
+        payload: serde_json::Value,
+        height: u64,
+    ) -> Vec<ChainEvent> {
+        use crate::{creator_nft, fee};
+        let action = creator_nft::action_for_op(op).unwrap();
+        let mut payload = payload;
+        payload["route"] = json!(action);
+        payload[fee::PAYLOAD_KEY] = json!(fee::FIXED_NETWORK_FEE_ANTS);
+        let at_ms = 1_800_000_000_000 + height as i64;
+        let time = Utc.timestamp_millis_opt(at_ms).unwrap();
+        let auth = sign_action_for_test(key, action, nonce, time, fee::TEST_CHAIN, payload.clone());
+        let anyone = |_: &str| -> anyhow::Result<()> { Ok(()) };
+        let cx = creator_nft::Context {
+            chain_id: fee::TEST_CHAIN,
+            height,
+            at_ms,
+            identity: &anyone,
+            eligible: &anyone,
+        };
+        let prepared = producer.prepare(op, &payload, &auth.wallet, &cx).unwrap();
+        let event = creator_nft::sealed_event(&prepared, &auth).unwrap();
+        producer.commit(prepared);
+        vec![event, fee::event(&auth.wallet, action, &auth)]
+    }
+
+    #[test]
+    fn followers_verify_creator_nft_identity_fee_sale_and_activation_rules() {
+        use crate::{
+            creator_nft::{self, CreatorNftRegistry, CREATOR_NFT_ACTIVATION_HEIGHT as ACT},
+            fee::{FIXED_NETWORK_FEE_ANTS as FEE, TEST_CHAIN},
+            nft_identity::{self, IdentityRegistry},
+            state::SYSTEM_FEE_RESERVE_ADDRESS,
+        };
+        let (a, b, c) = (wallet(KEY_A), wallet(KEY_B), wallet(KEY_C));
+        let credit = 1_000 * LAUNCH_REWARD_ANTS;
+        let reserve = |ants: u64| {
+            let mut reserve = account(SYSTEM_FEE_RESERVE_ADDRESS, ants, 0);
+            (reserve.activated_ants, reserve.total_activated_ants) = (0, 0);
+            reserve
+        };
+        let identity = |key: &str, owner: &str| {
+            let claim = sign_action_for_test(
+                key,
+                nft_identity::CLAIM_ACTION,
+                1,
+                Utc::now(),
+                TEST_CHAIN,
+                json!({
+                    "route": nft_identity::CLAIM_ACTION,
+                    "identity_id": nft_identity::identity_id_for(owner),
+                    "owner": owner,
+                    "metadata_hash": "ab".repeat(32),
+                    "artwork_hash": "cd".repeat(32),
+                }),
+            );
+            IdentityRegistry::default().prepare(&claim, TEST_CHAIN).unwrap()
+        };
+
+        // A (creator) and C (buyer) are activated; B has 999 sessions and no settlement.
+        let mut ledger = LedgerVerifier::new(TEST_CHAIN);
+        let genesis = block(
+            0,
+            2 * credit,
+            vec![activation(&a, 1_000, credit, credit), activation(&c, 1_000, credit, credit)],
+            vec![account(&a, credit, 1_000), account(&c, credit, 1_000), account(&b, 0, 999)],
+            HashMap::new(),
+        );
+        ledger.apply(0, &genesis).unwrap();
+        let a_identity = block(11, 0, vec![identity(KEY_A, &a)], vec![], HashMap::new());
+        ledger.apply(1, &a_identity).unwrap();
+
+        let mut producer = CreatorNftRegistry::default();
+        let art = |byte: u8| json!({"content_hash": format!("{byte:02x}").repeat(32), "metadata_hash": "ee".repeat(32), "royalty_bps": 250});
+        let minted = cnft(&mut producer, KEY_A, 1, "mint", art(1), ACT);
+        let id = minted[0].attributes["token_id"].clone();
+        let paid = |ants: u64| vec![account(&a, ants, 1_000), reserve(FEE)];
+        let rejected = |ledger: &LedgerVerifier, block: Block| {
+            format!("{:#}", ledger.clone_for_test().apply(2, &block).unwrap_err())
+        };
+
+        let early = block(ACT - 1, 0, minted.clone(), paid(credit - FEE), HashMap::new());
+        assert!(rejected(&ledger, early).contains("before Creator NFTs activate"));
+        let unpaid = block(ACT, 0, minted[..1].to_vec(), vec![], HashMap::new());
+        assert!(rejected(&ledger, unpaid).contains("without its network fee"));
+        let mut tampered = minted.clone();
+        tampered[0].attributes.insert("royalty_bps".into(), "1000".into());
+        let tampered = block(ACT, 0, tampered, paid(credit - FEE), HashMap::new());
+        assert!(rejected(&ledger, tampered).contains("does not match the rules"));
+        let no_identity = cnft(&mut producer.clone(), KEY_B, 1, "mint", art(2), ACT);
+        let no_identity = block(ACT, 0, no_identity, vec![account(&b, 0, 999), reserve(FEE)], HashMap::new());
+        assert!(rejected(&ledger, no_identity).contains("must own a sealed NFT Identity"));
+        let mut same_block = vec![identity(KEY_C, &c)];
+        same_block.extend(cnft(&mut producer.clone(), KEY_C, 1, "mint", art(3), ACT));
+        let same_block = block(ACT, 0, same_block, vec![account(&c, credit - FEE, 1_000), reserve(FEE)], HashMap::new());
+        let same_block = rejected(&ledger, same_block);
+        assert!(same_block.contains("must own a sealed NFT Identity"), "{same_block}");
+
+        ledger.apply(2, &block(ACT, 0, minted, paid(credit - FEE), HashMap::new())).unwrap();
+        let replayed = cnft(&mut producer.clone(), KEY_A, 1, "mint", art(4), ACT + 1);
+        let replayed = block(ACT + 1, 0, replayed, vec![account(&a, credit - 2 * FEE, 1_000), reserve(2 * FEE)], HashMap::new());
+        assert!(rejected(&ledger, replayed).contains("already used"));
+        let listed = cnft(&mut producer, KEY_A, 2, "list", json!({"token_id": id, "price_ants": 1_000_001}), ACT + 1);
+        let listed = block(ACT + 1, 0, listed, vec![account(&a, credit - 2 * FEE, 1_000), reserve(2 * FEE)], HashMap::new());
+        ledger.apply(3, &listed).unwrap();
+
+        // B is not eligible to buy; C is, and pays 1,000,001 ANTS plus the fee. A is creator
+        // and seller: 975,001 ANTS proceeds + 25,000 ANTS royalty (2.5%, rounded down).
+        let buy = json!({"token_id": id, "price_ants": 1_000_001});
+        let ineligible = cnft(&mut producer.clone(), KEY_B, 1, "buy", buy.clone(), ACT + 2);
+        let ineligible = block(ACT + 2, 0, ineligible, vec![], HashMap::new());
+        assert!(rejected(&ledger, ineligible).contains("completed mining sessions"));
+        let sale = cnft(&mut producer, KEY_C, 1, "buy", buy, ACT + 2);
+        assert_eq!(
+            (&sale[0].attributes["royalty_ants"][..], &sale[0].attributes["seller_ants"][..]),
+            ("25000", "975001")
+        );
+        let seller = account(&a, credit - 2 * FEE + 1_000_001, 1_000);
+        let minting = block(ACT + 2, 0, sale.clone(), vec![seller.clone(), reserve(3 * FEE)], HashMap::new());
+        assert!(rejected(&ledger, minting).contains("outside sealed mining activation"), "the buyer must pay");
+        let buyer = account(&c, credit - 1_000_001 - FEE, 1_000);
+        ledger
+            .apply(4, &block(ACT + 2, 0, sale, vec![buyer, seller, reserve(3 * FEE)], HashMap::new()))
+            .expect("a paid, eligible purchase verifies");
+
+        let report = ledger.report();
+        assert_eq!((report.creator_nfts, report.creator_nft_ops_verified), (1, 3));
+        assert_eq!(report.creator_nft_activation_height, ACT);
+        assert_eq!(report.network_fees_ants, 3 * FEE);
+        assert_eq!(report.native_supply_ants, 2 * credit, "sales and fees move ANET, never create it");
+        let token = ledger.creator_nfts().view(&id).unwrap();
+        assert_eq!((token.owner.as_str(), token.creator.as_str()), (c.as_str(), a.as_str()));
+        assert_eq!((token.last_sale_ants, token.sales_count), (Some(1_000_001), 1));
+        assert!(token.listing.is_none());
+        assert_eq!(producer.view(&id), Some(token), "the follower holds the producer's registry");
+        assert_eq!(creator_nft::activation_height(TEST_CHAIN), ACT);
     }
 }

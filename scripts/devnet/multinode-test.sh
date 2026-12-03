@@ -202,6 +202,34 @@ reports="$(for url in "$F2" "$F3"; do curl -sf "$url/node/status" | json "(d['le
   && pass "followers verified the 25,000 ANTS action fee record, 1 NFT Identity and unchanged native supply" \
   || fail "amendment ledger reports $reports (supply before: $supply)"
 
+# Creator NFTs (docs/CREATOR_NFT_SPEC.md): every node restarts with an activation
+# height a few blocks ahead, then the chain crosses it live. C (1,200 sessions)
+# receives an NFT Identity first, so C can publish.
+tip="$(curl -sf "$PRODUCER/sync/head" | json "d['tip_height']")"
+export ANET_TEST_CREATOR_NFT_HEIGHT=$((tip + 6))
+kill "$PID_producer" "$PID_f2" "$PID_f3"; sleep 2
+start producer --bootstrap --start-node --bind 127.0.0.1:18080
+for _ in $(seq 1 30); do curl -sf --max-time 3 "$PRODUCER/health" >/dev/null && break; sleep 2; done
+follower f2 "$PRODUCER" 18082
+follower f3 "http://127.0.0.1:18082" 18083
+creator="$(queue_claim "$(node "$ROOT/scripts/devnet/creator-nft-ops.ts" "$PRODUCER" "$CHAIN" claim)")"
+node "$ROOT/scripts/devnet/creator-nft-ops.ts" "$PRODUCER" "$CHAIN" pre || FAILED=$((FAILED + 1))
+for _ in $(seq 1 30); do [ "$(nft_status "$PRODUCER" "$creator")" = sealed ] && break; sleep 2; done
+[ "$(nft_status "$PRODUCER" "$creator")" = sealed ] && pass "the creator's NFT Identity is sealed" || fail "NFT Identity $creator was not sealed"
+node "$ROOT/scripts/devnet/creator-nft-ops.ts" "$PRODUCER" "$CHAIN" market >"$WORK/cnft.log" || FAILED=$((FAILED + 1))
+grep -E "^(PASS|FAIL)" "$WORK/cnft.log"
+cnft="$(tail -1 "$WORK/cnft.log")"
+converged "$F2" "$F3" && pass "followers converge across the Creator NFT activation" || fail "no convergence after the Creator NFT activation"
+cnft_view() { curl -sf "$1/creator-nft/token/$cnft" | json "d['owner'], d['creator'], d['sales_count'], d['last_sale_ants']" 2>/dev/null; }
+want="$(cnft_view "$PRODUCER")"
+[ -n "$want" ] && [ "$(cnft_view "$F2")" = "$want" ] && [ "$(cnft_view "$F3")" = "$want" ] \
+  && pass "followers serve the same Creator NFT from their own verified ledger: $want" || fail "Creator NFT views differ: $want"
+reports="$(for url in "$F2" "$F3"; do curl -sf "$url/node/status" | json "(d['ledger']['native_supply_ants'], d['ledger']['creator_nfts'], d['ledger']['creator_nft_ops_verified'])"; done | sort -u)"
+[ "$(echo "$reports" | wc -l | tr -d ' ')" = 1 ] \
+  && echo "$reports" | python3 -c "import sys,ast; s,n,o=ast.literal_eval(sys.stdin.read()); sys.exit(0 if (s,n,o)==($supply,1,7) else 1)" \
+  && pass "followers verified 7 Creator NFT operations, 1 token and unchanged native supply" \
+  || fail "Creator NFT ledger reports $reports (supply: $supply)"
+
 python3 "$ROOT/scripts/devnet/rogue-peer.py" "$F2" 18091 tamper >"$WORK/rogue-tamper.log" 2>&1 & PIDS="$PIDS $!"
 python3 "$ROOT/scripts/devnet/rogue-peer.py" "$F2" 18092 mint >"$WORK/rogue-mint.log" 2>&1 & PIDS="$PIDS $!"
 sleep 3
