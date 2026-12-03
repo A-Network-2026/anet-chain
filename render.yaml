@@ -30,8 +30,10 @@ services:
         value: true
       - key: ANET_EXPLORER_DETAIL_CACHE_MS
         value: 10000
+      # The explorer has no login of its own (A Network accounts sign in at the Member Portal);
+      # every write endpoint already verifies a wallet signature, so the legacy cookie gate stays off.
       - key: ANET_EXPLORER_AUTH_REQUIRED
-        value: true
+        value: false
       - key: ANET_ALLOW_INELIGIBLE_WALLET_TEST
         value: false
       - key: ANET_TEST_FAUCET_ENABLED
@@ -83,8 +85,10 @@ services:
         value: true
       - key: ANET_EXPLORER_DETAIL_CACHE_MS
         value: 10000
+      # The explorer has no login of its own (A Network accounts sign in at the Member Portal);
+      # every write endpoint already verifies a wallet signature, so the legacy cookie gate stays off.
       - key: ANET_EXPLORER_AUTH_REQUIRED
-        value: true
+        value: false
       - key: ANET_ALLOW_INELIGIBLE_WALLET_TEST
         value: false
       - key: ANET_TEST_FAUCET_ENABLED
