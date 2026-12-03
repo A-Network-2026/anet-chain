@@ -1054,6 +1054,8 @@ impl NodeState {
             .values()
             .fold(0_u64, |total, account| total.saturating_add(account.ants_balance));
         let mut supply_cap_logged = false;
+        let mut over_bound_accounts = 0_usize;
+        let mut withheld_ants = 0_u64;
 
         // B1: immutable, mint-NEUTRAL on-chain session receipts. We record one
         // structured `SessionActivation` event per account whose sessions rise
@@ -1091,6 +1093,16 @@ impl NodeState {
                     .ants_balance
                     .checked_sub(entry.total_activated_ants)
                     .ok_or_else(|| anyhow!("activation delta underflowed"))?;
+                // Per-account bound: Web2 can never activate more for a wallet
+                // than its sessions could earn at the highest per-session
+                // reward, so a bad or compromised Web2 row cannot mint freely.
+                let account_room = crate::activation::max_activation_for_sessions(entry.sessions)
+                    .saturating_sub(entry.total_activated_ants);
+                if requested > account_room {
+                    over_bound_accounts += 1;
+                    withheld_ants = withheld_ants.saturating_add(requested - account_room);
+                }
+                let requested = requested.min(account_room);
                 // Bitcoin-style hard ceiling, enforced ON-CHAIN: total issued
                 // ANTS may never exceed `MAX_SUPPLY_ANTS`. Once the cap is
                 // reached the node refuses to mint further activation, no matter
@@ -1100,7 +1112,7 @@ impl NodeState {
                     crate::activation::MAX_SUPPLY_ANTS.saturating_sub(current_supply_ants);
                 let delta = requested.min(room);
                 if delta == 0 {
-                    if !supply_cap_logged {
+                    if room == 0 && !supply_cap_logged {
                         tracing::warn!(
                             max_supply_ants = crate::activation::MAX_SUPPLY_ANTS,
                             current_supply_ants,
@@ -1163,6 +1175,14 @@ impl NodeState {
                 }
                 session_events.push(event);
             }
+        }
+
+        if over_bound_accounts > 0 {
+            tracing::warn!(
+                over_bound_accounts,
+                withheld_ants,
+                "Web2 balances exceed what their sessions could earn; excess not activated"
+            );
         }
 
         for entry in self.accounts.values_mut() {
@@ -3283,6 +3303,9 @@ impl NodeState {
         if !block.validate_hash()? {
             return Err(anyhow!("generated block hash failed validation"));
         }
+        if let Some(key) = crate::block::producer_signing_key() {
+            block.sign_as_producer(&self.chain_id, key)?;
+        }
 
         db::store_block_and_update_tip(self.chain_db.as_ref(), &block).await?;
 
@@ -3838,6 +3861,13 @@ fn domain_history_entry(
     }
 }
 
+fn block_has_pool_event(block: &Block, pair_id: &str, event_type: &str) -> bool {
+    block.events.iter().any(|event| {
+        event.event_type == event_type
+            && event.attributes.get("pair_id").map(String::as_str) == Some(pair_id)
+    })
+}
+
 fn build_dex_pool_audit(
     current_pool: &DexPool,
     token: Option<&Anrc20Token>,
@@ -3856,11 +3886,19 @@ fn build_dex_pool_audit(
     let initial_pool = creation
         .and_then(|block| block.dex_pools.get(&current_pool.pair_id))
         .unwrap_or(current_pool);
+    // A block keeps only the label of its last action, so a later action in
+    // the same block can hide how a pool was created. The PoolCreated event
+    // names the pair itself; the label is only trusted for the historical
+    // admin bootstrap, which never emitted events.
     let creation_event = creation.and_then(|block| block.block_event.clone());
-    let creation_source = match creation_event.as_deref() {
-        Some("Genesis: Bootstrap DEX Pool") => "bootstrap_admin_generated",
-        Some("DEX: Create Pool") => "wallet_debited",
-        _ => "unknown",
+    let creation_source = if creation
+        .is_some_and(|block| block_has_pool_event(block, &current_pool.pair_id, "PoolCreated"))
+    {
+        "wallet_debited"
+    } else if creation_event.as_deref() == Some("Genesis: Bootstrap DEX Pool") {
+        "bootstrap_admin_generated"
+    } else {
+        "unknown"
     }
     .to_owned();
 
@@ -3870,6 +3908,9 @@ fn build_dex_pool_audit(
         for block in blocks.iter().skip(index.saturating_add(1)) {
             if !block.dex_pools.contains_key(&current_pool.pair_id) {
                 continue;
+            }
+            if block_has_pool_event(block, &current_pool.pair_id, "SwapExecuted") {
+                post_creation_swap_detected = true;
             }
             match block.block_event.as_deref() {
                 Some("Admin: Top Up Liquidity") => admin_top_up_detected = true,
@@ -4803,6 +4844,7 @@ mod tests {
             validator_votes: Vec::new(),
             state_root: String::new(),
             proof_root: String::new(),
+            producer_signature: None,
         }
     }
 
@@ -5550,6 +5592,9 @@ mod tests {
         };
         let mut created = historical_block(0, "GENESIS", Vec::new());
         created.block_event = Some("DEX: Create Pool".to_owned());
+        created
+            .events
+            .push(crate::events::ChainEvent::new("PoolCreated").attr("pair_id", &pool.pair_id));
         created.dex_pools.insert(pool.pair_id.clone(), pool.clone());
         created
             .token_registry
@@ -5566,6 +5611,33 @@ mod tests {
         assert!(audit.suitable_for_l1_price_discovery);
         assert!(!audit.suitable_for_external_price_discovery);
         assert_eq!(audit.status, "l1_price_discovery");
+    }
+
+    #[test]
+    fn pool_audit_ignores_a_create_label_left_by_another_pool() {
+        let pool = DexPool {
+            pair_id: "ANET-MASK".to_owned(),
+            token_symbol: "MASK".to_owned(),
+            anet_reserve_ants: 1_000,
+            token_reserve_units: 1_000,
+            total_lp_units: 1_000,
+            fee_bps: 30,
+            lp_positions: HashMap::new(),
+            updated_at: Utc.timestamp_opt(100, 0).single().expect("timestamp"),
+        };
+        // Another pair was created later in the same block and left its label.
+        let mut created = historical_block(0, "GENESIS", Vec::new());
+        created.block_event = Some("DEX: Create Pool".to_owned());
+        created
+            .events
+            .push(crate::events::ChainEvent::new("PoolCreated").attr("pair_id", "ANET-OTHER"));
+        created.dex_pools.insert(pool.pair_id.clone(), pool.clone());
+
+        let audit = build_dex_pool_audit(&pool, None, &[created]);
+
+        assert_eq!(audit.creation_source, "unknown");
+        assert!(!audit.onchain_funding_auditable);
+        assert!(!audit.suitable_for_l1_price_discovery);
     }
 
     #[test]
@@ -5646,6 +5718,9 @@ mod tests {
         let token = registry.get(WANET_SYMBOL).expect("WANET token exists");
         let mut created = historical_block(0, "GENESIS", Vec::new());
         created.block_event = Some("DEX: Create Pool".to_owned());
+        created
+            .events
+            .push(crate::events::ChainEvent::new("PoolCreated").attr("pair_id", &pool.pair_id));
         created.dex_pools.insert(pool.pair_id.clone(), pool.clone());
         created
             .token_registry

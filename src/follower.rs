@@ -46,6 +46,8 @@ pub struct FollowerConfig {
     pub interval: Duration,
     pub once: bool,
     pub rpc_bind: Option<SocketAddr>,
+    /// Pinned block producer address (`ANET_PRODUCER_ADDRESS`).
+    pub producer: Option<String>,
 }
 
 /// Verified chain replica keyed by contiguous chain position. The tip is
@@ -162,6 +164,8 @@ struct Follower {
     peer_status: Vec<PeerStatus>,
     last_sync_at: Option<DateTime<Utc>>,
     last_error: Option<String>,
+    producer: Option<String>,
+    seen_signed: bool,
 }
 
 type Shared = Arc<RwLock<Follower>>;
@@ -180,6 +184,7 @@ impl Follower {
     fn replay_local(&mut self) -> Result<()> {
         self.chain_id = self.store.chain_id()?;
         self.tip = None;
+        self.seen_signed = false;
         self.ledger = self.chain_id.as_deref().map(LedgerVerifier::new);
         let Some(chain_id) = self.chain_id.clone() else {
             if self.store.block_count() > 0 {
@@ -212,6 +217,12 @@ impl Follower {
     fn verify_and_apply(&mut self, position: u64, block: &Block, chain_id: &str) -> Result<()> {
         let previous_end = self.tip.as_ref().map(|tip| tip.epoch_end);
         verify_block_against_prev(block, &self.tip_hash(), previous_end, chain_id)?;
+        check_producer_signature(
+            block,
+            chain_id,
+            self.producer.as_deref(),
+            &mut self.seen_signed,
+        )?;
         self.ledger
             .as_mut()
             .ok_or_else(|| anyhow!("ledger not initialised"))?
@@ -261,6 +272,35 @@ impl Follower {
     }
 }
 
+/// With a pinned producer, a signed block must be signed by it, and once a
+/// signed block is accepted every later block must be signed as well, so a
+/// peer cannot pass off a chain of its own making.
+fn check_producer_signature(
+    block: &Block,
+    chain_id: &str,
+    producer: Option<&str>,
+    seen_signed: &mut bool,
+) -> Result<()> {
+    let Some(expected) = producer else {
+        return Ok(());
+    };
+    match block.signed_by(chain_id)? {
+        Some(signer) if signer == expected => {
+            *seen_signed = true;
+            Ok(())
+        }
+        Some(signer) => bail!(
+            "block {} is signed by {signer}, not the pinned producer {expected}",
+            block.block_height
+        ),
+        None if *seen_signed => bail!(
+            "block {} is unsigned after signed blocks",
+            block.block_height
+        ),
+        None => Ok(()),
+    }
+}
+
 /// Entry point for `--follow-peer`.
 pub async fn run(config: FollowerConfig) -> Result<()> {
     if config.peers.is_empty() {
@@ -277,6 +317,8 @@ pub async fn run(config: FollowerConfig) -> Result<()> {
         peer_status: Vec::new(),
         last_sync_at: None,
         last_error: None,
+        producer: config.producer.clone(),
+        seen_signed: false,
     };
     follower.replay_local()?;
     if let (Some(expected), Some(stored)) = (&config.expect_chain_id, &follower.chain_id) {
@@ -836,9 +878,38 @@ mod tests {
             peer_status: Vec::new(),
             last_sync_at: None,
             last_error: None,
+            producer: None,
+            seen_signed: false,
         };
         follower.replay_local().unwrap();
         follower
+    }
+
+    #[test]
+    fn pinned_producer_rejects_foreign_and_downgraded_blocks() {
+        let producer = secp256k1::SecretKey::from_slice(&[7_u8; 32]).unwrap();
+        let stranger = secp256k1::SecretKey::from_slice(&[9_u8; 32]).unwrap();
+        let mut blocks = chain(3);
+        blocks[1].sign_as_producer(CHAIN, &producer).unwrap();
+        let pinned = blocks[1].signed_by(CHAIN).unwrap().unwrap();
+        let mut forged = blocks[2].clone();
+        forged.sign_as_producer(CHAIN, &stranger).unwrap();
+
+        let mut seen_signed = false;
+        let check = |block: &Block, seen: &mut bool| {
+            super::check_producer_signature(block, CHAIN, Some(pinned.as_str()), seen)
+        };
+        // Unsigned history before the first signed block is accepted.
+        check(&blocks[0], &mut seen_signed).unwrap();
+        assert!(!seen_signed);
+        check(&blocks[1], &mut seen_signed).unwrap();
+        assert!(seen_signed);
+        assert!(check(&forged, &mut seen_signed).is_err());
+        assert!(check(&blocks[2], &mut seen_signed).is_err());
+        // Without a pinned producer nothing changes.
+        assert!(super::check_producer_signature(&forged, CHAIN, None, &mut false).is_ok());
+        // Signing never changes the block hash.
+        assert!(blocks[1].validate_hash().unwrap());
     }
 
     #[test]

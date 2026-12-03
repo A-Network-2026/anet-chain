@@ -137,6 +137,10 @@ async fn main() -> Result<()> {
             interval: Duration::from_secs(verify_interval_seconds()),
             once: cli.follow_once,
             rpc_bind,
+            producer: std::env::var("ANET_PRODUCER_ADDRESS")
+                .ok()
+                .map(|value| value.trim().to_uppercase())
+                .filter(|value| !value.is_empty()),
         })
         .await;
     }

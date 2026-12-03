@@ -9,7 +9,10 @@ use crate::{
     events::ChainEvent,
     state::{AccountState, BRIDGE_CREDIT_MEMO_PREFIX, BRIDGE_TREASURY_ADDRESS, MIGRATION_SWEEP_MEMO_PREFIX},
     token::Anrc20Token,
-    transaction::{canonical_json_string, Transaction},
+    transaction::{
+        canonical_json_string, derive_address_from_public_key, recover_address_from_signature,
+        Transaction,
+    },
 };
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -43,6 +46,37 @@ pub struct Block {
     pub state_root: String,
     #[serde(default)]
     pub proof_root: String,
+    /// Block producer's recoverable signature over `producer_signing_digest`.
+    /// Never part of `hash`, so signing changes no block hash.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub producer_signature: Option<String>,
+}
+
+/// The producer's block signing key (`ANET_BLOCK_SIGNING_KEY`, hex). Unset or
+/// invalid means blocks stay unsigned.
+pub fn producer_signing_key() -> Option<&'static secp256k1::SecretKey> {
+    static KEY: std::sync::OnceLock<Option<secp256k1::SecretKey>> = std::sync::OnceLock::new();
+    KEY.get_or_init(|| {
+        let raw = std::env::var("ANET_BLOCK_SIGNING_KEY").ok()?;
+        let key = hex::decode(raw.trim().trim_start_matches("0x"))
+            .ok()
+            .and_then(|bytes| secp256k1::SecretKey::from_slice(&bytes).ok());
+        if key.is_none() {
+            tracing::error!(
+                "ANET_BLOCK_SIGNING_KEY is not a valid secp256k1 key; blocks stay unsigned"
+            );
+        }
+        key
+    })
+    .as_ref()
+}
+
+/// Address followers pin to verify this node's block signatures.
+pub fn producer_address() -> Option<String> {
+    producer_signing_key().map(|key| {
+        let secp = secp256k1::Secp256k1::signing_only();
+        derive_address_from_public_key(&secp256k1::PublicKey::from_secret_key(&secp, key))
+    })
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -183,10 +217,41 @@ impl Block {
             validator_votes,
             state_root,
             proof_root,
+            producer_signature: None,
         };
         block.validate_structure()?;
         block.hash = block.compute_hash()?;
         Ok(block)
+    }
+
+    /// Digest the producer signs: binds chain, height and block hash.
+    pub fn producer_signing_digest(&self, chain_id: &str) -> String {
+        hex::encode(Sha256::digest(format!(
+            "anet-block-v1|{chain_id}|{}|{}",
+            self.block_height, self.hash
+        )))
+    }
+
+    pub fn sign_as_producer(&mut self, chain_id: &str, key: &secp256k1::SecretKey) -> Result<()> {
+        let digest = hex::decode(self.producer_signing_digest(chain_id))?;
+        let message = secp256k1::Message::from_digest_slice(&digest)?;
+        let (recovery_id, compact) = secp256k1::Secp256k1::signing_only()
+            .sign_ecdsa_recoverable(&message, key)
+            .serialize_compact();
+        let mut signature = compact.to_vec();
+        signature.push(recovery_id.to_i32() as u8);
+        self.producer_signature = Some(hex::encode(signature));
+        Ok(())
+    }
+
+    /// Address that signed this block, or `None` for an unsigned block.
+    pub fn signed_by(&self, chain_id: &str) -> Result<Option<String>> {
+        self.producer_signature
+            .as_deref()
+            .map(|signature| {
+                recover_address_from_signature(&self.producer_signing_digest(chain_id), signature)
+            })
+            .transpose()
     }
 
     /// v4 (canonical): sorted-key, recursive JSON committing every persisted

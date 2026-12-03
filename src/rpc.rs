@@ -411,7 +411,6 @@ struct BridgeBurnListQuery {
     since: i64,
     #[serde(default = "default_burn_limit")]
     limit: i64,
-    admin_key: String,
 }
 
 fn default_burn_limit() -> i64 {
@@ -857,6 +856,9 @@ struct ConsensusVerification {
     command: &'static str,
     public_endpoints: Vec<&'static str>,
     checks: Vec<&'static str>,
+    /// Address that signs this node's blocks. Followers pin it with
+    /// ANET_PRODUCER_ADDRESS so a peer cannot serve a chain of its own.
+    block_producer: Option<String>,
 }
 
 /// `GET /network/consensus` — the chain's fixed, public, ungovernable rule set.
@@ -1394,7 +1396,9 @@ async fn get_network_consensus(AxumState(context): AxumState<RpcContext>) -> imp
                 "native_supply_cap_and_activation_only_issuance",
                 "anrc20_supply_identity_and_signed_authorizations",
                 "ant_domain_rules_signatures_and_escrow_backing",
+                "blocks_signed_by_pinned_producer",
             ],
+            block_producer: crate::block::producer_address(),
         },
         ant_domains: serde_json::json!({
             "spec": "docs/ANT_DOMAINS_SPEC.md",
@@ -3245,16 +3249,15 @@ async fn post_bridge_burn(
 }
 
 /// Relayer polling endpoint. Returns up to `limit` pending burns with
-/// `burn_id > since`, oldest first. Admin-key protected.
+/// `burn_id > since`, oldest first. Admin-key protected via
+/// `x-anet-admin-key` (never the URL, which ends up in access logs).
 async fn get_bridge_burns_pending(
+    headers: HeaderMap,
     AxumState(context): AxumState<RpcContext>,
     Query(query): Query<BridgeBurnListQuery>,
 ) -> Result<Json<Vec<db::BridgeBurnRow>>, (StatusCode, Json<ApiError>)> {
     bridge_burn_enabled()?;
-    let expected_key = dex_admin_key_required()?;
-    if !constant_time_key_eq(query.admin_key.trim(), &expected_key) {
-        return Err(unauthorized("invalid admin key".to_owned()));
-    }
+    require_dex_admin_key(admin_key_header(&headers))?;
 
     let chain_db = {
         let state = context.state.read().await;
@@ -3991,24 +3994,19 @@ async fn get_wallet_migrate_status(
 // commit → reveal flow with a fresh nonce. Never operates on 'revealed'
 // rows. Gated by env var ANET_MIGRATION_ADMIN_KEY (falls back to the
 // DEX admin key for operational simplicity if unset).
-#[derive(Debug, Deserialize)]
-struct StrandedQuery {
-    #[serde(default)]
-    admin_key: String,
-}
 
 /// Read-only diagnostic: list every migrated (`revealed`) wallet whose LEGACY
 /// address still holds an on-chain balance. These are funds credited to the
 /// legacy address *after* it was migrated (e.g. a wANET bridge credit), which
 /// the one-shot migration flow cannot move, so they are currently stranded.
-/// Moves nothing. Admin-key gated to avoid publicly enumerating the
-/// legacy-to-secp wallet mapping of every user.
+/// Moves nothing. Admin-key gated (`x-anet-admin-key`) to avoid publicly
+/// enumerating the legacy-to-secp wallet mapping of every user.
 async fn get_stranded_migrations(
+    headers: HeaderMap,
     AxumState(context): AxumState<RpcContext>,
-    Query(query): Query<StrandedQuery>,
 ) -> Result<impl IntoResponse, (StatusCode, Json<ApiError>)> {
     let expected_key = migration_admin_key_required()?;
-    if !constant_time_key_eq(query.admin_key.trim(), &expected_key) {
+    if !constant_time_key_eq(admin_key_header(&headers), &expected_key) {
         return Err(unauthorized("invalid admin key".to_owned()));
     }
 
@@ -4225,6 +4223,23 @@ fn dex_admin_key_required() -> Result<String, (StatusCode, Json<ApiError>)> {
         ));
     }
     Ok(expected_key)
+}
+
+fn require_dex_admin_key(provided: &str) -> Result<(), (StatusCode, Json<ApiError>)> {
+    let expected_key = dex_admin_key_required()?;
+    if !constant_time_key_eq(provided.trim(), &expected_key) {
+        return Err(unauthorized("invalid admin key".to_owned()));
+    }
+    Ok(())
+}
+
+/// Admin key for GET routes: a header, because URLs end up in access logs.
+fn admin_key_header(headers: &HeaderMap) -> &str {
+    headers
+        .get("x-anet-admin-key")
+        .and_then(|value| value.to_str().ok())
+        .unwrap_or("")
+        .trim()
 }
 
 async fn post_dex_create_pool(
@@ -5328,6 +5343,7 @@ async fn post_bridge_portal_lock(
 async fn get_bridge_portal_pending_locks(
     AxumState(context): AxumState<RpcContext>,
 ) -> Result<Json<Vec<PortalLockView>>, (StatusCode, Json<ApiError>)> {
+    bridge_burn_enabled()?;
     let chain_db = {
         let state = context.state.read().await;
         state.chain_db.clone()
@@ -5342,13 +5358,33 @@ async fn get_bridge_portal_pending_locks(
 struct PortalAttestationRequest {
     signer: String,
     sig: String,
+    #[serde(default)]
+    admin_key: String,
 }
 
+// The spoke portal contract verifies the M-of-N signatures itself; this
+// route is only the relay mailbox, so the operator key keeps strangers from
+// spamming it or overwriting a real signer's attestation.
 async fn post_bridge_portal_lock_attestation(
     AxumState(context): AxumState<RpcContext>,
     Path(lock_id): Path<i64>,
     Json(req): Json<PortalAttestationRequest>,
 ) -> Result<impl IntoResponse, (StatusCode, Json<ApiError>)> {
+    bridge_burn_enabled()?;
+    require_dex_admin_key(&req.admin_key)?;
+    let signer = req.signer.trim().to_lowercase();
+    let sig = req.sig.trim().to_lowercase();
+    if !is_valid_bsc_address(&signer) {
+        return Err(bad_request(
+            "signer must be a 0x-prefixed 40-hex EVM address",
+        ));
+    }
+    if sig.len() != 132
+        || !sig.starts_with("0x")
+        || !sig[2..].chars().all(|ch| ch.is_ascii_hexdigit())
+    {
+        return Err(bad_request("sig must be a 0x-prefixed 65-byte signature"));
+    }
     let chain_db = {
         let state = context.state.read().await;
         state.chain_db.clone()
@@ -5360,11 +5396,6 @@ async fn post_bridge_portal_lock_attestation(
     {
         return Err(not_found(format!("lock {lock_id} not found")));
     }
-    let signer = req.signer.trim().to_string();
-    let sig = req.sig.trim().to_string();
-    if signer.is_empty() || sig.is_empty() {
-        return Err(bad_request("signer and sig are required"));
-    }
     db::insert_portal_lock_signature(chain_db.as_ref(), lock_id, &signer, &sig)
         .await
         .map_err(service_unavailable)?;
@@ -5375,6 +5406,7 @@ async fn get_bridge_portal_lock_attestations(
     AxumState(context): AxumState<RpcContext>,
     Path(lock_id): Path<i64>,
 ) -> Result<impl IntoResponse, (StatusCode, Json<ApiError>)> {
+    bridge_burn_enabled()?;
     let chain_db = {
         let state = context.state.read().await;
         state.chain_db.clone()
@@ -5389,6 +5421,8 @@ async fn get_bridge_portal_lock_attestations(
 struct PortalMintedRequest {
     spoke_tx_hash: String,
     message_id: String,
+    #[serde(default)]
+    admin_key: String,
 }
 
 async fn post_bridge_portal_lock_minted(
@@ -5396,6 +5430,13 @@ async fn post_bridge_portal_lock_minted(
     Path(lock_id): Path<i64>,
     Json(req): Json<PortalMintedRequest>,
 ) -> Result<impl IntoResponse, (StatusCode, Json<ApiError>)> {
+    bridge_burn_enabled()?;
+    require_dex_admin_key(&req.admin_key)?;
+    if req.spoke_tx_hash.trim().len() > 128 || req.message_id.trim().len() > 128 {
+        return Err(bad_request(
+            "spoke_tx_hash and message_id must be at most 128 characters",
+        ));
+    }
     let chain_db = {
         let state = context.state.read().await;
         state.chain_db.clone()

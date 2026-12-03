@@ -82,6 +82,12 @@ pub const LAUNCH_TRANCHE_SESSIONS: u64 = 500_000;
 /// historical `ANTS_PER_SESSION`, so existing balances are unaffected.
 pub const LAUNCH_REWARD_ANTS: u64 = ANTS_PER_SESSION;
 
+/// Most ANTS an account can have activated after `sessions` completed
+/// sessions: every session at the highest reward the schedule ever pays.
+pub fn max_activation_for_sessions(sessions: u64) -> u64 {
+    sessions.saturating_mul(LAUNCH_REWARD_ANTS.max(POST_LAUNCH_BASE_REWARD_ANTS))
+}
+
 /// First post-launch per-session reward, in ANTS. A power of two (2^18) so the
 /// halving series reaches exactly 0.
 pub const POST_LAUNCH_BASE_REWARD_ANTS: u64 = 262_144;
@@ -487,6 +493,20 @@ pub fn compute_asset_unlock_status(
 #[cfg(test)]
 mod emission_tests {
     use super::*;
+
+    #[test]
+    fn per_account_bound_never_clamps_an_honest_session_reward() {
+        let stages = [
+            0,
+            LAUNCH_TRANCHE_SESSIONS - 1,
+            LAUNCH_TRANCHE_SESSIONS,
+            LAUNCH_TRANCHE_SESSIONS + 3 * HALVING_INTERVAL_SESSIONS,
+        ];
+        for total_sessions in stages {
+            assert!(session_reward_ants(total_sessions) <= max_activation_for_sessions(1));
+        }
+        assert_eq!(max_activation_for_sessions(u64::MAX), u64::MAX);
+    }
 
     #[test]
     fn max_supply_is_21_million_anet() {
