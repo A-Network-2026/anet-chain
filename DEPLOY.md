@@ -26,6 +26,7 @@
 
 ## Standby node (anet-private-mainnet)
 - Runs as a read-only follower: it re-verifies every block and serves `/health`, `/sync/head`, `/blocks?from=&to=`, accounts, tokens, domains and NFTs. It cannot produce blocks or accept writes.
+- `/health` answers 503 (`"status":"syncing"`) until its first sync reaches the network tip, so during a deploy Render keeps traffic on the old instance instead of serving a half-downloaded chain. After that it stays 200 (`degraded` if peers are unreachable) and keeps serving its verified chain.
 - Render → Settings → Docker Command: `anet-private-mainnet --follow-peer https://explorer.a-network.net --follower-store /var/data/anet/follower-store --rpc-bind 0.0.0.0:8080`
 - Environment: `ANET_PRODUCER_ADDRESS` = the `block_producer` in `/network/consensus` (blocks signed by anyone else are rejected).
 - Failover to producer: clear the Docker Command (back to the image's `--bootstrap --start-node`) and set `ANET_ENABLE_CONSENSUS=true` — only after the old producer is stopped, never both at once.

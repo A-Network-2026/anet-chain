@@ -165,6 +165,10 @@ struct Follower {
     peer_status: Vec<PeerStatus>,
     last_sync_at: Option<DateTime<Utc>>,
     last_error: Option<String>,
+    /// Set by the first successful sync pass. Until then `/health` answers 503,
+    /// so a load balancer keeps traffic on a caught-up instance while this one
+    /// downloads the chain.
+    synced: bool,
     producer: Option<String>,
     seen_signed: bool,
 }
@@ -318,6 +322,7 @@ pub async fn run(config: FollowerConfig) -> Result<()> {
         peer_status: Vec::new(),
         last_sync_at: None,
         last_error: None,
+        synced: false,
         producer: config.producer.clone(),
         seen_signed: false,
     };
@@ -357,6 +362,7 @@ pub async fn run(config: FollowerConfig) -> Result<()> {
             let mut follower = shared.write().await;
             follower.last_sync_at = Some(Utc::now());
             follower.last_error = outcome.as_ref().err().map(|error| format!("{error:#}"));
+            follower.synced |= outcome.is_ok();
         }
         match outcome {
             Ok(added) if added > 0 => {
@@ -583,11 +589,18 @@ fn head_of(follower: &Follower) -> SyncHead {
     }
 }
 
-async fn rpc_health(State(shared): State<Shared>) -> Json<serde_json::Value> {
+async fn rpc_health(State(shared): State<Shared>) -> impl IntoResponse {
     let follower = shared.read().await;
     let head = head_of(&follower);
-    Json(serde_json::json!({
-        "status": if follower.last_error.is_none() { "ok" } else { "degraded" },
+    let (code, status) = if !follower.synced {
+        (StatusCode::SERVICE_UNAVAILABLE, "syncing")
+    } else if follower.last_error.is_none() {
+        (StatusCode::OK, "ok")
+    } else {
+        (StatusCode::OK, "degraded")
+    };
+    let body = Json(serde_json::json!({
+        "status": status,
         "role": "follower",
         "produces_blocks": false,
         "chain_id": head.chain_id,
@@ -596,7 +609,8 @@ async fn rpc_health(State(shared): State<Shared>) -> Json<serde_json::Value> {
         "tip_hash": head.tip_hash,
         "last_sync_at": follower.last_sync_at,
         "last_error": follower.last_error,
-    }))
+    }));
+    (code, body)
 }
 
 async fn rpc_sync_head(State(shared): State<Shared>) -> Json<SyncHead> {
@@ -937,11 +951,17 @@ async fn rpc_creator_nft_listings(
 
 #[cfg(test)]
 mod tests {
-    use std::collections::HashMap;
+    use std::{collections::HashMap, sync::Arc};
 
+    use axum::{
+        extract::State,
+        http::StatusCode,
+        response::{IntoResponse, Response},
+    };
     use chrono::{Duration, TimeZone, Utc};
+    use tokio::sync::RwLock;
 
-    use super::{Follower, FollowerStore};
+    use super::{rpc_health, Follower, FollowerStore, Shared};
     use crate::{block::Block, ledger::LedgerVerifier, state::SyncHead};
 
     const CHAIN: &str = "anet-follower-test";
@@ -1000,11 +1020,36 @@ mod tests {
             peer_status: Vec::new(),
             last_sync_at: None,
             last_error: None,
+            synced: false,
             producer: None,
             seen_signed: false,
         };
         follower.replay_local().unwrap();
         follower
+    }
+
+    #[tokio::test]
+    async fn health_is_unavailable_until_the_first_sync_completes() {
+        let path = temp_path("health");
+        let shared: Shared = Arc::new(RwLock::new(follower(&path)));
+        let status = |response: Response| response.status();
+        assert_eq!(
+            status(rpc_health(State(shared.clone())).await.into_response()),
+            StatusCode::SERVICE_UNAVAILABLE
+        );
+        shared.write().await.synced = true;
+        assert_eq!(
+            status(rpc_health(State(shared.clone())).await.into_response()),
+            StatusCode::OK
+        );
+        // A peer outage after catching up must not mark the replica unhealthy:
+        // it keeps serving its verified chain.
+        shared.write().await.last_error = Some("peer unreachable".to_owned());
+        assert_eq!(
+            status(rpc_health(State(shared)).await.into_response()),
+            StatusCode::OK
+        );
+        let _ = std::fs::remove_dir_all(path);
     }
 
     #[test]
