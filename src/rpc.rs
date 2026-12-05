@@ -877,6 +877,9 @@ struct ConsensusBlockRules {
     proof_root: &'static str,
     state_root: &'static str,
     min_fee_ants: u64,
+    /// Amendment 5.2: each transaction's amount, fee and their sum are at most
+    /// `max_supply_ants` (Bitcoin's MoneyRange rule after block 74,638).
+    value_range: &'static str,
     production: &'static str,
 }
 
@@ -1419,6 +1422,7 @@ async fn get_network_consensus(AxumState(context): AxumState<RpcContext>) -> imp
             proof_root: "bitcoin_sha256d_merkle_root_over_sealed_proofs",
             state_root: "bitcoin_sha256d_merkle_root_over_account_state_changes",
             min_fee_ants: crate::transaction::MIN_FEE_ANTS,
+            value_range: "amount_fee_and_their_sum_each_at_most_max_supply_ants",
             production: "on_demand_when_pending_work",
         },
         verification: ConsensusVerification {
@@ -1436,6 +1440,7 @@ async fn get_network_consensus(AxumState(context): AxumState<RpcContext>) -> imp
                 "every_block_hash_recomputed_and_linked",
                 "state_and_proof_roots_rederived",
                 "every_signed_transaction_signature_recovers",
+                "transaction_values_within_max_supply",
                 "native_supply_cap_and_activation_only_issuance",
                 "anrc20_supply_identity_and_signed_authorizations",
                 "ant_domain_rules_signatures_and_escrow_backing",

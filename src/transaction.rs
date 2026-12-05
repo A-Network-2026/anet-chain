@@ -11,6 +11,8 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use sha2::{Digest, Sha256};
 
+use crate::activation::MAX_SUPPLY_ANTS;
+
 const ANET_ADDRESS_PREFIX: &str = "ANET";
 
 /// Minimum transaction fee: 1 000 ANTS (0.00001 ANET).
@@ -168,6 +170,14 @@ impl Transaction {
         if self.fee_ants < MIN_FEE_ANTS {
             return Err(anyhow!(
                 "transaction fee must be at least {MIN_FEE_ANTS} ANTS (0.00001 ANET)"
+            ));
+        }
+
+        // Value range (amendment 5.2), Bitcoin's MoneyRange lesson from block
+        // 74,638: no amount, fee or their sum may exceed the 21,000,000 ANET supply.
+        if self.amount_ants.saturating_add(self.fee_ants) > MAX_SUPPLY_ANTS {
+            return Err(anyhow!(
+                "transaction value exceeds the 21,000,000 ANET supply"
             ));
         }
 
@@ -886,6 +896,45 @@ mod tests {
         assert_eq!(transaction.amount_ants, 100);
         assert_eq!(transaction.nonce, 1);
         assert_eq!(transaction.memo, "Payroll settlement");
+    }
+
+    #[test]
+    fn rejects_values_outside_the_supply_like_bitcoin_block_74638() {
+        let max = crate::activation::MAX_SUPPLY_ANTS;
+        let transaction = |amount_ants: u64, fee_ants: u64| super::Transaction {
+            tx_type: "transfer".to_owned(),
+            from: "ANET1234567890ABCDEF1234567890ABCDEF1234".to_owned(),
+            to: "ANET42B8FE58FF57D3F095B5C26294DCD785C2B0".to_owned(),
+            amount_ants,
+            fee_ants,
+            nonce: 1,
+            memo: String::new(),
+            timestamp: Utc::now(),
+            chain_id: "anet-mainnet".to_owned(),
+            payload: json!({}),
+            signature: String::new(),
+            tx_hash: String::new(),
+        };
+        // Each 74,638 output carried this value; two of them wrapped Bitcoin's 64-bit total.
+        let bitcoin_74638_value = 9_223_372_036_854_277_039;
+        for (amount, fee) in [
+            (bitcoin_74638_value, 1_000),
+            (max + 1, 1_000),
+            (100, max + 1),
+            (max - 999, 1_000),
+            (u64::MAX, u64::MAX),
+        ] {
+            let error = transaction(amount, fee)
+                .validate()
+                .expect_err("outside the supply");
+            assert!(
+                error.to_string().contains("21,000,000 ANET"),
+                "{amount} + {fee}: {error}"
+            );
+        }
+        transaction(max - 1_000, 1_000)
+            .validate()
+            .expect("exactly the supply is in range");
     }
 
     #[test]

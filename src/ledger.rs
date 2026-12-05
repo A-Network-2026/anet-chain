@@ -259,7 +259,11 @@ impl LedgerVerifier {
                     "block at position {position} creates {unexplained} ANTS of native ANET outside sealed mining activation"
                 );
             }
-            self.report.legacy_issuance_ants += unexplained;
+            self.report.legacy_issuance_ants = self
+                .report
+                .legacy_issuance_ants
+                .checked_add(unexplained)
+                .ok_or_else(|| anyhow!("legacy issuance total overflowed"))?;
             self.report.legacy_issuance.push(LegacyIssuance {
                 position,
                 ants: unexplained,
@@ -268,7 +272,11 @@ impl LedgerVerifier {
 
         self.report.native_supply_ants =
             u64::try_from(native_supply).map_err(|_| anyhow!("native supply overflowed"))?;
-        self.report.activation_credited_ants += activated;
+        self.report.activation_credited_ants = self
+            .report
+            .activation_credited_ants
+            .checked_add(activated)
+            .ok_or_else(|| anyhow!("activation credit total overflowed"))?;
         self.report.blocks_replayed += 1;
         Ok(())
     }
