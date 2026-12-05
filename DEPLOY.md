@@ -19,9 +19,16 @@
 - [ ] Check deploy logs: zero panic / ICE errors
 
 ## Post-Deploy Health (5 min)
-- [ ] `curl https://anet-private-mainnet.onrender.com/stats/network` → HTTP 200
-- [ ] `curl https://anet-private-mainnet.onrender.com/dex/pools` → HTTP 200, valid JSON
+- [ ] `curl https://explorer.a-network.net/health` → `"status":"ok"` and a rising `latest_block_height` (producer)
+- [ ] `curl https://explorer.a-network.net/dex/pools` → HTTP 200, valid JSON
+- [ ] `curl https://anet-private-mainnet.onrender.com/sync/head` → same `tip_hash` as the producer's `/sync/head` (standby follower)
 - [ ] Check Render logs: zero ERROR lines in first 60 seconds
+
+## Standby node (anet-private-mainnet)
+- Runs as a read-only follower: it re-verifies every block and serves `/health`, `/sync/head`, `/blocks?from=&to=`, accounts, tokens, domains and NFTs. It cannot produce blocks or accept writes.
+- Render → Settings → Docker Command: `anet-private-mainnet --follow-peer https://explorer.a-network.net --follower-store /var/data/anet/follower-store --rpc-bind 0.0.0.0:8080`
+- Environment: `ANET_PRODUCER_ADDRESS` = the `block_producer` in `/network/consensus` (blocks signed by anyone else are rejected).
+- Failover to producer: clear the Docker Command (back to the image's `--bootstrap --start-node`) and set `ANET_ENABLE_CONSENSUS=true` — only after the old producer is stopped, never both at once.
 
 ## Rollback
 ```bash
