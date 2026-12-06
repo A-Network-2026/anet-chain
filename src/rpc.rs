@@ -9089,6 +9089,62 @@ fn cache_control_header(value: &'static str) -> HeaderMap {
     headers
 }
 
+/// The A Network app links of https://a-network.net, shown in the app bar and in the phone menu.
+const SITE_APP_LINKS: &str = r#"<a href="https://a-network.net/dex.html">DEX</a>
+                <a href="https://a-network.net/identity/">NFT Identity</a>
+                <a href="https://a-network.net/marketplace/">Marketplace</a>
+                <a href="https://a-network.net/domains.html">Names</a>
+                <a href="/explorer" aria-current="page">Explorer</a>"#;
+
+/// The footer of https://a-network.net with absolute links (the website keeps its own pages identical in
+/// tests/frontend/site-chrome.test.mjs).
+const SITE_FOOTER: &str = r#"<footer class="site-footer">
+        <div class="footer-groups">
+          <nav aria-labelledby="ft-network">
+            <p id="ft-network" class="footer-title">Network</p>
+            <a href="https://a-network.net/whitepaper.html">Whitepaper</a>
+            <a href="/explorer">Node explorer</a>
+            <a href="https://a-network.net/reserves.html">Proof of reserves</a>
+            <a href="https://a-network.net/miners.html">Miners</a>
+            <a href="https://github.com/A-Network-2026/A-Network-2026/releases/tag/chain-archive" target="_blank" rel="noopener noreferrer">Chain archive</a>
+          </nav>
+          <nav aria-labelledby="ft-apps">
+            <p id="ft-apps" class="footer-title">Apps</p>
+            <a href="https://a-network.net/dex.html">DEX</a>
+            <a href="https://a-network.net/identity/">NFT Identity</a>
+            <a href="https://a-network.net/marketplace/">Marketplace</a>
+            <a href="https://a-network.net/domains.html">Names</a>
+            <a href="https://a-network.net/nft.html">NFT gallery</a>
+            <a href="https://a-network.net/portal.html">Member Portal</a>
+          </nav>
+          <nav aria-labelledby="ft-learn">
+            <p id="ft-learn" class="footer-title">Learn</p>
+            <a href="https://a-network.net/ants-program.html">ANTS Program</a>
+            <a href="https://a-network.net/web4.html">Web4</a>
+            <a href="https://a-network.net/web5.html">Web5</a>
+            <a href="https://a-network.net/support.html">Support</a>
+            <a href="https://github.com/A-Network-2026/A-Network-2026" target="_blank" rel="noopener noreferrer">Source code</a>
+          </nav>
+          <nav aria-labelledby="ft-legal">
+            <p id="ft-legal" class="footer-title">Legal</p>
+            <a href="https://a-network.net/terms.html">Terms of Service</a>
+            <a href="https://a-network.net/privacy.html">Privacy Policy</a>
+            <a href="https://a-network.net/nft-identity-terms.html">NFT Identity Terms</a>
+            <a href="https://a-network.net/nft-payment-policy.html">Payment Policy</a>
+            <a href="https://a-network.net/badge-policy.html">Badge Policy</a>
+            <a href="https://a-network.net/marketplace-terms.html">Marketplace Terms</a>
+            <a href="https://a-network.net/wallet-extension-privacy.html">Wallet Extension Privacy</a>
+            <a href="https://a-network.net/delete-account.html">Delete Account</a>
+          </nav>
+        </div>
+        <div class="app-badges" data-app-badges>
+          <a class="app-badge" data-app-download="ios" href="https://apps.apple.com/us/app/a-network/id6770665448" target="_blank" rel="noopener noreferrer"><small>Download on the</small><b>App Store</b></a>
+          <a class="app-badge" data-app-download="android" href="https://play.google.com/store/apps/details?id=com.anetwork.app" target="_blank" rel="noopener noreferrer"><small>Get it on</small><b>Google Play</b></a>
+        </div>
+        <p class="footer-note">© 2026 A Network LLC · California · Entity No. 20260170159. A Network never asks for your seed phrase, private key, password or PIN.</p>
+        <p class="footer-page-note">The explorer is read-only and never asks for a seed phrase or private key.</p>
+      </footer>"#;
+
 fn layout(title: &str, body: &str) -> String {
     // Same app bar, Account button and footer as https://a-network.net, so the explorer looks and
     // signs in like every other A Network site (one A Network account, managed in the Member Portal).
@@ -9101,19 +9157,22 @@ fn layout(title: &str, body: &str) -> String {
     <title>{title}</title>
     <meta name=\"theme-color\" content=\"#ffffff\" />
     <link rel=\"icon\" type=\"image/png\" href=\"/explorer/assets/logo.png\" />
-    <link rel=\"stylesheet\" href=\"/explorer/assets/explorer.css\" />
+    <link rel=\"stylesheet\" href=\"/explorer/assets/explorer.css?v={version}\" />
 </head>
 <body>
     <header class=\"site-appbar\">
         <div class=\"site-appbar-in\">
             <a class=\"site-brand\" href=\"https://a-network.net/\"><img src=\"/explorer/assets/logo.png\" alt=\"\" width=\"28\" height=\"28\" /><span>A Network</span></a>
             <nav class=\"site-nav\" aria-label=\"A Network apps\">
-                <a href=\"https://a-network.net/dex.html\">DEX</a>
-                <a href=\"https://a-network.net/identity/\">NFT Identity</a>
-                <a href=\"https://a-network.net/domains.html\">Names</a>
-                <a href=\"/explorer\" aria-current=\"page\">Explorer</a>
+                {app_links}
             </nav>
             <a class=\"site-round\" href=\"{account_url}\" aria-label=\"Account\"><svg viewBox=\"0 0 24 24\" width=\"20\" height=\"20\" fill=\"none\" stroke=\"currentColor\" stroke-width=\"2\" stroke-linecap=\"round\" stroke-linejoin=\"round\" aria-hidden=\"true\"><circle cx=\"12\" cy=\"8.2\" r=\"3.7\"/><path d=\"M4.8 20c.9-3.7 3.7-5.8 7.2-5.8s6.3 2.1 7.2 5.8\"/></svg></a>
+            <details class=\"site-menu\">
+                <summary class=\"site-round\" aria-label=\"Menu\"><svg viewBox=\"0 0 24 24\" width=\"20\" height=\"20\" fill=\"none\" stroke=\"currentColor\" stroke-width=\"2.2\" stroke-linecap=\"round\" aria-hidden=\"true\"><path d=\"M4 7h16M4 12h16M4 17h16\"/></svg></summary>
+                <nav aria-label=\"A Network apps\">
+                {app_links}
+                </nav>
+            </details>
         </div>
     </header>
     <div class=\"viewport\">
@@ -9128,22 +9187,15 @@ fn layout(title: &str, body: &str) -> String {
             {body}
         </main>
     </div>
-    <footer class=\"site-footer\">
-        <nav aria-label=\"More from A Network\">
-            <a href=\"https://a-network.net/\">Home</a>
-            <a href=\"https://a-network.net/scan.html\">AnetScan</a>
-            <a href=\"https://a-network.net/whitepaper.html\">Whitepaper</a>
-            <a href=\"https://a-network.net/support.html\">Support</a>
-            <a href=\"https://a-network.net/privacy.html\">Privacy Policy</a>
-            <a href=\"https://a-network.net/terms.html\">Terms of Service</a>
-        </nav>
-        <p>&copy; 2026 A Network. The explorer is read-only and never asks for a seed phrase or private key.</p>
-    </footer>
+    {site_footer}
 </body>
 </html>",
         title = escape_html(title),
         body = body,
         account_url = EXPLORER_ACCOUNT_URL,
+        version = env!("CARGO_PKG_VERSION"),
+        app_links = SITE_APP_LINKS,
+        site_footer = SITE_FOOTER,
         dashboard_nav_class = nav_class(title == "Explorer Dashboard"),
         blocks_nav_class = nav_class(title == "Explorer Blocks" || title.starts_with("Block #")),
         api_nav_class = nav_class(title == "Explorer API"),
@@ -9859,6 +9911,11 @@ mod explorer_sign_in_tests {
         let html = layout("Explorer Dashboard", "<p>body</p>");
         assert!(html.contains("class=\"site-round\" href=\"https://a-network.net/portal.html\""));
         assert!(html.contains("<a class=\"active\" href=\"/explorer\">Overview</a>"));
+        // Same app links as the website, in the bar and the phone menu, and the website's footer.
+        assert_eq!(html.matches("href=\"https://a-network.net/marketplace/\">Marketplace</a>").count(), 3);
+        assert!(html.contains("<details class=\"site-menu\">"));
+        assert!(html.contains("<p class=\"footer-page-note\">The explorer is read-only"));
+        assert!(!html.contains("{app_links}") && !html.contains("{site_footer}"));
         assert!(!html.contains("seed_phrase"));
         assert!(!html.contains("fonts.googleapis.com"));
         assert!(!super::EXPLORER_JS.contains("seed"));
