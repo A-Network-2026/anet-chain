@@ -39,6 +39,38 @@ use crate::{
 /// `BLOCK_SYNC_PAGE_MAX` cap so a single page is never truncated server-side.
 pub(crate) const VERIFY_PAGE: u64 = 256;
 
+/// Read a downloaded history in the layout of the public archive: `head.json`
+/// (from `/sync/head`) and `page-*.json` pages (`/blocks?from=&to=&position=true`).
+pub(crate) fn read_history(dir: &std::path::Path) -> Result<(SyncHead, Vec<Block>)> {
+    let read = |name: &str| {
+        std::fs::read(dir.join(name))
+            .with_context(|| format!("cannot read {}", dir.join(name).display()))
+    };
+    let head: SyncHead =
+        serde_json::from_slice(&read("head.json")?).context("invalid head.json")?;
+    let mut pages: Vec<String> = std::fs::read_dir(dir)
+        .with_context(|| format!("cannot read {}", dir.display()))?
+        .filter_map(|entry| entry.ok()?.file_name().into_string().ok())
+        .filter(|name| name.starts_with("page-") && name.ends_with(".json"))
+        .collect();
+    pages.sort();
+    let mut blocks: Vec<Block> = Vec::new();
+    for page in &pages {
+        blocks.extend(
+            serde_json::from_slice::<Vec<Block>>(&read(page)?)
+                .with_context(|| format!("invalid {page}"))?,
+        );
+    }
+    if blocks.len() as u64 != head.block_count {
+        return Err(anyhow!(
+            "history holds {} blocks but head.json reports {}",
+            blocks.len(),
+            head.block_count
+        ));
+    }
+    Ok((head, blocks))
+}
+
 /// Transactions counted while verifying a single block.
 #[derive(Debug, Clone, Copy, Default)]
 pub(crate) struct BlockVerifyTally {
@@ -370,19 +402,8 @@ mod tests {
     #[ignore]
     fn verify_downloaded_history() {
         let dir = std::env::var("ANET_VERIFY_DIR").expect("set ANET_VERIFY_DIR");
-        let read = |name: &str| std::fs::read(format!("{dir}/{name}")).expect("readable file");
-        let head: crate::state::SyncHead = serde_json::from_slice(&read("head.json")).expect("head");
-        let mut pages: Vec<String> = std::fs::read_dir(&dir)
-            .expect("directory")
-            .filter_map(|entry| entry.ok()?.file_name().into_string().ok())
-            .filter(|name| name.starts_with("page-"))
-            .collect();
-        pages.sort();
-        let mut blocks: Vec<Block> = Vec::new();
-        for page in &pages {
-            blocks.extend(serde_json::from_slice::<Vec<Block>>(&read(page)).expect("page"));
-        }
-        assert_eq!(blocks.len() as u64, head.block_count, "downloaded history is incomplete");
+        let (head, blocks) =
+            super::read_history(std::path::Path::new(&dir)).expect("downloaded history");
 
         let mut ledger = crate::ledger::LedgerVerifier::new(&head.chain_id);
         let mut previous_hash = "GENESIS".to_owned();

@@ -28,8 +28,22 @@
 - Runs as a read-only follower: it re-verifies every block and serves `/health`, `/sync/head`, `/blocks?from=&to=`, accounts, tokens, domains and NFTs. It cannot produce blocks or accept writes.
 - `/health` answers 503 (`"status":"syncing"`) until its first sync reaches the network tip, so during a deploy Render keeps traffic on the old instance instead of serving a half-downloaded chain. After that it stays 200 (`degraded` if peers are unreachable) and keeps serving its verified chain.
 - Render → Settings → Docker Command: `anet-private-mainnet --follow-peer https://explorer.a-network.net --follower-store /var/data/anet/follower-store --rpc-bind 0.0.0.0:8080`
-- Environment: `ANET_PRODUCER_ADDRESS` = the `block_producer` in `/network/consensus` (blocks signed by anyone else are rejected).
-- Failover to producer: clear the Docker Command (back to the image's `--bootstrap --start-node`) and set `ANET_ENABLE_CONSENSUS=true` — only after the old producer is stopped, never both at once.
+- Environment: `ANET_PRODUCER_ADDRESS` = the `block_producer` in `/network/consensus` (blocks signed by anyone else are rejected). Since 0.6.0 the mainnet producer is also built into the node.
+- Failover to producer: follow "Recovery" below on this service.
+
+## Recovery: rebuilding the producer
+Keep offline backups of the only two things that are not public:
+- `ANET_BLOCK_SIGNING_KEY` (Render → anet-chain → Environment); its address is `ANET42B8FE58FF57D3F095B5C26294DCD785C2B0`.
+- The producer's genesis configuration, `/var/data/anet/config/genesis.json` (817,636 bytes, SHA-256 `9ca1f3412c684aaacc5f130cac0377be6ba59e01de02613a53e19e08668531d8`).
+
+Every block is public: the `chain-archive` release of `A-Network-2026/A-Network-2026` is refreshed daily.
+
+1. Stop the old producer. Two producers must never run at once.
+2. Database: if the producer's PostgreSQL still works, use its `DATABASE_URL`. Otherwise create an empty one, download and unpack the archive (check `SHA256SUMS`), copy the genesis configuration to `ANET_GENESIS_PATH`, and run `anet-private-mainnet --restore-from <unpacked dir>`. It verifies every block and the genesis configuration, then writes the whole history in one transaction; it refuses a database that already holds a chain.
+3. Set `ANET_BLOCK_SIGNING_KEY`; `anet-private-mainnet --print-producer-address` must print the address above.
+4. Start `--bootstrap --start-node` (on the standby: clear the Docker Command and set `ANET_ENABLE_CONSENSUS=true`), then point `explorer.a-network.net` at it.
+
+Safeguards: a mainnet node refuses to start a new chain on an empty database or to generate a new genesis configuration, and a producer without the authorized key refuses to seal blocks. If the key itself is lost or stolen, the chain continues only through a recovery release that hands authority to the designated successor (`docs/AMENDMENT_v5.3_BLOCK_SIGNING_AUTHORITY.md`).
 
 ## Rollback
 ```bash

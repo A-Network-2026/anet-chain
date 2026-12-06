@@ -2250,6 +2250,13 @@ pub async fn ensure_chain_initialized(
         return Ok(());
     }
 
+    // Starting mainnet over would create a different chain that no node accepts.
+    if chain_id == crate::authority::MAINNET_CHAIN_ID {
+        return Err(anyhow!(
+            "A Network mainnet history is not in this database; restore it from the public archive with --restore-from instead of starting a new chain"
+        ));
+    }
+
     let genesis_block = Block::new(
         0,
         genesis_time,
@@ -2289,6 +2296,51 @@ pub async fn ensure_chain_initialized(
 
     tracing::info!("Created genesis block");
     Ok(())
+}
+
+/// Write a verified history into an empty database in one transaction, so a
+/// failed restore leaves no partial chain behind.
+pub async fn restore_chain(client: &Client, chain_id: &str, blocks: &[Block]) -> Result<()> {
+    ensure_blockchain_tables(client).await?;
+    if get_last_hash(client).await?.is_some() {
+        return Err(anyhow!(
+            "the database already holds a chain; a restore needs an empty database"
+        ));
+    }
+    let genesis_time = blocks
+        .first()
+        .ok_or_else(|| anyhow!("the history to restore is empty"))?
+        .epoch_start;
+    client
+        .batch_execute("BEGIN")
+        .await
+        .context("failed to start the restore transaction")?;
+    let written = async {
+        for block in blocks {
+            store_block_and_update_tip(client, block).await?;
+        }
+        for (key, value) in [("CHAIN_ID", chain_id.to_owned()), ("GENESIS_TIME", genesis_time.to_rfc3339())] {
+            client
+                .execute(
+                    "INSERT INTO meta (key, value) VALUES ($1, $2) ON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value",
+                    &[&key, &value],
+                )
+                .await
+                .with_context(|| format!("failed to persist {key} metadata"))?;
+        }
+        Ok::<_, anyhow::Error>(())
+    }
+    .await;
+    match written {
+        Ok(()) => client
+            .batch_execute("COMMIT")
+            .await
+            .context("failed to commit the restored chain"),
+        Err(error) => {
+            let _ = client.batch_execute("ROLLBACK").await;
+            Err(error)
+        }
+    }
 }
 
 #[cfg(test)]

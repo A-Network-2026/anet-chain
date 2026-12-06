@@ -3,6 +3,7 @@ name: Node and SDK
 on:
   push:
     branches: [main]
+    tags: ['v*']
   pull_request:
   workflow_dispatch:
 
@@ -41,3 +42,32 @@ jobs:
       - run: npm test
       - run: npm run build
       - run: npm audit --omit=dev
+
+  # A version tag (v*) publishes the tested binaries as an ANET Core release.
+  release:
+    if: startsWith(github.ref, 'refs/tags/v')
+    needs: [node, sdk]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          path: dist
+      - name: Package and publish
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ github.ref_name }}
+        run: |
+          set -e
+          cd dist
+          for pair in Linux:linux-x86_64 macOS:macos-arm64 Windows:windows-x86_64; do
+            os=${pair%%:*}; name=${pair#*:}
+            test -d "anet-node-$os"
+            chmod +x "anet-node-$os"/*
+            tar -czf "anet-core-$TAG-$name.tar.gz" -C "anet-node-$os" .
+          done
+          sha256sum anet-core-*.tar.gz > SHA256SUMS
+          gh release create "$TAG" anet-core-*.tar.gz SHA256SUMS --repo "$GITHUB_REPOSITORY" \
+            --title "ANET Core $TAG" \
+            --notes "Reference node for A Network Layer 1, built and tested by CI. Check downloads against SHA256SUMS. Run a node: docs/NODE_OPERATOR_GUIDE.md"

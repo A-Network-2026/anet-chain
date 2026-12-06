@@ -1,4 +1,5 @@
 mod activation;
+mod authority;
 mod bitcoin;
 mod block;
 mod bridge_vault;
@@ -13,6 +14,7 @@ mod follower;
 mod ledger;
 mod nft_identity;
 mod oracle;
+mod restore;
 mod rpc;
 mod session_commit;
 mod state;
@@ -51,6 +53,19 @@ struct Cli {
 
     #[arg(long)]
     epoch_seconds: Option<u64>,
+
+    /// Print the address of the key in `ANET_BLOCK_SIGNING_KEY` and exit, to
+    /// check a producer or successor key before using it.
+    #[arg(long)]
+    print_producer_address: bool,
+
+    /// Rebuild a producer's chain database from a downloaded history (the
+    /// public `chain-archive` release): every block is verified with the
+    /// follower rules, then all are written in one transaction into an empty
+    /// database. The producer's genesis configuration must already be at the
+    /// genesis path.
+    #[arg(long)]
+    restore_from: Option<PathBuf>,
 
     /// Phase 0 (decentralization): run as a standalone read-only chain
     /// verifier against the given peer node base URL (e.g.
@@ -102,12 +117,25 @@ async fn main() -> Result<()> {
 
     let cli = Cli::parse();
 
+    if cli.print_producer_address {
+        let address = block::producer_address()
+            .ok_or_else(|| anyhow::anyhow!("ANET_BLOCK_SIGNING_KEY is unset or not a valid key"))?;
+        println!("{address}");
+        return Ok(());
+    }
+
+    // A node follows another chain only when told to.
+    let expect_chain_id = Some(
+        cli.expect_chain_id
+            .clone()
+            .unwrap_or_else(|| authority::MAINNET_CHAIN_ID.to_owned()),
+    );
+
     // Phase 0: standalone chain verifier. Handled before the node-mode check so
     // it needs none of init_genesis/start_node/bootstrap and no database.
     if let Some(peer) = cli.verify_peer.clone() {
         let interval = Duration::from_secs(verify_interval_seconds());
-        return sync::run_verifier(peer, cli.expect_chain_id.clone(), interval, cli.verify_once)
-            .await;
+        return sync::run_verifier(peer, expect_chain_id, interval, cli.verify_once).await;
     }
 
     // Decentralization: persistent follower node. Like the verifier, handled
@@ -133,7 +161,7 @@ async fn main() -> Result<()> {
                 .map(|peer| peer.trim().trim_end_matches('/').to_owned())
                 .filter(|peer| !peer.is_empty())
                 .collect(),
-            expect_chain_id: cli.expect_chain_id.clone(),
+            expect_chain_id,
             store_path: PathBuf::from(store_path),
             interval: Duration::from_secs(verify_interval_seconds()),
             once: cli.follow_once,
@@ -146,7 +174,7 @@ async fn main() -> Result<()> {
         .await;
     }
 
-    if !cli.init_genesis && !cli.start_node && !cli.bootstrap {
+    if !cli.init_genesis && !cli.start_node && !cli.bootstrap && cli.restore_from.is_none() {
         Cli::command().print_help()?;
         println!();
         return Ok(());
@@ -155,10 +183,14 @@ async fn main() -> Result<()> {
     let genesis_path = resolve_path(cli.genesis_path, "ANET_GENESIS_PATH", "config/genesis.json");
     let chain_path = resolve_path(cli.chain_path, "ANET_CHAIN_PATH", "data/chain.json");
 
+    if let Some(dir) = cli.restore_from.as_deref() {
+        return restore::run(dir, &genesis_path).await;
+    }
+
     let mut genesis = None;
 
     if cli.init_genesis {
-        let generated = activation::activate_genesis(&genesis_path).await?;
+        let generated = activate_new_genesis(&genesis_path).await?;
         tracing::info!(path = %genesis_path.display(), accounts = generated.accounts.len(), "completed Genesis Activation from the Ant Ledger");
         genesis = Some(generated);
     }
@@ -167,7 +199,7 @@ async fn main() -> Result<()> {
         let loaded = match genesis.clone() {
             Some(genesis) => genesis,
             None if genesis_path.exists() => activation::load_genesis(&genesis_path)?,
-            None => activation::activate_genesis(&genesis_path).await?,
+            None => activate_new_genesis(&genesis_path).await?,
         };
         let loaded = migrate_genesis_chain_id_if_needed(loaded, &genesis_path)?;
         state::bootstrap_chain_store(&loaded, &chain_path).await?;
@@ -179,7 +211,7 @@ async fn main() -> Result<()> {
         let loaded = match genesis {
             Some(genesis) => genesis,
             None if genesis_path.exists() => activation::load_genesis(&genesis_path)?,
-            None => activation::activate_genesis(&genesis_path).await?,
+            None => activate_new_genesis(&genesis_path).await?,
         };
         let loaded = migrate_genesis_chain_id_if_needed(loaded, &genesis_path)?;
 
@@ -397,15 +429,32 @@ async fn main() -> Result<()> {
     Ok(())
 }
 
+fn desired_chain_id() -> String {
+    std::env::var("ANET_CHAIN_ID")
+        .ok()
+        .map(|value| value.trim().to_owned())
+        .filter(|value| !value.is_empty())
+        .unwrap_or_else(|| activation::CHAIN_ID.to_owned())
+}
+
+/// A new genesis from the Web2 ledger. Never for mainnet, whose genesis was
+/// activated in April 2026: a regenerated one would hold different accounts.
+async fn activate_new_genesis(genesis_path: &Path) -> Result<activation::GenesisConfig> {
+    if desired_chain_id() == authority::MAINNET_CHAIN_ID {
+        anyhow::bail!(
+            "no genesis configuration at {}: restore the mainnet producer's genesis configuration (SHA-256 {}) there instead of generating a new one",
+            genesis_path.display(),
+            authority::MAINNET_GENESIS_CONFIG_SHA256
+        );
+    }
+    activation::activate_genesis(genesis_path).await
+}
+
 fn migrate_genesis_chain_id_if_needed(
     mut genesis: activation::GenesisConfig,
     genesis_path: &Path,
 ) -> Result<activation::GenesisConfig> {
-    let desired_chain_id = std::env::var("ANET_CHAIN_ID")
-        .ok()
-        .map(|value| value.trim().to_owned())
-        .filter(|value| !value.is_empty())
-        .unwrap_or_else(|| activation::CHAIN_ID.to_owned());
+    let desired_chain_id = desired_chain_id();
 
     if genesis.chain_id == desired_chain_id {
         return Ok(genesis);

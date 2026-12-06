@@ -233,12 +233,36 @@ reports="$(for url in "$F2" "$F3"; do curl -sf "$url/node/status" | json "(d['le
 python3 "$ROOT/scripts/devnet/rogue-peer.py" "$F2" 18091 tamper >"$WORK/rogue-tamper.log" 2>&1 & PIDS="$PIDS $!"
 python3 "$ROOT/scripts/devnet/rogue-peer.py" "$F2" 18092 mint >"$WORK/rogue-mint.log" 2>&1 & PIDS="$PIDS $!"
 sleep 3
-"$NODE" --follow-peer http://127.0.0.1:18091 --follower-store "$WORK/f4" --follow-once >"$WORK/f4.log" 2>&1
+"$NODE" --follow-peer http://127.0.0.1:18091 --expect-chain-id "$CHAIN" --follower-store "$WORK/f4" --follow-once >"$WORK/f4.log" 2>&1
 grep -q "failed hash validation" "$WORK/f4.log" && pass "tampered block rejected" || fail "tampered block accepted"
-"$NODE" --follow-peer http://127.0.0.1:18092 --follower-store "$WORK/f5" --follow-once >"$WORK/f5.log" 2>&1
+"$NODE" --follow-peer http://127.0.0.1:18092 --expect-chain-id "$CHAIN" --follower-store "$WORK/f5" --follow-once >"$WORK/f5.log" 2>&1
 grep -q "outside sealed mining activation" "$WORK/f5.log" && pass "self-consistent chain that mints ANET rejected" || fail "rogue mint accepted"
-start f6 --follow-peer http://127.0.0.1:18092,$F2 --follower-store "$WORK/f6" --rpc-bind 127.0.0.1:18086
+start f6 --follow-peer http://127.0.0.1:18092,$F2 --expect-chain-id "$CHAIN" --follower-store "$WORK/f6" --rpc-bind 127.0.0.1:18086
 converged http://127.0.0.1:18086 && pass "node with one hostile and one honest peer follows the honest chain" || fail "mixed-peer node diverged"
+
+# Rebuild a second producer from a downloaded history, as after losing the server.
+ARCHIVE="$WORK/archive"; mkdir -p "$ARCHIVE" "$WORK/restored"
+curl -sf "$PRODUCER/sync/head" >"$ARCHIVE/head.json"
+count="$(json "d['block_count']" <"$ARCHIVE/head.json")"
+for from in $(seq 0 256 $((count - 1))); do
+  to=$((from + 255)); [ "$to" -lt "$count" ] || to=$((count - 1))
+  curl -sf "$PRODUCER/blocks?from=$from&to=$to&position=true" >"$ARCHIVE/page-$(printf %06d "$from").json"
+done
+cp "$ANET_GENESIS_PATH" "$WORK/restored/genesis.json"
+$PSQL -d postgres -c "CREATE DATABASE anet_restored"
+export DATABASE_URL="host=127.0.0.1 port=$PGPORT user=anet dbname=anet_restored" \
+  ANET_GENESIS_PATH="$WORK/restored/genesis.json" ANET_CHAIN_PATH="$WORK/restored/chain.json"
+"$NODE" --restore-from "$ARCHIVE" >"$WORK/restore.log" 2>&1 && pass "restore verified and wrote $count blocks" \
+  || fail "restore failed: $(tail -1 "$WORK/restore.log")"
+if "$NODE" --restore-from "$ARCHIVE" >"$WORK/restore2.log" 2>&1; then fail "restore overwrote a database that holds a chain"
+elif grep -q "needs an empty database" "$WORK/restore2.log"; then pass "restore refuses a database that already holds a chain"
+else fail "second restore failed unexpectedly: $(tail -1 "$WORK/restore2.log")"; fi
+start restored --bootstrap --start-node --bind 127.0.0.1:18087
+for _ in $(seq 1 30); do curl -sf --max-time 3 http://127.0.0.1:18087/health >/dev/null && break; sleep 2; done
+[ "$(head_of http://127.0.0.1:18087)" = "$(json "d['block_count'], d['tip_hash']" <"$ARCHIVE/head.json")" ] \
+  && pass "producer rebuilt from the downloaded history serves the same chain" \
+  || fail "restored producer serves $(head_of http://127.0.0.1:18087), the history ends at $(json "d['block_count'], d['tip_hash']" <"$ARCHIVE/head.json")"
+kill "$PID_restored"
 
 echo "native supply verified: $supply ANTS"
 [ "$FAILED" = 0 ] && echo "MULTINODE TEST: ALL PASSED" || echo "MULTINODE TEST: $FAILED FAILED"

@@ -7,8 +7,8 @@ The A-Network L1 chain is open source under the MIT License (see
 ## Before you start
 
 - **Security issues** go through `SECURITY.md`, not pull requests.
-- **Consensus changes** require a written design doc and project
-  sign-off before any code is written. Do not surprise us with a
+- **Consensus changes** require an accepted ANET Improvement Proposal
+  (`docs/AIP.md`) before any code is written. Do not surprise us with a
   consensus PR.
 - **Validator recruitment** is a separate process documented in
   `VALIDATOR_RECRUITMENT_SPEC.md`.

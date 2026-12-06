@@ -893,6 +893,13 @@ struct ConsensusVerification {
     /// Address that signs this node's blocks. Followers pin it with
     /// ANET_PRODUCER_ADDRESS so a peer cannot serve a chain of its own.
     block_producer: Option<String>,
+    /// Amendment 5.3: from this chain position (mainnet block height 44,677)
+    /// every block must carry the authorized producer's signature, a rule
+    /// built into every node.
+    signatures_required_from_position: Option<u64>,
+    /// Published successor key. It can sign only after a recovery release
+    /// pins the last valid producer block (amendment 5.3).
+    designated_successor: Option<&'static str>,
 }
 
 /// `GET /network/consensus` — the chain's fixed, public, ungovernable rule set.
@@ -1448,6 +1455,11 @@ async fn get_network_consensus(AxumState(context): AxumState<RpcContext>) -> imp
                 "creator_nft_rules_signatures_and_fees",
             ],
             block_producer: crate::block::producer_address(),
+            signatures_required_from_position: crate::authority::signers(&chain_id)
+                .first()
+                .map(|signer| signer.from_position),
+            designated_successor: (chain_id == crate::authority::MAINNET_CHAIN_ID)
+                .then_some(crate::authority::MAINNET_DESIGNATED_SUCCESSOR),
         },
         ant_domains: serde_json::json!({
             "spec": "docs/ANT_DOMAINS_SPEC.md",

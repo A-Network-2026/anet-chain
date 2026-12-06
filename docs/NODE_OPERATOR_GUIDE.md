@@ -20,8 +20,9 @@ Validator seats do not sign or vote on blocks yet. Block production is centraliz
 For every block, in order:
 
 1. Block structure, hash (canonical v4), `state_root` and `proof_root`, link to the previous block, and epoch ordering.
-2. Every signed transaction's secp256k1 signature, bound to the chain ID.
-3. Ledger replay using the producer's own replay rules, then:
+2. On mainnet, block 0 is the published genesis block, and every block from height 44,677 (chain position 44,684) carries the signature of the A Network producer `ANET42B8FE58FF57D3F095B5C26294DCD785C2B0` (amendment 5.3). This rule is built in: no setting is needed, and a peer cannot strip signatures or add blocks of its own.
+3. Every signed transaction's secp256k1 signature, bound to the chain ID.
+4. Ledger replay using the producer's own replay rules, then:
    - native ANET (account balances + DEX pool reserves + WANET) never exceeds 21,000,000 ANET;
    - after the issuance checkpoint (mainnet: block position 4777, hash `26d0863f…5ae7`), native ANET grows only through sealed `SessionActivation` credits, and burns cannot hide a mint;
    - every activation credit goes to a wallet with ≥ 1,000 sessions and never exceeds 4,882,812 ANTS per session;
@@ -70,7 +71,7 @@ The binary is `target/release/anet-private-mainnet` (`.exe` on Windows). The CI 
 | Option | Environment | Default | Meaning |
 |---|---|---|---|
 | `--follow-peer URL[,URL...]` | — | required | Producer and/or other followers |
-| `--expect-chain-id ID` | — | none | Refuse any peer on another chain |
+| `--expect-chain-id ID` | — | `anet-private-mainnet-1` | Refuse any peer on another chain; name another chain to follow it |
 | `--follower-store DIR` | `ANET_FOLLOWER_STORE` | `./anet-follower-store` | Local verified chain |
 | `--rpc-bind ADDR` | `ANET_FOLLOWER_RPC_BIND` | disabled | Serve read-only RPC |
 | `--follow-once` | — | off | Sync once and exit (scripts, cron) |
@@ -133,9 +134,10 @@ To let other computers sync from you, bind the RPC to a reachable address (for e
 
 - A follower holds no keys and needs no `DATABASE_URL`. Never give it wallet secrets.
 - The RPC is read-only (`GET`). If you expose it publicly, put it behind a reverse proxy with TLS and rate limits.
-- Use `--expect-chain-id` so a misconfigured peer cannot move you to another chain.
+- Nodes follow mainnet unless `--expect-chain-id` names another chain, so a misconfigured peer cannot move you to another chain.
+- `ANET_PRODUCER_ADDRESS` pins the block producer of other chains (devnets). Mainnet's producer is built in.
 - Run as an unprivileged user.
 
 ## 11. Local multi-node test
 
-`scripts/devnet/multinode-test.sh` starts a producer on a temporary PostgreSQL, three followers (one following the producer, one following that follower, one following both), runs signed operations through the TypeScript SDK, and tests restart, failover, a tampered block and a self-consistent chain that mints ANET. It needs PostgreSQL server binaries (`PG_BIN=...`), Node.js ≥ 22.18 and Python 3.
+`scripts/devnet/multinode-test.sh` starts a producer on a temporary PostgreSQL, three followers (one following the producer, one following that follower, one following both), runs signed operations through the TypeScript SDK, and tests restart, failover, a tampered block, a self-consistent chain that mints ANET, and rebuilding a producer from a downloaded history with `--restore-from`. It needs PostgreSQL server binaries (`PG_BIN=...`), Node.js ≥ 22.18 and Python 3.

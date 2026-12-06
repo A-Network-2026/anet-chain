@@ -3278,6 +3278,11 @@ impl NodeState {
         epoch_start: DateTime<Utc>,
         epoch_end: DateTime<Utc>,
     ) -> Result<Block> {
+        crate::authority::ensure_can_sign(
+            &self.chain_id,
+            self.blocks.len() as u64,
+            crate::block::producer_address().as_deref(),
+        )?;
         let block_height = self
             .blocks
             .last()
@@ -4244,6 +4249,7 @@ pub(crate) fn validate_block_sequence(blocks: &[Block], chain_id: &str) -> Resul
         }
         validate_block_commitment_roots(block)?;
         validate_amendment_rules(chain_id, block)?;
+        crate::authority::check(chain_id, index as u64, block)?;
         // The cryptographic chain (each block's hash bound to the previous
         // block's hash via `previous_hash`) is the authoritative integrity
         // check. The `block_height` field is just a label; in early production

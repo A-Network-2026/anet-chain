@@ -204,6 +204,9 @@ impl LedgerVerifier {
         };
 
         let activated = check_activation_receipts(block)?;
+        crate::authority::check(&self.chain_id, position, block).with_context(|| {
+            format!("block at position {position} breaks the block signing rule")
+        })?;
         let destroyed = recorded_destruction(block)?;
         let touched = touched_accounts(block);
         let before = self.native_total(&touched)?;
