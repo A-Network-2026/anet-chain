@@ -1160,6 +1160,10 @@ pub async fn run_server(state: SharedState, bind_addr: SocketAddr) -> Result<()>
         // Anyone can fetch the exact bytes that produced the published hash.
         .route("/genesis", get(genesis_verification_page))
         .route("/genesis/genesis.json", get(genesis_raw_json))
+        .route(
+            "/genesis/producer-config.json",
+            get(producer_genesis_config),
+        )
         .route("/genesis/genesis.sha256", get(genesis_sha256))
         .route("/genesis/genesis.sig", get(genesis_signature))
         .route("/genesis/genesis.pubkey", get(genesis_pubkey))
@@ -1440,6 +1444,7 @@ async fn get_network_consensus(AxumState(context): AxumState<RpcContext>) -> imp
                 "/blocks?from=&to=",
                 "/genesis/genesis.json",
                 "/genesis/genesis.sha256",
+                "/genesis/producer-config.json",
                 "/network/capabilities",
             ],
             checks: vec![
@@ -9525,6 +9530,25 @@ fn plain_text_response(body: &'static str, content_type: &'static str) -> impl I
         HeaderValue::from_static("public, max-age=300, immutable"),
     );
     (StatusCode::OK, headers, body)
+}
+
+/// GET /genesis/producer-config.json — the producer's genesis configuration:
+/// the accounts it starts from before it replays the blocks. Published so the
+/// daily archive holds everything a rebuild needs (`--restore-from`) except
+/// the signing key; mainnet pins its SHA-256 in `authority.rs`.
+async fn producer_genesis_config(AxumState(context): AxumState<RpcContext>) -> impl IntoResponse {
+    let path = context.state.read().await.genesis_path.clone();
+    match tokio::fs::read(&path).await {
+        Ok(bytes) => (
+            [(
+                CONTENT_TYPE,
+                HeaderValue::from_static("application/json; charset=utf-8"),
+            )],
+            bytes,
+        )
+            .into_response(),
+        Err(_) => (StatusCode::NOT_FOUND, "genesis configuration not available").into_response(),
+    }
 }
 
 async fn genesis_raw_json() -> impl IntoResponse {

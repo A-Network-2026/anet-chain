@@ -16,23 +16,27 @@ pub async fn run(dir: &Path, genesis_path: &Path) -> Result<()> {
         .first()
         .ok_or_else(|| anyhow!("the history is empty"))?;
 
-    // The producer starts from its genesis configuration, then replays the blocks.
-    let bytes = std::fs::read(genesis_path).with_context(|| {
+    // The producer starts from its genesis configuration, then replays the
+    // blocks. Without a copy at the genesis path, use the archived one.
+    let archived = dir.join("producer-genesis.json");
+    let from_archive = !genesis_path.exists() && archived.exists();
+    let source = if from_archive {
+        archived.as_path()
+    } else {
+        genesis_path
+    };
+    let bytes = std::fs::read(source).with_context(|| {
         format!(
-            "no genesis configuration at {}; copy the producer's backup there first",
+            "no genesis configuration at {} or in the archive",
             genesis_path.display()
         )
     })?;
-    let genesis: GenesisConfig = serde_json::from_slice(&bytes).with_context(|| {
-        format!(
-            "invalid genesis configuration at {}",
-            genesis_path.display()
-        )
-    })?;
+    let genesis: GenesisConfig = serde_json::from_slice(&bytes)
+        .with_context(|| format!("invalid genesis configuration at {}", source.display()))?;
     if genesis.chain_id != head.chain_id || genesis.genesis_time != genesis_block.epoch_start {
         return Err(anyhow!(
             "the genesis configuration at {} does not belong to chain {} (block 0 at {})",
-            genesis_path.display(),
+            source.display(),
             head.chain_id,
             genesis_block.epoch_start
         ));
@@ -42,7 +46,7 @@ pub async fn run(dir: &Path, genesis_path: &Path) -> Result<()> {
     {
         return Err(anyhow!(
             "the genesis configuration at {} is not the mainnet producer's (SHA-256 {})",
-            genesis_path.display(),
+            source.display(),
             authority::MAINNET_GENESIS_CONFIG_SHA256
         ));
     }
@@ -65,6 +69,17 @@ pub async fn run(dir: &Path, genesis_path: &Path) -> Result<()> {
 
     let client = db::connect().await?;
     db::restore_chain(client.as_ref(), &head.chain_id, &blocks).await?;
+    if from_archive {
+        if let Some(parent) = genesis_path.parent() {
+            std::fs::create_dir_all(parent)?;
+        }
+        std::fs::write(genesis_path, &bytes).with_context(|| {
+            format!(
+                "chain restored, but writing {} failed",
+                genesis_path.display()
+            )
+        })?;
+    }
     println!(
         "restored {} blocks of {} (tip height {}, hash {}); start the producer with --bootstrap --start-node and its ANET_BLOCK_SIGNING_KEY",
         blocks.len(),

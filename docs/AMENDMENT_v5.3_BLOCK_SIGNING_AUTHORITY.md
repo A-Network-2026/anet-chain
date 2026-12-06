@@ -62,10 +62,13 @@ nodes, and it also handles a stolen key, which a timer cannot.
 ## 4. Rebuilding a lost producer
 
 `anet-private-mainnet --restore-from <dir>` reads the archive layout (`head.json`, `page-*.json`),
-checks that the producer's genesis configuration at `ANET_GENESIS_PATH` belongs to the chain
-(mainnet: SHA-256 `9ca1f341…31d8`, and its time equals block 0), verifies every block with the
-follower rules and the producer's startup checks, then writes the whole history into an empty
-PostgreSQL database in one transaction. It refuses a database that already holds a chain. Steps:
+checks that the producer's genesis configuration belongs to the chain (mainnet: SHA-256
+`9ca1f341…31d8`, and its time equals block 0), verifies every block with the follower rules and
+the producer's startup checks, then writes the whole history into an empty PostgreSQL database in
+one transaction. It refuses a database that already holds a chain. The genesis configuration is
+taken from `ANET_GENESIS_PATH` or, when none is there, from the archive: since 0.6.1 the producer
+publishes it at `/genesis/producer-config.json` and the daily archive includes it, so the signing
+key is the only part of a rebuild that is not public. Steps:
 `DEPLOY.md`, "Recovery". Mining activation also needs the A Network backend database; transfers,
 the DEX, names and NFTs need only the producer.
 

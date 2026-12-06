@@ -32,14 +32,12 @@
 - Failover to producer: follow "Recovery" below on this service.
 
 ## Recovery: rebuilding the producer
-Keep offline backups of the only two things that are not public:
-- `ANET_BLOCK_SIGNING_KEY` (Render → anet-chain → Environment); its address is `ANET42B8FE58FF57D3F095B5C26294DCD785C2B0`.
-- The producer's genesis configuration, `/var/data/anet/config/genesis.json` (817,636 bytes, SHA-256 `9ca1f3412c684aaacc5f130cac0377be6ba59e01de02613a53e19e08668531d8`).
+Keep an offline backup of the only thing that is not public: `ANET_BLOCK_SIGNING_KEY` (Render → anet-chain → Environment); its address is `ANET42B8FE58FF57D3F095B5C26294DCD785C2B0`.
 
-Every block is public: the `chain-archive` release of `A-Network-2026/A-Network-2026` is refreshed daily.
+Everything else is public. The `chain-archive` release of `A-Network-2026/A-Network-2026`, refreshed daily, holds every block and the producer's genesis configuration (`producer-genesis.json`, 817,636 bytes, SHA-256 `9ca1f3412c684aaacc5f130cac0377be6ba59e01de02613a53e19e08668531d8`; the producer serves it at `/genesis/producer-config.json`).
 
 1. Stop the old producer. Two producers must never run at once.
-2. Database: if the producer's PostgreSQL still works, use its `DATABASE_URL`. Otherwise create an empty one, download and unpack the archive (check `SHA256SUMS`), copy the genesis configuration to `ANET_GENESIS_PATH`, and run `anet-private-mainnet --restore-from <unpacked dir>`. It verifies every block and the genesis configuration, then writes the whole history in one transaction; it refuses a database that already holds a chain.
+2. Database: if the producer's PostgreSQL still works, use its `DATABASE_URL`. Otherwise create an empty one, download and unpack the archive (check `SHA256SUMS`), and run `anet-private-mainnet --restore-from <unpacked dir>`. It verifies the genesis configuration and every block, writes the whole history in one transaction, then installs the archived genesis configuration at `ANET_GENESIS_PATH` if none is there; it refuses a database that already holds a chain.
 3. Set `ANET_BLOCK_SIGNING_KEY`; `anet-private-mainnet --print-producer-address` must print the address above.
 4. Start `--bootstrap --start-node` (on the standby: clear the Docker Command and set `ANET_ENABLE_CONSENSUS=true`), then point `explorer.a-network.net` at it.
 

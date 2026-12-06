@@ -62,8 +62,8 @@ struct Cli {
     /// Rebuild a producer's chain database from a downloaded history (the
     /// public `chain-archive` release): every block is verified with the
     /// follower rules, then all are written in one transaction into an empty
-    /// database. The producer's genesis configuration must already be at the
-    /// genesis path.
+    /// database. The producer's genesis configuration comes from the genesis
+    /// path or, when that is empty, from the archive.
     #[arg(long)]
     restore_from: Option<PathBuf>,
 
