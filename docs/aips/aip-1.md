@@ -4,7 +4,7 @@
 |---|---|
 | Kind | Consensus (new chain feature) |
 | Standard | `anet-pi-market-v1` |
-| Status | Draft, revision 2 (answers the design review of 2026-12-07). The owner approved building the market on 2026-12-07 |
+| Status | Draft, revision 3 (answers the design review of 2026-12-07 and its re-review). The owner approved building the market on 2026-12-07 |
 | Activation | A block height set by the release that implements it, after the community vote on the market; never earlier |
 
 ## 1. Motivation
@@ -65,8 +65,8 @@ Reservation fields:
 | `buyer` | the wallet that signed `pim_take` |
 | `invoice_amount_stroops` | the exact PI the seller's account must receive (§6) |
 | `bond_ants` | `max(RESERVATION_BOND_MIN_ANTS, amount_ants × RESERVATION_BOND_BPS / 10,000)`, rounded down |
-| `pay_from_ms` | the market clock (§4) of the block that seals the reservation |
-| `pay_by_ms` | `pay_from_ms + RESERVATION_MS` |
+| `sealed_at_ms` | the market clock (§4) of the block that seals the reservation. It sets the deadline; it is not a lower bound for payments (§7) |
+| `pay_by_ms` | `sealed_at_ms + RESERVATION_MS`, the payment deadline |
 | `pi_ledger_watermark` | the last Pi ledger the watcher had fully read when the producer sealed the reservation |
 | `sealed_height` | the height of that block; its hash is served with every invoice |
 
@@ -136,10 +136,14 @@ or bond is charged; the seller can offer a different price or address.
 
 Paying:
 
-- The buyer pays from any Pi wallet. The seller's account must **receive exactly** the invoice
-  amount. Paying from an exchange works only if the exchange delivers an exact amount: the buyer adds
-  the exchange's withdrawal fee on top. If the fee is unknown or the exchange cannot send 6 decimal
-  places, automatic settlement is not supported; pay from a Pi wallet.
+- The buyer pays from any Pi wallet. The market page shows the amount the seller's account must
+  **receive exactly**, with a copy button and a QR code.
+- Exchanges deduct fees, so the page shows a withdrawal amount only for an exchange on its published
+  list: one with a fixed withdrawal fee in PI, confirmed by a test withdrawal, that accepts the
+  decimal places the amount needs. The amount shown is the invoice plus that fee. For any other
+  exchange the page shows no amount and asks the buyer to pay from a Pi wallet, because automatic
+  settlement is not supported. The list belongs to the website, not to consensus: matching (§7) only
+  looks at the amount delivered.
 - A memo is optional and only informational; matching never uses it. There is no tolerance on the
   amount.
 - `pi_address` must be the seller's own Pi account. An exchange deposit address that needs a memo is
@@ -154,8 +158,10 @@ A Pi payment operation `P` settles reservation `R` only if:
    are excluded in v1;
 2. `P`'s destination is `R`'s `pi_address` and the amount it delivers, in stroops, equals
    `R.invoice_amount_stroops`;
-3. `P` is in a Pi ledger after `R.pi_ledger_watermark`, and that ledger's close time is from
-   `R.pay_from_ms` to `R.pay_by_ms` (Pi close times are whole seconds, compared in milliseconds);
+3. `P` is in a Pi ledger after `R.pi_ledger_watermark` that closed at or before `R.pay_by_ms` (Pi
+   close times are whole seconds, compared in milliseconds). The watermark is the only lower bound:
+   a reservation is payable as soon as it is stored (§12), which can be up to one epoch before
+   `sealed_at_ms`, because the producer seals a block during its epoch, before its `epoch_end`;
 4. its **payment id** `(PI_NETWORK, transaction hash as 64 lowercase hex characters, operation index
    in the transaction)` was never used by an earlier settlement, in an earlier block or earlier in the
    same block. Other operations of the same transaction stay usable;
@@ -167,17 +173,18 @@ A matching payment can be settled whenever it is found: there is no settlement d
 
 The producer seals `pim_expire` for a live reservation `R` only when all of these hold:
 
-- the watcher has read every payment to `R.pi_address` through a Pi ledger that closed after
-  `R.pay_by_ms`, with no read error;
+- the watcher has read every payment to `R.pi_address`, with no read error, through a Pi ledger `S`
+  that closed after `R.pay_by_ms`;
 - no match for `R`'s invoice is waiting to be sealed; and
 - the market clock is at least `R.pay_by_ms + EXPIRY_DELAY_MS`.
 
 If any of these is unknown, `R` stays live: the offer can be neither cancelled nor reserved again, and
 the bond stays in escrow.
 
-Followers check that `R` is live, that the clock rule holds and that the sealed
-`pi_scanned_through_ledger` is after `R.pi_ledger_watermark`. They cannot check that no payment exists
-(§1).
+Followers check that `R` is live, that the clock rule holds, that the sealed
+`pi_scanned_through_ledger` (`S`) is after `R.pi_ledger_watermark` and that the sealed
+`pi_scanned_close_ms` (the close time of `S`) is after `R.pay_by_ms`. They cannot check that these Pi
+facts are true or that no payment exists (§1).
 
 On expiry the offer is `open` again with its ANET still in escrow; the bond goes to the seller as
 compensation; the buyer cannot take any offer until `cooldown_until_ms = clock + NO_PAY_COOLDOWN_MS`;
@@ -191,7 +198,7 @@ and `R`'s invoice stays bound to `R`.
 | `pim_take` | buyer | eligible (§5); not the seller; the offer is `open`; the buyer has no live reservation and no running cooldown; signs the offer's exact `offer_id`, `amount_ants`, `price_pi_stroops`, `pi_address` and `bond_ants`; an invoice is free (§6); spendable balance covers `bond_ants + 25,000` after every earlier debit in the block |
 | `pim_cancel` | seller | the offer is `open` |
 | `pim_settle` | producer | §7, sealing `reservation_id`, `pi_address`, `pi_tx_hash`, `pi_op_index`, `pi_amount_stroops`, `pi_ledger` and `pi_ledger_close_ms` |
-| `pim_expire` | producer | §8, sealing `reservation_id` and `pi_scanned_through_ledger` |
+| `pim_expire` | producer | §8, sealing `reservation_id`, `pi_scanned_through_ledger` and `pi_scanned_close_ms` |
 
 ## 10. Balances
 
@@ -257,9 +264,9 @@ that carries the producer's signature (amendment 5.3).
 - The market registry changes only through stored blocks. Invoices and
   `GET /pi-market/reservations` come only from stored reservations, each with `sealed_height` and that
   block's hash. The watcher reads only those.
-- The payment window starts at the sealing block (`pay_from_ms`), so nothing can be paid before an
-  invoice exists. If the producer restarts before storing the block, the take is lost before anything
-  was payable.
+- A stored reservation is payable at once, until `pay_by_ms`. Payments in Pi ledgers the watcher had
+  already read when the reservation was sealed (up to its watermark) never match it. If the producer
+  restarts before storing the block, the take is lost before anything was payable.
 
 ## 13. Settlement flow
 
@@ -290,7 +297,7 @@ Reads, served by the producer and every follower from stored blocks:
 - `GET /pi-market/offer/:offer_id`, with its reservations
 - `GET /pi-market/seller/:wallet`
 - `GET /pi-market/reservations`: live reservations with `pi_address`, `invoice_amount_stroops`,
-  `pay_from`, `pay_by`, `pi_ledger_watermark`, `sealed_height` and the sealing block hash
+  `sealed_at`, `pay_by`, `pi_ledger_watermark`, `sealed_height` and the sealing block hash
 - `GET /pi-market/reservation/:reservation_id`: status and, once settled or expired, its Pi evidence
 
 ## 16. Compatibility and security
@@ -307,9 +314,11 @@ and fees do not change; ANET only moves between wallets and the escrow.
 | Buyer reserves and never pays | Expiry after a complete scan; the bond goes to the seller; 24-hour cooldown; one live reservation per buyer |
 | Two prices produce the same amount | Invoices are unique per Pi address and amount across all offers, forever |
 | A late payment is credited to the next buyer | Invoices are never reused |
-| The watcher is slow | A timely payment settles whenever it is found; expiry needs a complete scan |
+| The watcher is slow | A timely payment settles whenever it is found; expiry needs a scan through a Pi ledger that closed after the deadline |
 | One payment used twice, or a batched payment lost | Each payment id (transaction hash and operation index) settles once; other operations stay usable |
-| An old payment matches a new invoice | It must be after the reservation's watermark and inside its window |
+| An old payment matches a new invoice | It must be in a Pi ledger after the reservation's watermark and close by its deadline |
+| The buyer pays the moment the reservation is stored | It settles: the watermark, not the block's `epoch_end`, is the lower bound |
+| An exchange deducts a fee from the payment | The page gives a withdrawal amount only for listed exchanges with a confirmed fixed fee (§6) |
 | A take vanishes after the buyer paid | Only stored reservations are payable |
 | Seller changes the Pi address after payment | Offers are immutable and the buyer signs the address |
 | Two buyers take the same offer | The producer orders them; the second is refused and pays nothing |
@@ -323,7 +332,9 @@ Tests:
 - unit tests for every rule of §4–§12;
 - two prices that would collide; an invoice never reused after settle or expiry; refusal when no
   invoice is free;
-- a payment found after `pay_by_ms`; expiry refused without a complete scan;
+- a payment found after `pay_by_ms`; a payment in a Pi ledger after the watermark that closed before
+  `sealed_at_ms`; expiry refused without a complete scan or when the scanned ledger closed at or
+  before `pay_by_ms`;
 - two payments in one transaction; a duplicate payment id in one block;
 - an unsealed take is not payable; replay of every event and of nonces from sealed history;
 - the per-wallet reconciliation of market blocks; the escrow invariant with bonds; bond and cooldown
@@ -342,5 +353,11 @@ Open questions:
 
 | Chain | Wallets |
 |---|---|
-| `anet-private-mainnet-1` | The operator bootstrap seats at activation, listed here by the implementing release before the activation height |
+| `anet-private-mainnet-1` | `ANET0F4BD255A4B665F4E702DA3508AB2C0FCA44`, `ANETE53B24FD164529753D5B2CEA1251D616C923` |
 | devnets and tests | none |
+
+These are the two operator bootstrap seats: the `is_bootstrap` validators at
+https://explorer.a-network.net/validators and the only addresses in `block.miners` of recent mainnet
+blocks (checked 2026-12-07). The implementing release compiles exactly this list. A seat added before
+the activation height needs a new revision of this AIP; the activation height cannot be set while a
+seat is missing from this list.
