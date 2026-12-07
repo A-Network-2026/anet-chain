@@ -119,9 +119,9 @@ struct LedgerCapabilities {
     has_ants_balance: bool,
     has_is_banned: bool,
     has_is_deleted: bool,
-    has_is_flagged: bool,
     has_migration_wallet_address: bool,
     has_ms_is_flagged: bool,
+    has_ms_status: bool,
     has_successful_sessions: bool,
     has_total_sessions: bool,
     has_referred_by: bool,
@@ -294,7 +294,6 @@ pub async fn load_genesis_accounts(client: &Client) -> Result<Vec<MiningAccountR
         WHERE wallet_address IS NOT NULL
           AND is_deleted = false
           AND is_banned = false
-          AND is_flagged = false
                     AND effective_sessions >= {min_sessions}::bigint
         ORDER BY wallet_address ASC
                 "#,
@@ -328,7 +327,6 @@ pub async fn load_eligible_validators(client: &Client) -> Result<Vec<String>> {
         WHERE wallet_address IS NOT NULL
           AND is_deleted = false
           AND is_banned = false
-          AND is_flagged = false
                     AND effective_sessions >= {min_sessions}::bigint
         ORDER BY wallet_address ASC
                 "#,
@@ -404,7 +402,7 @@ pub async fn load_web2_account(client: &Client, address: &str) -> Result<Option<
             wallet_address,
             effective_sessions AS sessions,
             stored_ants_balance AS ants_balance,
-            (is_deleted = false AND is_banned = false AND is_flagged = false AND effective_sessions >= {min_sessions}::bigint) AS is_eligible,
+            (is_deleted = false AND is_banned = false AND effective_sessions >= {min_sessions}::bigint) AS is_eligible,
             {referrals_expr} AS referrals
         FROM ledger
         WHERE wallet_address = $1
@@ -928,7 +926,6 @@ async fn ledger_capabilities(client: &Client) -> Result<LedgerCapabilities> {
                 has_ants_balance: table_has_column(client, "users", "ants_balance").await?,
                 has_is_banned: table_has_column(client, "users", "is_banned").await?,
                 has_is_deleted: table_has_column(client, "users", "is_deleted").await?,
-                has_is_flagged: table_has_column(client, "users", "is_flagged").await?,
                 has_migration_wallet_address: table_has_column(
                     client,
                     "users",
@@ -937,6 +934,7 @@ async fn ledger_capabilities(client: &Client) -> Result<LedgerCapabilities> {
                 .await?,
                 has_ms_is_flagged: table_has_column(client, "mining_sessions", "is_flagged")
                     .await?,
+                has_ms_status: table_has_column(client, "mining_sessions", "status").await?,
                 has_successful_sessions: table_has_column(client, "users", "successful_sessions")
                     .await?,
                 has_total_sessions: table_has_column(client, "users", "total_sessions").await?,
@@ -1043,15 +1041,15 @@ fn build_ledger_query_scoped(
     } else {
         "false"
     };
-    let is_flagged_expr = if capabilities.has_is_flagged {
-        "COALESCE(u.is_flagged, false)"
-    } else {
-        "false"
-    };
-    let completed_sessions_filter = if capabilities.has_ms_is_flagged {
-        "WHERE ms.is_completed = true AND COALESCE(ms.is_flagged, false) = false"
-    } else {
-        "WHERE ms.is_completed = true"
+    // A session counts toward the 1,000-session rule only if it ran its full 6 hours and was
+    // credited: status `completed` (rows from before the status column have none). Sessions closed
+    // without a reward (network inactive, supply reached, abandoned) and blocked sessions do not
+    // count, and neither do the account's own session counters.
+    let completed_sessions_filter = match (capabilities.has_ms_is_flagged, capabilities.has_ms_status) {
+        (true, true) => "WHERE ms.is_completed = true AND COALESCE(ms.is_flagged, false) = false AND (ms.status IS NULL OR ms.status = 'completed')",
+        (true, false) => "WHERE ms.is_completed = true AND COALESCE(ms.is_flagged, false) = false",
+        (false, true) => "WHERE ms.is_completed = true AND (ms.status IS NULL OR ms.status = 'completed')",
+        (false, false) => "WHERE ms.is_completed = true",
     };
     let (users_source, session_scope) = if single_wallet {
         let users = format!("(SELECT * FROM users u WHERE {wallet_address_expr} = $1)");
@@ -1081,12 +1079,7 @@ fn build_ledger_query_scoped(
                 {stored_ants_balance_expr} AS stored_ants_balance,
                 {is_banned_expr} AS is_banned,
                 {is_deleted_expr} AS is_deleted,
-                {is_flagged_expr} AS is_flagged,
-                GREATEST(
-                    {total_sessions_expr},
-                    {successful_sessions_expr},
-                    COALESCE(sc.completed_sessions, 0)::bigint
-                ) AS effective_sessions
+                COALESCE(sc.completed_sessions, 0)::bigint AS effective_sessions
             FROM {users_source} u
             LEFT JOIN session_counts sc
                 ON u.id = sc.user_id
@@ -1102,7 +1095,6 @@ fn build_ledger_query_scoped(
         stored_ants_balance_expr = stored_ants_balance_expr,
         is_banned_expr = is_banned_expr,
         is_deleted_expr = is_deleted_expr,
-        is_flagged_expr = is_flagged_expr,
         selection_sql = selection_sql,
     )
 }
@@ -2352,9 +2344,9 @@ mod tests {
         has_ants_balance: true,
         has_is_banned: true,
         has_is_deleted: true,
-        has_is_flagged: true,
         has_migration_wallet_address: true,
         has_ms_is_flagged: true,
+        has_ms_status: true,
         has_successful_sessions: true,
         has_total_sessions: true,
         has_referred_by: true,
@@ -2373,5 +2365,20 @@ mod tests {
         let full = build_ledger_query(&ALL, "SELECT * FROM ledger");
         assert!(!full.contains("$1"));
         assert!(full.contains("FROM users u\n            LEFT JOIN session_counts sc"));
+    }
+
+    #[test]
+    fn the_session_rule_counts_only_credited_sessions_never_the_account_counters() {
+        let full = build_ledger_query(&ALL, "SELECT * FROM ledger");
+        assert!(full.contains(
+            "WHERE ms.is_completed = true AND COALESCE(ms.is_flagged, false) = false AND (ms.status IS NULL OR ms.status = 'completed')"
+        ));
+        assert!(full.contains("COALESCE(sc.completed_sessions, 0)::bigint AS effective_sessions"));
+        let effective = full.split("AS effective_sessions").next().unwrap();
+        let effective = &effective[effective.rfind(',').unwrap()..];
+        assert!(
+            !effective.contains("total_sessions") && !effective.contains("successful_sessions")
+        );
+        assert!(!full.contains("is_flagged AS") && !full.contains("u.is_flagged"));
     }
 }
