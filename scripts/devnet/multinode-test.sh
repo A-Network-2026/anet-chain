@@ -75,6 +75,10 @@ $PSQL -d anet_devnet -c "INSERT INTO users (wallet_address, ants_balance, total_
   ('ANET55F4D76633104076B891E2DD56F391EC84BF', 999*262144, 999, 999),
   ('ANETC97F3D380594DB96CB67FF4202BC4E49CA98', 1200*262144, 1200, 1200),
   ('ANET3E024279A61F19CC36935094EAA0CAC04CB8', 1500*262144, 1500, 1500)"
+# Release 0.6.3 counts only completed mining_sessions rows, not the account counters,
+# so seed one completed session row per counted session.
+$PSQL -d anet_devnet -c "INSERT INTO mining_sessions (user_id, is_completed)
+  SELECT u.id, TRUE FROM users u, generate_series(1, u.successful_sessions)"
 sleep 7
 
 follower f1 "$PRODUCER" 18081
