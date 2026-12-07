@@ -121,6 +121,7 @@ struct LedgerCapabilities {
     has_is_deleted: bool,
     has_migration_wallet_address: bool,
     has_ms_is_flagged: bool,
+    has_ms_reward: bool,
     has_ms_status: bool,
     has_successful_sessions: bool,
     has_total_sessions: bool,
@@ -282,24 +283,7 @@ pub(crate) async fn connect_fresh() -> Result<Client> {
 
 pub async fn load_genesis_accounts(client: &Client) -> Result<Vec<MiningAccountRow>> {
     let capabilities = ledger_capabilities(client).await?;
-    let query = build_ledger_query(
-        &capabilities,
-        &format!(
-            r#"
-        SELECT
-            wallet_address,
-                        effective_sessions AS sessions,
-                        stored_ants_balance AS ants_balance
-        FROM ledger
-        WHERE wallet_address IS NOT NULL
-          AND is_deleted = false
-          AND is_banned = false
-                    AND effective_sessions >= {min_sessions}::bigint
-        ORDER BY wallet_address ASC
-                "#,
-            min_sessions = MIN_SESSIONS_FOR_ANET,
-        ),
-    );
+    let query = genesis_accounts_query(&capabilities);
 
     let rows = client
         .query(&query, &[])
@@ -314,6 +298,41 @@ pub async fn load_genesis_accounts(client: &Client) -> Result<Vec<MiningAccountR
             ants_balance: row.get::<_, i64>(2).max(0) as u64,
         })
         .collect())
+}
+
+/// Activation credits the Web2 balance, but never more than the rewards recorded on the
+/// sessions that count toward the 1,000-session rule, so balance credited any other way
+/// (counters or balances written directly, sessions that do not count) is never minted.
+/// The sum runs only for wallets that already qualify, through the `user_id` index, in the
+/// same statement (one snapshot) and with the same filter as the session count. Without a
+/// reward column nothing is recorded, so nothing activates.
+fn genesis_accounts_query(capabilities: &LedgerCapabilities) -> String {
+    let credited_reward_ants = if capabilities.has_ms_reward {
+        format!(
+            "(SELECT COALESCE(SUM(ROUND(ms.reward * 100000000)), 0)::bigint FROM mining_sessions ms {} AND ms.user_id = ledger.id)",
+            counted_sessions_filter(capabilities)
+        )
+    } else {
+        "0::bigint".to_owned()
+    };
+    build_ledger_query(
+        capabilities,
+        &format!(
+            r#"
+        SELECT
+            wallet_address,
+                        effective_sessions AS sessions,
+                        LEAST(stored_ants_balance, {credited_reward_ants}) AS ants_balance
+        FROM ledger
+        WHERE wallet_address IS NOT NULL
+          AND is_deleted = false
+          AND is_banned = false
+                    AND effective_sessions >= {min_sessions}::bigint
+        ORDER BY wallet_address ASC
+                "#,
+            min_sessions = MIN_SESSIONS_FOR_ANET,
+        ),
+    )
 }
 
 pub async fn load_eligible_validators(client: &Client) -> Result<Vec<String>> {
@@ -934,6 +953,7 @@ async fn ledger_capabilities(client: &Client) -> Result<LedgerCapabilities> {
                 .await?,
                 has_ms_is_flagged: table_has_column(client, "mining_sessions", "is_flagged")
                     .await?,
+                has_ms_reward: table_has_column(client, "mining_sessions", "reward").await?,
                 has_ms_status: table_has_column(client, "mining_sessions", "status").await?,
                 has_successful_sessions: table_has_column(client, "users", "successful_sessions")
                     .await?,
@@ -1041,16 +1061,7 @@ fn build_ledger_query_scoped(
     } else {
         "false"
     };
-    // A session counts toward the 1,000-session rule only if it ran its full 6 hours and was
-    // credited: status `completed` (rows from before the status column have none). Sessions closed
-    // without a reward (network inactive, supply reached, abandoned) and blocked sessions do not
-    // count, and neither do the account's own session counters.
-    let completed_sessions_filter = match (capabilities.has_ms_is_flagged, capabilities.has_ms_status) {
-        (true, true) => "WHERE ms.is_completed = true AND COALESCE(ms.is_flagged, false) = false AND (ms.status IS NULL OR ms.status = 'completed')",
-        (true, false) => "WHERE ms.is_completed = true AND COALESCE(ms.is_flagged, false) = false",
-        (false, true) => "WHERE ms.is_completed = true AND (ms.status IS NULL OR ms.status = 'completed')",
-        (false, false) => "WHERE ms.is_completed = true",
-    };
+    let completed_sessions_filter = counted_sessions_filter(capabilities);
     let (users_source, session_scope) = if single_wallet {
         let users = format!("(SELECT * FROM users u WHERE {wallet_address_expr} = $1)");
         let scope = format!("WHERE ms.user_id IN (SELECT u.id FROM {users} u)");
@@ -1097,6 +1108,19 @@ fn build_ledger_query_scoped(
         is_deleted_expr = is_deleted_expr,
         selection_sql = selection_sql,
     )
+}
+
+/// A session counts toward the 1,000-session rule only if it ran its full 6 hours and was
+/// credited: status `completed` (rows from before the status column have none). Sessions closed
+/// without a reward (network inactive, supply reached, abandoned) and blocked sessions do not
+/// count, and neither do the account's own session counters.
+fn counted_sessions_filter(capabilities: &LedgerCapabilities) -> &'static str {
+    match (capabilities.has_ms_is_flagged, capabilities.has_ms_status) {
+        (true, true) => "WHERE ms.is_completed = true AND COALESCE(ms.is_flagged, false) = false AND (ms.status IS NULL OR ms.status = 'completed')",
+        (true, false) => "WHERE ms.is_completed = true AND COALESCE(ms.is_flagged, false) = false",
+        (false, true) => "WHERE ms.is_completed = true AND (ms.status IS NULL OR ms.status = 'completed')",
+        (false, false) => "WHERE ms.is_completed = true",
+    }
 }
 
 fn database_connection_string() -> Result<String> {
@@ -2346,6 +2370,7 @@ mod tests {
         has_is_deleted: true,
         has_migration_wallet_address: true,
         has_ms_is_flagged: true,
+        has_ms_reward: true,
         has_ms_status: true,
         has_successful_sessions: true,
         has_total_sessions: true,
@@ -2380,5 +2405,27 @@ mod tests {
             !effective.contains("total_sessions") && !effective.contains("successful_sessions")
         );
         assert!(!full.contains("is_flagged AS") && !full.contains("u.is_flagged"));
+    }
+
+    #[test]
+    fn activation_never_exceeds_the_rewards_recorded_on_counted_sessions() {
+        let counted = "WHERE ms.is_completed = true AND COALESCE(ms.is_flagged, false) = false AND (ms.status IS NULL OR ms.status = 'completed')";
+        let query = genesis_accounts_query(&ALL);
+        assert!(query.contains(&format!(
+            "COUNT(ms.id) FILTER ({counted})::bigint AS completed_sessions"
+        )));
+        assert!(query.contains(&format!(
+            "LEAST(stored_ants_balance, (SELECT COALESCE(SUM(ROUND(ms.reward * 100000000)), 0)::bigint FROM mining_sessions ms {counted} AND ms.user_id = ledger.id)) AS ants_balance"
+        )));
+        assert!(!query.contains("stored_ants_balance AS ants_balance"));
+
+        let no_reward_column = LedgerCapabilities {
+            has_ms_reward: false,
+            ..ALL
+        };
+        assert!(genesis_accounts_query(&no_reward_column)
+            .contains("LEAST(stored_ants_balance, 0::bigint) AS ants_balance"));
+        // The shared ledger query that every other caller uses is unchanged.
+        assert!(!build_ledger_query(&ALL, "SELECT * FROM ledger").contains("reward"));
     }
 }

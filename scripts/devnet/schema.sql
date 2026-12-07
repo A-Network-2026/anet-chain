@@ -16,5 +16,7 @@ CREATE TABLE IF NOT EXISTS mining_sessions (
     id BIGSERIAL PRIMARY KEY,
     user_id BIGINT NOT NULL REFERENCES users (id),
     is_completed BOOLEAN NOT NULL DEFAULT false,
-    is_flagged BOOLEAN NOT NULL DEFAULT false
+    is_flagged BOOLEAN NOT NULL DEFAULT false,
+    status TEXT,
+    reward DECIMAL(20, 8) DEFAULT 0
 );

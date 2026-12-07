@@ -1405,7 +1405,7 @@ async fn get_network_consensus(AxumState(context): AxumState<RpcContext>) -> imp
                 "session_mining_activation",
             ],
             admin_mint_path: "none_removed",
-            activation_credit: "web2_ledger_balance_following_session_halving_schedule",
+            activation_credit: "web2_ledger_balance_capped_at_rewards_recorded_on_counted_sessions",
             session_activation_record: "immutable_on_chain_session_receipts_mint_neutral",
             session_progress_commitment: "merkle_root_of_all_miner_sessions_per_sync_with_inclusion_proofs_and_milestone_events",
         },

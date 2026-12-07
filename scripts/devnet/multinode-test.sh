@@ -74,11 +74,16 @@ $PSQL -d anet_devnet -c "INSERT INTO users (wallet_address, ants_balance, total_
   ('ANET7BD9723DB3CE4D6BFF7E02F4DEE5B0DCE36C', 1000*262144, 1000, 1000),
   ('ANET55F4D76633104076B891E2DD56F391EC84BF', 999*262144, 999, 999),
   ('ANETC97F3D380594DB96CB67FF4202BC4E49CA98', 1200*262144, 1200, 1200),
-  ('ANET3E024279A61F19CC36935094EAA0CAC04CB8', 1500*262144, 1500, 1500)"
+  ('ANET3E024279A61F19CC36935094EAA0CAC04CB8', 1500*262144, 1500, 1500),
+  ('ANET5E55104CA95E55104CA95E55104CA95E5510', 1000*262144 + 3*4882812, 1000, 1000)"
 # Release 0.6.3 counts only completed mining_sessions rows, not the account counters,
-# so seed one completed session row per counted session.
-$PSQL -d anet_devnet -c "INSERT INTO mining_sessions (user_id, is_completed)
-  SELECT u.id, TRUE FROM users u, generate_series(1, u.successful_sessions)"
+# so seed one completed session row per counted session, with the reward it recorded.
+$PSQL -d anet_devnet -c "INSERT INTO mining_sessions (user_id, is_completed, reward)
+  SELECT u.id, TRUE, 0.00262144 FROM users u, generate_series(1, u.successful_sessions)"
+# The last wallet's balance also holds 3 launch-rate rewards from sessions the rule does not count.
+$PSQL -d anet_devnet -c "INSERT INTO mining_sessions (user_id, is_completed, status, reward)
+  SELECT u.id, TRUE, 'completed_retroactive', 0.04882812 FROM users u, generate_series(1, 3)
+  WHERE u.wallet_address = 'ANET5E55104CA95E55104CA95E55104CA95E5510'"
 sleep 7
 
 follower f1 "$PRODUCER" 18081
@@ -91,6 +96,9 @@ converged "$F1" "$F2" "$F3" && pass "3 followers agree with the producer on gene
 credited="$(curl -sf -H 'Accept: application/json' "$PRODUCER/accounts/ANET7BD9723DB3CE4D6BFF7E02F4DEE5B0DCE36C" | json "d['total_activated_ants']")"
 [ "$credited" = "262144000" ] && pass "activation credits the Web2 ledger balance (halving schedule), not a launch-rate floor" \
   || fail "activation credited $credited ANTS instead of the Web2 balance 262144000"
+credited="$(curl -sf -H 'Accept: application/json' "$PRODUCER/accounts/ANET5E55104CA95E55104CA95E55104CA95E5510" | json "d['total_activated_ants']")"
+[ "$credited" = "262144000" ] && pass "activation stops at the rewards recorded on counted sessions; the rest of the balance is not minted" \
+  || fail "activation credited $credited ANTS instead of the 262144000 recorded on counted sessions"
 node "$ROOT/scripts/devnet/sdk-ops.ts" "$PRODUCER" "$CHAIN" initial || FAILED=$((FAILED + 1))
 converged "$F1" "$F2" "$F3" && pass "followers converge after ANRC-20 and native operations" || fail "no convergence after operations"
 
