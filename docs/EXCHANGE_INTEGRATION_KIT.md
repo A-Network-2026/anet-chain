@@ -23,7 +23,7 @@ nothing in it requires permission from the A Network founders.
 | Maximum supply | 21,000,000 ANET, enforced by every node |
 | Block interval | A block is sealed when there is work, in practice every 5–6.5 minutes on mainnet |
 | Network fee | Exactly 25,000 ANTS (0.00025 ANET) per transfer since height 44,650 (`GET /network/fee` → `active: true`) |
-| Public endpoints | `https://explorer.a-network.net` (producer); `https://anet-private-mainnet.onrender.com` (founder-operated). Run your own follower (section 3) |
+| Public endpoints | `https://explorer.a-network.net` (producer); `https://anet-private-mainnet.onrender.com` (founder-operated); `https://anet-i5.tailaadc35.ts.net` (read-only follower on the owner's home PC). Run your own follower (section 3) |
 
 Block **heights are not unique** in early history (heights 73, 74, 92, 94, 1193, 1381 and 1602 each
 appear twice). Index blocks by **chain position** (`/blocks?from=&to=&position=true`) or by hash.
@@ -165,7 +165,6 @@ same chain. Result on 2026-12-08: all 23 checks passed (log in the release evide
 - Mining issuance depends on session counts from the founders' Web2 backend; followers verify the
   sealed activation receipts, not the sessions themselves.
 - Bridge export is switched on or off by the operator.
-- The source repository is not yet public.
 
 ## 12. Native ANET and wANET
 

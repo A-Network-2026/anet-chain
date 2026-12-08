@@ -35,9 +35,10 @@ stops, the chain stops until the founders or the successor key bring it back.
 
 ### Phase 0: no consensus change (can start now)
 
-- Publish the node source and signed, reproducible release binaries.
+- Source and CI-built release binaries with SHA-256 checksums are public (since 2026-12-08); still to do: code-signed, reproducible builds.
 - More independent followers and seeds run by people other than the founders, on different
-  networks and continents.
+  networks and continents. The first seed outside founder hosting is the owner's Windows node,
+  `https://anet-i5.tailaadc35.ts.net` (Tailscale Funnel, read-only).
 - Followers that relay `POST /transactions` to the producer, so wallets do not depend on one
   founder endpoint to submit.
 
