@@ -73,7 +73,9 @@ OnUnitActiveSec=10min
 WantedBy=timers.target
 EOF
 
-systemctl is-system-running --wait >/dev/null 2>&1 || true # WSL starts systemd with the distribution; wait for boot to finish
+# On WSL2 systemd starts with the distribution, and its bus can take ~20 s to appear.
+for _ in $(seq 1 90); do [ -S /run/systemd/private ] && break; sleep 1; done
+systemctl is-system-running --wait >/dev/null 2>&1 || true
 systemctl daemon-reload
 systemctl enable --now anet-node.service anet-node-health.timer
 echo "Installed. Status: systemctl status anet-node ; logs: journalctl -u anet-node ; health: journalctl -u anet-node-health"
