@@ -39,7 +39,7 @@ jobs:
       MAX_LAG_BLOCKS: 10
       # A full verification downloads the whole chain from the producer (about 100 MB on
       # 2026-12-08, growing). 1 = every scheduled run; 6 = four times a day.
-      FULL_VERIFY_EVERY_HOURS: 1
+      FULL_VERIFY_EVERY_HOURS: 6
     steps:
       - name: Download the latest release and check SHA256SUMS
         id: release

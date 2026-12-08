@@ -20,8 +20,8 @@ Warnings, which do not fail the run: anet-i5 (a home computer) does not answer, 
 more than 10 blocks behind the reference (`MAX_LAG_BLOCKS`).
 
 Each check runs even when an earlier one failed, except the two that need the downloaded
-release. The full verification runs on every scheduled run unless `FULL_VERIFY_EVERY_HOURS`
-is raised (see Bandwidth below).
+release. The full verification runs every 6 hours on schedule (`FULL_VERIFY_EVERY_HOURS: 6`) and on
+every manual run; the other checks run every hour (see Bandwidth below).
 
 ## How alerts reach the owner
 
@@ -59,9 +59,10 @@ Warnings do not send email; they appear on the run's summary page.
   block between runs; the monitor adds an outside view, run on GitHub.
 - **Bandwidth.** The full verification downloads the whole chain from the producer: about
   100 MB on 2026-12-08 (46,040 blocks; 2.5 minutes in a test over a home connection), growing
-  with the chain. Hourly that is about 2.5 GB a day of outbound traffic from the Render
-  producer, which Render bills beyond the plan's allowance. `FULL_VERIFY_EVERY_HOURS: 6` in the
-  workflow limits it to four scheduled runs a day; manual runs always verify.
+  with the chain. Hourly that would be about 2.5 GB a day of outbound traffic from the Render
+  producer, which Render bills beyond the plan's allowance, so the workflow sets
+  `FULL_VERIFY_EVERY_HOURS: 6`: four scheduled full verifications a day (about 12 GB a month);
+  manual runs always verify.
 
 ## Checking by hand
 

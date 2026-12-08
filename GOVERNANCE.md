@@ -78,8 +78,9 @@ access at once; the record follows.
   the full-history replay, followers that reject invalid blocks whatever the release, build
   provenance on releases (`docs/RELEASE_VERIFICATION.md`) and the hourly chain monitor
   (`docs/MONITORING.md`).
-- **No enforced protections.** Branch protection, rulesets and required reviews are not
-  configured. `.github/CODEOWNERS` names who should review each path but does not block
+- **No required reviews.** Since 8 December 2026 rulesets stop anyone, the owner included, from
+  force-pushing or deleting `main` and from moving or deleting `v*` release tags. Reviews are
+  not required: `.github/CODEOWNERS` names who should review each path but does not block
   anything yet.
 - **Deploy on push.** A push to `main` deploys the production producer unless the commit
   message contains `[skip render]`.
