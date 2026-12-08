@@ -32,7 +32,7 @@ VERSION="${ANET_VERSION:-$(curl -fsSL "https://api.github.com/repos/$REPO/releas
 [ -n "$VERSION" ] || { echo "Could not find the latest release; set ANET_VERSION, e.g. ANET_VERSION=v0.6.8"; exit 1; }
 ASSET="anet-core-$VERSION-android-aarch64.tar.gz"
 BASE="${ANET_BASE_URL:-https://github.com/$REPO/releases/download/$VERSION}"
-RAW="https://raw.githubusercontent.com/$REPO/$VERSION/packaging/node-health.sh"
+RAW="https://raw.githubusercontent.com/$REPO/main/packaging/node-health.sh"
 
 mkdir -p "$NODE_HOME/bin" "$NODE_HOME/logs" "$NODE_HOME/store" "$NODE_HOME/release"
 cd "$NODE_HOME/release"

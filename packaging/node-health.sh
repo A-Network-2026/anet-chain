@@ -30,7 +30,11 @@ disk_free_gb=$(df -k "$NODE_HOME" | awk 'NR==2 {print int($4/1048576)}')
 
 lag=-
 status=OK
-if [ -z "$local_count" ] || [ "$http_code" != "200" ]; then
+if [ -z "$local_count" ]; then
+  status=DOWN
+elif [ "$http_code" = "503" ]; then
+  status=SYNCING # first sync, or catching up after a restart
+elif [ "$http_code" != "200" ]; then
   status=DOWN
 elif [ -n "$peer_count" ]; then
   lag=$((peer_count - local_count))
@@ -49,4 +53,4 @@ for log in "$NODE_HOME"/logs/*.log; do
   fi
 done
 
-case "$status" in OK|PEER_UNREACHABLE) exit 0 ;; *) exit 1 ;; esac
+case "$status" in OK|SYNCING|PEER_UNREACHABLE) exit 0 ;; *) exit 1 ;; esac
