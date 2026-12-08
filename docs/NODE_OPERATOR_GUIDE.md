@@ -117,7 +117,7 @@ A phone can keep its own verified copy of A Network. It runs the same node as a 
    ```
 
    The installer downloads the latest `android-aarch64` release, checks it against `SHA256SUMS`, starts the node, and adds three commands: `anet-node-status`, `anet-node-stop` and `anet-node-start`.
-3. Run `anet-node-status`. `status=OK … lag=0` means the phone holds the same verified chain as the network.
+3. Run `anet-node-status`. It shows `status=SYNCING` during the first sync; `status=OK … lag=0` means the phone holds the same verified chain as the network.
 
 **Offline.** The node keeps its verified copy and keeps answering on `127.0.0.1:9090`; `anet-node-status` shows `PEER_UNREACHABLE`. When the phone is back online, the node downloads only the blocks it missed, checks each one, and is in sync again within one check (every 5 minutes on phones). Nothing needs to be done.
 
