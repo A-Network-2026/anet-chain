@@ -674,17 +674,23 @@ async fn rpc_account(State(shared): State<Shared>, UrlPath(address): UrlPath<Str
         return (StatusCode::NOT_FOUND, "account not found").into_response();
     };
     match ledger.account(&address) {
-        Some(account) => match ledger.locked_ants(&address, Utc::now().timestamp_millis()) {
-            // AIP-2, once active: the locked and unlocked balances too.
-            Some(locked) => {
-                let locked = locked.min(account.ants_balance);
-                let mut view = serde_json::json!(account);
-                view["locked_ants"] = locked.into();
-                view["unlocked_ants"] = (account.ants_balance - locked).into();
-                Json(view).into_response()
+        Some(account) => {
+            let now_ms = Utc::now().timestamp_millis();
+            match ledger.unlocks(&address, now_ms, account.ants_balance) {
+                // AIP-2, once active: the locked and unlocked balances and the
+                // upcoming unlocks too. Spendable ANTS need the producer's
+                // mempool, so only the producer reports them.
+                Some(unlocks) => {
+                    let locked = crate::vesting::sum(&unlocks);
+                    let mut view = serde_json::json!(account);
+                    view["locked_ants"] = locked.into();
+                    view["unlocked_ants"] = account.ants_balance.saturating_sub(locked).into();
+                    view["unlocks"] = serde_json::json!(unlocks);
+                    Json(view).into_response()
+                }
+                None => Json(account.clone()).into_response(),
             }
-            None => Json(account.clone()).into_response(),
-        },
+        }
         None => (StatusCode::NOT_FOUND, "account not found").into_response(),
     }
 }

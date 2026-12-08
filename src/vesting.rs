@@ -5,9 +5,10 @@
 //! (unlock time → ANTS). An activation credit adds installments on the
 //! wallet's schedule. A transfer moves locked coins, with their unlock times,
 //! only to a wallet with `MIN_SESSIONS_FOR_ANET` sessions; every other debit
-//! may use only unlocked coins, except the network fee. Time is the sealing
-//! block's `epoch_end`, so the producer and every follower derive the same
-//! installments from the sealed blocks alone.
+//! may use only unlocked coins, except the network fee, whose locked coins
+//! keep their unlock times in the hands of the block's fee recipients. Time is
+//! the sealing block's `epoch_end`, so the producer and every follower derive
+//! the same installments from the sealed blocks alone.
 
 use std::{
     collections::{BTreeMap, HashMap, HashSet},
@@ -15,6 +16,7 @@ use std::{
 };
 
 use anyhow::{anyhow, bail, Result};
+use serde::Serialize;
 
 use crate::{
     activation::{
@@ -228,6 +230,20 @@ pub fn only_unlocked(needed_ants: u64, unlocked_ants: u64) -> anyhow::Error {
     )
 }
 
+/// An installment still locked, as the RPC reports it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+pub struct Unlock {
+    pub unlock_ms: i64,
+    pub ants: u64,
+}
+
+/// ANTS that `unlocks` hold.
+pub fn sum(unlocks: &[Unlock]) -> u64 {
+    unlocks
+        .iter()
+        .fold(0, |total, unlock| total.saturating_add(unlock.ants))
+}
+
 /// Installments, anchors and session eligibility, derived from sealed blocks.
 #[derive(Debug, Clone)]
 pub struct Ledger {
@@ -276,6 +292,24 @@ impl Ledger {
         self.installments
             .get(address)
             .map_or(0, |installments| locked(installments, now_ms))
+    }
+
+    /// The installments of `address` still locked at `now_ms`, earliest
+    /// first, holding at most `balance` ANTS: a network fee already debited
+    /// from locked coins takes the earliest ones when its block is sealed.
+    pub fn unlocks(&self, address: &str, now_ms: i64, balance: u64) -> Vec<Unlock> {
+        let Some(installments) = self.installments.get(address) else {
+            return Vec::new();
+        };
+        let mut left = installments.clone();
+        take(
+            &mut left,
+            now_ms,
+            locked(installments, now_ms).saturating_sub(balance),
+        );
+        left.range((Excluded(now_ms), Unbounded))
+            .map(|(&unlock_ms, &ants)| Unlock { unlock_ms, ants })
+            .collect()
     }
 
     /// Call before the block at `height` changes `accounts`. At the activation
@@ -459,7 +493,8 @@ impl Ledger {
         }
 
         // Every other debit may spend only unlocked coins; the network fee
-        // may also spend locked ones, which then leave the installments.
+        // may also spend locked ones, which keep their unlock times in the
+        // block's fee recipients (`share_locked_fees`).
         let mut fees: HashMap<&str, i128> = HashMap::new();
         for event in block
             .events
@@ -477,6 +512,7 @@ impl Ledger {
                 .and_then(|value| value.parse::<u64>().ok());
             *fees.entry(payer).or_default() += i128::from(ants.unwrap_or(0));
         }
+        let mut locked_fees = Installments::new();
         for (address, balance) in &balances {
             let over = i128::from(self.locked(address, now)) - balance;
             if over <= 0 {
@@ -490,13 +526,14 @@ impl Ledger {
                 );
             }
             if let Some(installments) = self.installments.get_mut(address) {
-                take(installments, now, over as u64);
+                merge(&mut locked_fees, take(installments, now, over as u64));
             }
         }
 
         for transaction in &block.transactions {
-            self.transfer(transaction, now, &mut balances)?;
+            self.transfer(transaction, now, &mut balances, &mut locked_fees)?;
         }
+        self.share_locked_fees(block, now, locked_fees);
         for address in balances.keys() {
             if let Some(installments) = self.installments.get_mut(address) {
                 installments.retain(|unlock, _| *unlock > now);
@@ -510,12 +547,14 @@ impl Ledger {
 
     /// One transfer at `now`: its fee, then its amount, come from unlocked
     /// coins first. The locked part of the amount keeps its unlock times and
-    /// may go only to an eligible wallet; a locked part of the fee unlocks.
+    /// may go only to an eligible wallet; a locked part of the fee joins
+    /// `locked_fees`, for the block's fee recipients.
     fn transfer(
         &mut self,
         transaction: &Transaction,
         now: i64,
         balances: &mut HashMap<String, i128>,
+        locked_fees: &mut Installments,
     ) -> Result<()> {
         let debit = transaction.total_debit()?;
         let (from, to) = (&transaction.from, &transaction.to);
@@ -535,7 +574,7 @@ impl Ledger {
             );
         }
         if let Some(source) = self.installments.get_mut(from) {
-            take(source, now, fee_locked);
+            merge(locked_fees, take(source, now, fee_locked));
             let carried = take(source, now, moved);
             if !carried.is_empty() {
                 merge(self.installments.entry(to.clone()).or_default(), carried);
@@ -544,6 +583,41 @@ impl Ledger {
         *balances.entry(from.clone()).or_default() -= i128::from(debit);
         *balances.entry(to.clone()).or_default() += i128::from(transaction.amount_ants);
         Ok(())
+    }
+
+    /// The locked coins that paid the block's fees keep their unlock times.
+    /// Every miner's fee share holds the same part of them as the block's
+    /// fees (rounded down; the few ANTS of rounding go to the miners in block
+    /// order, up to `fee_per_miner` each), and the fee reserve takes what the
+    /// miners' shares cannot hold, at most its own share. So no recipient is
+    /// credited more locked ANTS than ANTS, and none are unlocked early.
+    fn share_locked_fees(&mut self, block: &Block, now: i64, mut locked_fees: Installments) {
+        let total = locked(&locked_fees, now);
+        if total == 0 {
+            return;
+        }
+        let share = block.fee_per_miner;
+        let even = u128::from(total) * u128::from(share) / u128::from(block.total_fees_ants.max(1));
+        let even = u64::try_from(even).unwrap_or(share).min(share);
+        for (miner, ants) in block
+            .miners
+            .iter()
+            .map(|miner| (miner, even))
+            .chain(block.miners.iter().map(|miner| (miner, share - even)))
+        {
+            let part = take(&mut locked_fees, now, ants);
+            if !part.is_empty() {
+                merge(self.installments.entry(miner.clone()).or_default(), part);
+            }
+        }
+        if !locked_fees.is_empty() {
+            merge(
+                self.installments
+                    .entry(SYSTEM_FEE_RESERVE_ADDRESS.to_owned())
+                    .or_default(),
+                locked_fees,
+            );
+        }
     }
 
     /// Producer: keeps the queued transfers (in block order) that the next
@@ -568,6 +642,8 @@ impl Ledger {
         }
         let mut balances = HashMap::new();
         let mut dropped = HashSet::new();
+        // Fee shares are paid after every transfer, so they decide nothing here.
+        let mut locked_fees = Installments::new();
         let before = transactions.len();
         transactions.retain(|transaction| {
             for address in [&transaction.from, &transaction.to] {
@@ -576,7 +652,9 @@ impl Ledger {
                     .or_insert_with(|| i128::from(balance(address)));
             }
             let keep = !dropped.contains(&transaction.from)
-                && ledger.transfer(transaction, now_ms, &mut balances).is_ok();
+                && ledger
+                    .transfer(transaction, now_ms, &mut balances, &mut locked_fees)
+                    .is_ok();
             if !keep {
                 dropped.insert(transaction.from.clone());
             }
@@ -693,11 +771,15 @@ mod tests {
     }
 
     fn credit(address: &str, ants: u64) -> ChainEvent {
+        credit_at(address, ants, ANCHOR)
+    }
+
+    fn credit_at(address: &str, ants: u64, anchor_ms: i64) -> ChainEvent {
         ChainEvent::new("SessionActivation")
             .attr("address", address)
             .attr("sessions", 1_000)
             .attr("credited_ants", ants)
-            .attr("vesting_anchor_ms", ANCHOR)
+            .attr("vesting_anchor_ms", anchor_ms)
     }
 
     fn block(
@@ -706,6 +788,7 @@ mod tests {
         transactions: Vec<Transaction>,
         events: Vec<ChainEvent>,
         changes: Vec<AccountState>,
+        miners: &[String],
     ) -> Result<Block> {
         let end = Utc.timestamp_millis_opt(at_ms).unwrap();
         let changes = changes
@@ -719,7 +802,7 @@ mod tests {
             "linked-by-caller".to_owned(),
             transactions,
             0,
-            Vec::new(),
+            miners.to_vec(),
             None,
             events,
             changes,
@@ -733,12 +816,14 @@ mod tests {
     }
 
     /// Blocks replayed as a follower does: `prepare`, the ledger replay, then
-    /// `finish_block`.
+    /// `finish_block`. Fees go to `miners` (none by default: to the reserve).
     #[derive(Clone)]
     struct Chain {
         ledger: Ledger,
         accounts: HashMap<String, AccountState>,
         height: u64,
+        miners: Vec<String>,
+        blocks: Vec<Block>,
     }
 
     impl Chain {
@@ -748,6 +833,8 @@ mod tests {
                 ledger: Ledger::new(TEST_CHAIN),
                 accounts: HashMap::new(),
                 height: 0,
+                miners: Vec::new(),
+                blocks: Vec::new(),
             };
             let changes = vec![account(A, MINED, 1_000), account(E, 0, 1_000)];
             chain
@@ -763,11 +850,73 @@ mod tests {
             events: Vec<ChainEvent>,
             changes: Vec<AccountState>,
         ) -> Result<()> {
-            let block = block(self.height, at_ms, transactions, events, changes)?;
+            let block = block(
+                self.height,
+                at_ms,
+                transactions,
+                events,
+                changes,
+                &self.miners,
+            )?;
             self.height += 1;
             self.ledger.prepare(block.block_height, &self.accounts);
             state::replay_block_incremental(&mut self.accounts, &block)?;
-            self.ledger.finish_block(&block, &self.accounts)
+            self.ledger.finish_block(&block, &self.accounts)?;
+            self.blocks.push(block);
+            Ok(())
+        }
+
+        /// A new follower's ledger: every sealed block replayed from scratch.
+        fn replayed(&self) -> Ledger {
+            let mut ledger = Ledger::new(TEST_CHAIN);
+            let mut accounts = HashMap::new();
+            for block in &self.blocks {
+                ledger.prepare(block.block_height, &accounts);
+                state::replay_block_incremental(&mut accounts, block).unwrap();
+                ledger.finish_block(block, &accounts).unwrap();
+            }
+            ledger
+        }
+
+        /// Seals `transactions` and network fees paid for signed actions
+        /// (payer, ANTS), debited as the producer debits them.
+        fn seal_paid(
+            &mut self,
+            at_ms: i64,
+            transactions: Vec<Transaction>,
+            fees: &[(&str, u64)],
+        ) -> Result<()> {
+            let events: Vec<ChainEvent> = fees
+                .iter()
+                .map(|(payer, ants)| network_fee(payer, *ants))
+                .collect();
+            let draft = block(
+                self.height,
+                at_ms,
+                transactions.clone(),
+                events.clone(),
+                vec![],
+                &self.miners,
+            )?;
+            let mut after = self.accounts.clone();
+            state::replay_block_incremental(&mut after, &draft)?;
+            let mut payers: Vec<&str> = fees.iter().map(|(payer, _)| *payer).collect();
+            payers.dedup();
+            let mut changes = Vec::new();
+            for payer in payers {
+                let paid: u64 = fees
+                    .iter()
+                    .filter(|(p, _)| *p == payer)
+                    .map(|(_, ants)| ants)
+                    .sum();
+                let mut account = after[payer].clone();
+                account.ants_balance = account
+                    .ants_balance
+                    .checked_sub(paid)
+                    .ok_or_else(|| anyhow!("{payer} cannot pay {paid} ANTS of fees"))?;
+                changes.push(account);
+            }
+            self.seal(at_ms, transactions, events, changes)
         }
 
         fn activate(&mut self, at_ms: i64) {
@@ -783,6 +932,25 @@ mod tests {
                 .map(|i| locked(i, now))
                 .sum()
         }
+
+        /// Every account holds at least its locked ANTS.
+        fn assert_covered(&self, now: i64) {
+            for (address, installments) in &self.ledger.installments {
+                let balance = self.accounts.get(address).map_or(0, |a| a.ants_balance);
+                assert!(
+                    locked(installments, now) <= balance,
+                    "{address} holds {balance} ANTS but {} locked",
+                    locked(installments, now)
+                );
+            }
+        }
+    }
+
+    fn network_fee(payer: &str, ants: u64) -> ChainEvent {
+        ChainEvent::new(fee::EVENT_TYPE)
+            .attr("payer", payer)
+            .attr("route", "anrc20_transfer")
+            .attr("fee_ants", ants)
     }
 
     fn pay(key: &str, to: &str, ants: u64, nonce: u64) -> Transaction {
@@ -810,12 +978,16 @@ mod tests {
             .seal(before + 1, vec![pay(KEY_A, E, 100_000, 1)], vec![], vec![])
             .unwrap();
         // E's coins keep A's earliest unlock time; the 1,000 ANTS fee came
-        // from locked coins and unlocked to the validators.
+        // from locked coins and keeps it in the fee reserve (no miners here).
         assert_eq!(
             chain.ledger.installments[E],
             Installments::from([(UNLOCKS[0], 100_000)])
         );
-        assert_eq!(chain.total_locked(before + 1), MINED - 1_000);
+        assert_eq!(
+            chain.ledger.installments[SYSTEM_FEE_RESERVE_ADDRESS],
+            Installments::from([(UNLOCKS[0], 1_000)])
+        );
+        assert_eq!(chain.total_locked(before + 1), MINED);
 
         // After the first tranche A holds 149,000 unlocked ANTS, which go to
         // a wallet without sessions, and on from there.
@@ -884,6 +1056,12 @@ mod tests {
             .seal(now + 1, vec![], vec![fee], vec![account(A, paid, 1_000)])
             .unwrap();
         assert_eq!(chain.ledger.locked(A, now + 1), paid);
+        assert_eq!(
+            chain.ledger.installments[SYSTEM_FEE_RESERVE_ADDRESS],
+            Installments::from([(UNLOCKS[0], fee::FIXED_NETWORK_FEE_ANTS)]),
+            "the fee keeps A's unlock time"
+        );
+        assert_eq!(chain.total_locked(now + 1), MINED);
     }
 
     #[test]
@@ -970,7 +1148,7 @@ mod tests {
     fn blocks_from_the_aip2_height_may_be_dated_at_most_two_hours_ahead() {
         let ledger = Ledger::new(TEST_CHAIN);
         let dated = |height: u64, ahead_ms: i64| {
-            let block = block(height, ANCHOR + ahead_ms, vec![], vec![], vec![]).unwrap();
+            let block = block(height, ANCHOR + ahead_ms, vec![], vec![], vec![], &[]).unwrap();
             ledger.check_block_time(&block, ANCHOR)
         };
         dated(TEST_HEIGHT, MAX_FUTURE_BLOCK_MS).unwrap();
@@ -981,7 +1159,15 @@ mod tests {
         );
         dated(TEST_HEIGHT - 1, 12 * MONTH).unwrap();
         // No AIP-2 height on mainnet: the rule does not apply there.
-        let far = block(TEST_HEIGHT, ANCHOR + 12 * MONTH, vec![], vec![], vec![]).unwrap();
+        let far = block(
+            TEST_HEIGHT,
+            ANCHOR + 12 * MONTH,
+            vec![],
+            vec![],
+            vec![],
+            &[],
+        )
+        .unwrap();
         Ledger::new(activation::CHAIN_ID)
             .check_block_time(&far, ANCHOR)
             .unwrap();
@@ -1036,5 +1222,554 @@ mod tests {
         );
         assert_eq!(queued.len(), 1);
         assert_eq!(queued[0].to, E);
+    }
+
+    /// A signing key for tests and its wallet.
+    fn keyed(n: u64) -> (String, String) {
+        let key = format!("{n:064x}");
+        let wallet = keyed_wallet(&key);
+        (key, wallet)
+    }
+
+    fn mined(address: &str, ants: u64) -> AccountState {
+        AccountState {
+            total_activated_ants: ants,
+            ..account(address, ants, 1_000)
+        }
+    }
+
+    #[test]
+    fn locked_coins_that_pay_fees_keep_their_unlock_times_with_the_validators() {
+        // As on mainnet in December 2026: two bootstrap validators take every fee.
+        let (_, v1) = keyed(1);
+        let (key_v2, v2) = keyed(2);
+        let mut chain = Chain::new();
+        let seats = vec![account(&v1, 0, 1_000), account(&v2, 0, 1_000)];
+        chain.seal(ANCHOR, vec![], vec![], seats).unwrap();
+        chain.miners = vec![v1.clone(), v2.clone()];
+        let now = ANCHOR + MONTH;
+        chain.activate(now);
+
+        // A's coins are all locked, so both the transfer fee and an action fee
+        // come from them.
+        let fee = fee::FIXED_NETWORK_FEE_ANTS;
+        let transfer = sign_transfer_for_test(KEY_A, E, 100_000, fee, 1, TEST_CHAIN);
+        chain
+            .seal_paid(now + 1, vec![transfer], &[(A, fee)])
+            .unwrap();
+        for validator in [&v1, &v2] {
+            assert_eq!(chain.accounts[validator].ants_balance, fee);
+            assert_eq!(
+                chain.ledger.installments[validator],
+                Installments::from([(UNLOCKS[0], fee)]),
+                "the validator's fee share unlocks with A's first tranche, not before"
+            );
+        }
+        assert_eq!(chain.total_locked(now + 1), MINED);
+        chain.assert_covered(now + 1);
+
+        // The validators cannot spend their shares early, by transfer or otherwise.
+        let early = sign_transfer_for_test(&key_v2, F, 1_000, 1_000, 1, TEST_CHAIN);
+        let error = chain
+            .clone()
+            .seal(now + 2, vec![early], vec![], vec![])
+            .unwrap_err();
+        assert!(
+            error.to_string().contains(&format!("locked ANTS to {F}")),
+            "{error}"
+        );
+        let spent = vec![account(&v1, fee - 1, 1_000)];
+        let error = chain
+            .clone()
+            .seal(now + 2, vec![], vec![], spent)
+            .unwrap_err();
+        assert!(error.to_string().contains("outside a transfer"), "{error}");
+        let on_time = sign_transfer_for_test(&key_v2, F, fee - 1_000, 1_000, 1, TEST_CHAIN);
+        chain
+            .seal(UNLOCKS[0], vec![on_time], vec![], vec![])
+            .unwrap();
+        assert_eq!(chain.accounts[F].ants_balance, fee - 1_000);
+    }
+
+    #[test]
+    fn each_miner_share_holds_the_same_part_of_the_locked_fees_and_the_reserve_the_rest() {
+        let miners: Vec<String> = (1..=3).map(|n| keyed(n).1).collect();
+        let mut chain = Chain::new();
+        let mut setup: Vec<AccountState> = miners.iter().map(|m| account(m, 0, 1_000)).collect();
+        setup.push(account(F, 100_000, 0)); // F's coins carry no lock
+        chain.seal(ANCHOR, vec![], vec![], setup).unwrap();
+        chain.miners = miners.clone();
+        let now = ANCHOR + MONTH;
+        chain.activate(now);
+        let locked_shares = |chain: &Chain| -> Vec<u64> {
+            miners
+                .iter()
+                .map(|m| chain.ledger.locked(m, now + 1))
+                .collect()
+        };
+
+        // 25,000 locked ANTS over three miners: 8,333 each and the reserve's 1.
+        let mut all_locked = chain.clone();
+        all_locked
+            .seal_paid(now + 1, vec![], &[(A, 25_000)])
+            .unwrap();
+        assert_eq!(locked_shares(&all_locked), [8_333, 8_333, 8_333]);
+        assert_eq!(
+            all_locked
+                .ledger
+                .locked(SYSTEM_FEE_RESERVE_ADDRESS, now + 1),
+            1
+        );
+        assert_eq!(all_locked.total_locked(now + 1), MINED);
+        all_locked.assert_covered(now + 1);
+
+        // Half the fees unlocked: every share is half locked; the ANTS of
+        // rounding go to the first miner.
+        chain
+            .seal_paid(now + 1, vec![], &[(A, 25_000), (F, 25_000)])
+            .unwrap();
+        assert_eq!(locked_shares(&chain), [8_334, 8_333, 8_333]);
+        assert_eq!(chain.ledger.locked(SYSTEM_FEE_RESERVE_ADDRESS, now + 1), 0);
+        assert_eq!(chain.total_locked(now + 1), MINED);
+        chain.assert_covered(now + 1);
+
+        // A block without miners leaves every locked fee to the reserve.
+        chain.miners.clear();
+        chain.seal_paid(now + 2, vec![], &[(A, 25_000)]).unwrap();
+        assert_eq!(
+            chain.ledger.locked(SYSTEM_FEE_RESERVE_ADDRESS, now + 2),
+            25_000
+        );
+        assert_eq!(chain.total_locked(now + 2), MINED);
+    }
+
+    #[test]
+    fn repeated_self_and_circular_transfers_release_no_locked_coin() {
+        // A also controls the eligible A2; B is a miner colluding with A and
+        // the only validator, so every fee goes to B.
+        let (key_a2, a2) = keyed(4);
+        let (key_b, b) = keyed(5);
+        let b_anchor = ANCHOR + 10 * DAY_MS;
+        let mut chain = Chain::new();
+        let setup = vec![account(&a2, 0, 1_000), mined(&b, 500_000)];
+        chain
+            .seal(
+                b_anchor,
+                vec![],
+                vec![credit_at(&b, 500_000, b_anchor)],
+                setup,
+            )
+            .unwrap();
+        chain.miners = vec![b.clone()];
+        let now = ANCHOR + MONTH;
+        chain.activate(now);
+        let total = chain.total_locked(now);
+        assert_eq!(total, MINED + 500_000);
+
+        let mut nonces: HashMap<String, u64> = HashMap::new();
+        let mut pay_next = |key: &str, to: &str, ants: u64| {
+            let from = keyed_wallet(key);
+            let nonce = nonces.entry(from).or_insert(0);
+            *nonce += 1;
+            pay(key, to, ants, *nonce)
+        };
+        for round in 1..=10 {
+            let at = now + round;
+            // Round trips across blocks, back and forth within one block, and
+            // a burst of tiny transfers that only pay fees.
+            chain
+                .seal(at, vec![pay_next(KEY_A, &a2, 50_000)], vec![], vec![])
+                .unwrap();
+            chain
+                .seal(at, vec![pay_next(&key_a2, A, 40_000)], vec![], vec![])
+                .unwrap();
+            let both = vec![pay_next(KEY_A, &b, 30_000), pay_next(&key_b, A, 30_000)];
+            chain.seal(at, both, vec![], vec![]).unwrap();
+            let burst: Vec<Transaction> = (0..5).map(|_| pay_next(&key_a2, A, 1)).collect();
+            chain.seal(at, burst, vec![], vec![]).unwrap();
+            assert_eq!(chain.total_locked(at), total, "round {round}");
+            chain.assert_covered(at);
+            for wallet in [A, a2.as_str(), b.as_str()] {
+                assert_eq!(
+                    chain.ledger.locked(wallet, at),
+                    chain.accounts[wallet].ants_balance,
+                    "round {round}: {wallet} holds unlocked coins before any unlock"
+                );
+            }
+        }
+        // Exactly A's first tranche unlocks at its date, wherever it went.
+        assert_eq!(
+            chain.total_locked(UNLOCKS[0] - 1) - chain.total_locked(UNLOCKS[0]),
+            250_000
+        );
+    }
+
+    fn keyed_wallet(key: &str) -> String {
+        sign_transfer_for_test(key, F, 1, 1_000, 1, TEST_CHAIN).from
+    }
+
+    #[test]
+    fn coins_received_earlier_in_a_block_move_on_with_their_unlock_times() {
+        let (key_e2, e2) = keyed(6);
+        let mut chain = Chain::new();
+        chain
+            .seal(ANCHOR, vec![], vec![], vec![account(&e2, 0, 1_000)])
+            .unwrap();
+        let now = ANCHOR + MONTH;
+        chain.activate(now);
+
+        // A sends locked coins to E2, which sends most back in the same block.
+        let there_and_back = vec![pay(KEY_A, &e2, 100_000, 1), pay(&key_e2, A, 90_000, 1)];
+        chain.seal(now + 1, there_and_back, vec![], vec![]).unwrap();
+        assert_eq!(
+            chain.ledger.installments[&e2],
+            Installments::from([(UNLOCKS[0], 9_000)])
+        );
+        assert_eq!(chain.ledger.locked(A, now + 1), MINED - 11_000);
+        assert_eq!(chain.total_locked(now + 1), MINED);
+
+        // Coins not yet received cannot be sent: in the other order followers
+        // reject the block, and the producer drops the transfer instead.
+        let back_first = vec![pay(&key_e2, A, 50_000, 2), pay(KEY_A, &e2, 100_000, 2)];
+        let error = chain
+            .clone()
+            .seal(now + 2, back_first.clone(), vec![], vec![])
+            .unwrap_err();
+        assert!(
+            error.to_string().contains("without sufficient balance"),
+            "{error}"
+        );
+        let mut queued = back_first;
+        assert_eq!(
+            chain
+                .ledger
+                .retain_transfers(now + 2, &chain.accounts, &mut queued),
+            1
+        );
+        chain.seal(now + 2, queued, vec![], vec![]).unwrap();
+    }
+
+    #[test]
+    fn transfer_order_decides_which_transfer_spends_the_unlocked_coins() {
+        let mut chain = Chain::new();
+        chain.activate(ANCHOR + MONTH);
+        // At A's first tranche 250,000 ANTS are unlocked and 750,003 locked.
+        let now = UNLOCKS[0];
+        assert_eq!(chain.ledger.locked(A, now), 750_003);
+        let to_fresh = |nonce| pay(KEY_A, F, 200_000, nonce);
+        let to_eligible = |nonce| pay(KEY_A, E, 100_000, nonce);
+
+        let mut fresh_first = chain.clone();
+        fresh_first
+            .seal(now, vec![to_fresh(1), to_eligible(2)], vec![], vec![])
+            .unwrap();
+        assert_eq!(
+            fresh_first.ledger.installments[E],
+            Installments::from([(UNLOCKS[1], 52_000)])
+        );
+
+        // The other way round the eligible wallet takes unlocked coins first
+        // and the fresh wallet would need 52,000 locked ones.
+        let mut queued = vec![to_eligible(1), to_fresh(2)];
+        let error = chain
+            .clone()
+            .seal(now, queued.clone(), vec![], vec![])
+            .unwrap_err();
+        assert!(
+            error
+                .to_string()
+                .contains(&format!("moves 52000 locked ANTS to {F}")),
+            "{error}"
+        );
+        assert_eq!(
+            chain
+                .ledger
+                .retain_transfers(now, &chain.accounts, &mut queued),
+            1
+        );
+        chain.seal(now, queued, vec![], vec![]).unwrap();
+        assert!(
+            !chain.ledger.installments.contains_key(E),
+            "E received unlocked coins"
+        );
+    }
+
+    #[test]
+    fn a_clawback_or_migration_never_releases_locked_fee_shares() {
+        let (_, v) = keyed(7);
+        let (_, secp) = keyed(8);
+        let v_anchor = ANCHOR + 20 * DAY_MS;
+        let mut chain = Chain::new();
+        chain
+            .seal(
+                v_anchor,
+                vec![],
+                vec![credit_at(&v, 200_000, v_anchor)],
+                vec![mined(&v, 200_000)],
+            )
+            .unwrap();
+        chain.miners = vec![v.clone()];
+        let now = ANCHOR + MONTH;
+        chain.activate(now);
+        chain.seal_paid(now + 1, vec![], &[(A, 25_000)]).unwrap();
+        assert_eq!(chain.ledger.locked(&v, now + 1), 225_000);
+        let total = chain.total_locked(now + 1);
+
+        // V's own WalletMigration carries its fee share with its mined coins.
+        let mut migrated = chain.clone();
+        let migration = ChainEvent::new(WALLET_MIGRATION_EVENT)
+            .attr("legacy", &v)
+            .attr("secp", &secp);
+        let changes = vec![account(&v, 0, 0), account(&secp, 225_000, 1_000)];
+        migrated
+            .seal(now + 2, vec![], vec![migration], changes)
+            .unwrap();
+        assert_eq!(migrated.ledger.locked(&secp, now + 2), 225_000);
+        assert_eq!(migrated.total_locked(now + 2), total);
+
+        // V falls below 1,000 sessions: the clawback removes its 200,000
+        // activated ANTS from its earliest installments (the fee share first);
+        // what stays locked stays covered by its balance.
+        let clawback = ChainEvent::new("SessionActivationClawback")
+            .attr("address", &v)
+            .attr("removed_ants", 200_000);
+        chain
+            .seal(
+                now + 2,
+                vec![],
+                vec![clawback],
+                vec![account(&v, 25_000, 999)],
+            )
+            .unwrap();
+        assert_eq!(chain.ledger.locked(&v, now + 2), 25_000);
+        assert_eq!(
+            chain.total_locked(now + 2),
+            total - 200_000,
+            "only the clawback reduced it"
+        );
+        chain.assert_covered(now + 2);
+    }
+
+    #[test]
+    fn hostile_amounts_saturate_instead_of_overflowing() {
+        let mut ledger = Ledger::new(TEST_CHAIN);
+        ledger.prepare(TEST_HEIGHT, &HashMap::new());
+        ledger.apply_event(&credit(A, u64::MAX), ANCHOR);
+        assert_eq!(sum(&ledger.unlocks(A, ANCHOR, u64::MAX)), u64::MAX);
+        assert_eq!(
+            sum(&ledger.unlocks(A, ANCHOR, 7)),
+            7,
+            "never more than the balance"
+        );
+        ledger.apply_event(&credit(A, u64::MAX), ANCHOR);
+        assert_eq!(ledger.locked(A, ANCHOR), u64::MAX);
+
+        // The largest fees a block can carry, all locked, split over miners.
+        let miners: Vec<String> = (1..=3).map(|n| keyed(n).1).collect();
+        let fees = block(
+            TEST_HEIGHT,
+            ANCHOR,
+            vec![],
+            vec![network_fee(A, u64::MAX)],
+            vec![],
+            &miners,
+        )
+        .unwrap();
+        let pool = Installments::from([(UNLOCKS[0], u64::MAX - 1), (UNLOCKS[1], 1)]);
+        let mut split = ledger.clone();
+        split.share_locked_fees(&fees, ANCHOR, pool);
+        let shares: Vec<u64> = miners.iter().map(|m| split.locked(m, ANCHOR)).collect();
+        assert_eq!(shares, [fees.fee_per_miner; 3]);
+        assert_eq!(
+            split.locked(SYSTEM_FEE_RESERVE_ADDRESS, ANCHOR),
+            u64::MAX % 3
+        );
+    }
+
+    #[test]
+    fn day_rounding_bounds_the_installments_of_one_account() {
+        // Every day for two years a new miner is credited and passes all its
+        // (locked) coins to E: E receives four new unlock days a day.
+        let mut chain = Chain::new();
+        let start = ANCHOR + MONTH;
+        chain.activate(start);
+        let mut most = 0;
+        for day in 0..730 {
+            let at = start + day * DAY_MS;
+            let (key, wallet) = keyed(100 + day as u64);
+            let credited = vec![credit_at(&wallet, 10_000, at)];
+            chain
+                .seal(at, vec![], credited, vec![mined(&wallet, 10_000)])
+                .unwrap();
+            chain
+                .seal(at + 1, vec![pay(&key, E, 9_000, 1)], vec![], vec![])
+                .unwrap();
+            most = most.max(chain.ledger.installments[E].len());
+        }
+        // Unlock times are UTC midnights within 15 months and a day of now.
+        let bound = ((5 * VESTING_TRANCHE_MS + DAY_MS) / DAY_MS) as usize;
+        assert_eq!((most, bound), (451, 451), "the bound holds and is reached");
+    }
+
+    /// xorshift64*: a fixed pseudo-random stream for the property test.
+    struct Rng(u64);
+
+    impl Rng {
+        fn below(&mut self, n: u64) -> u64 {
+            self.0 ^= self.0 >> 12;
+            self.0 ^= self.0 << 25;
+            self.0 ^= self.0 >> 27;
+            self.0.wrapping_mul(0x2545_F491_4F6C_DD1D) % n.max(1)
+        }
+    }
+
+    #[test]
+    fn transfers_and_fees_never_reduce_the_locked_total_and_replay_identically() {
+        let (mut dropped, mut locked_fee_blocks) = (0, 0);
+        for seed in 1..=12_u64 {
+            let mut rng = Rng(seed.wrapping_mul(0x9E37_79B9_7F4A_7C15));
+            let mut chain = Chain::new();
+            // Two validators, a second miner B, A's second wallet A2 and two
+            // fresh wallets; every one of them can sign.
+            let (key_v1, v1) = keyed(11);
+            let (key_v2, v2) = keyed(12);
+            let (key_b, b) = keyed(13);
+            let (key_a2, a2) = keyed(14);
+            let (key_x, x) = keyed(15);
+            let b_anchor = ANCHOR + 40 * DAY_MS;
+            let setup = vec![
+                account(&v1, 0, 1_000),
+                account(&v2, 0, 1_000),
+                account(&a2, 0, 1_000),
+                mined(&b, 700_000),
+            ];
+            chain
+                .seal(
+                    b_anchor,
+                    vec![],
+                    vec![credit_at(&b, 700_000, b_anchor)],
+                    setup,
+                )
+                .unwrap();
+            chain.miners = match seed % 3 {
+                0 => vec![v1.clone(), v2.clone()],
+                1 => vec![v1.clone(), v2.clone(), b.clone()],
+                _ => Vec::new(),
+            };
+            let mut now = ANCHOR + MONTH;
+            chain.activate(now);
+            let signers = [
+                (KEY_A, A),
+                (key_v1.as_str(), v1.as_str()),
+                (key_v2.as_str(), v2.as_str()),
+                (key_b.as_str(), b.as_str()),
+                (key_a2.as_str(), a2.as_str()),
+                (KEY_F, F),
+                (key_x.as_str(), x.as_str()),
+            ];
+            let wallets = [
+                A,
+                E,
+                F,
+                G,
+                v1.as_str(),
+                v2.as_str(),
+                b.as_str(),
+                a2.as_str(),
+                x.as_str(),
+            ];
+            let mut nonces: HashMap<&str, u64> = HashMap::new();
+            let fee_holders = |chain: &Chain, now: i64| -> u64 {
+                chain
+                    .miners
+                    .iter()
+                    .map(String::as_str)
+                    .chain([SYSTEM_FEE_RESERVE_ADDRESS])
+                    .map(|holder| chain.ledger.locked(holder, now))
+                    .sum()
+            };
+
+            for _ in 0..60 {
+                now += 1 + rng.below(12 * DAY_MS as u64) as i64;
+                let balance = |chain: &Chain, address: &str| {
+                    chain.accounts.get(address).map_or(0, |a| a.ants_balance)
+                };
+                // Fees for signed actions are debited first, as the producer does.
+                let mut fees = Vec::new();
+                let mut pending = chain.accounts.clone();
+                for _ in 0..rng.below(3) {
+                    let (_, payer) = signers[rng.below(signers.len() as u64) as usize];
+                    let ants = if rng.below(2) == 0 { 1_000 } else { 25_000 };
+                    if let Some(account) = pending.get_mut(payer).filter(|a| a.ants_balance >= ants)
+                    {
+                        account.ants_balance -= ants;
+                        fees.push((payer, ants));
+                    }
+                }
+                let mut transactions = Vec::new();
+                for _ in 0..1 + rng.below(6) {
+                    let (key, from) = signers[rng.below(signers.len() as u64) as usize];
+                    let to = wallets[rng.below(wallets.len() as u64) as usize];
+                    let spendable = balance(&chain, from) / 3;
+                    if to == from || spendable < 2 {
+                        continue;
+                    }
+                    let nonce = nonces.entry(from).or_insert(0);
+                    *nonce += 1;
+                    let fee = if rng.below(2) == 0 { 1_000 } else { 25_000 };
+                    transactions.push(sign_transfer_for_test(
+                        key,
+                        to,
+                        1 + rng.below(spendable),
+                        fee,
+                        *nonce,
+                        TEST_CHAIN,
+                    ));
+                }
+                fees.sort();
+                transactions.sort_by(|left, right| {
+                    left.from
+                        .cmp(&right.from)
+                        .then(left.nonce.cmp(&right.nonce))
+                });
+
+                // The producer keeps what the next block can seal; followers
+                // must accept that block.
+                let mut ledger = chain.ledger.clone();
+                ledger.prepare(chain.height, &chain.accounts);
+                dropped += ledger.retain_transfers(now, &pending, &mut transactions);
+                let before = chain.total_locked(now);
+                let mut next = chain.clone();
+                next.seal_paid(now, transactions, &fees)
+                    .unwrap_or_else(|error| {
+                        panic!(
+                            "seed {seed}: the producer sealed a block followers reject: {error:#}"
+                        )
+                    });
+                assert_eq!(
+                    next.total_locked(now),
+                    before,
+                    "seed {seed}: locked ANTS changed without time or a clawback"
+                );
+                next.assert_covered(now);
+                locked_fee_blocks += u64::from(fee_holders(&next, now) > fee_holders(&chain, now));
+                chain = next;
+            }
+            // A new follower, with its own hash maps, derives the same state.
+            for _ in 0..3 {
+                let replayed = chain.replayed();
+                assert_eq!(
+                    replayed.installments, chain.ledger.installments,
+                    "seed {seed}"
+                );
+                assert_eq!(replayed.eligible, chain.ledger.eligible, "seed {seed}");
+            }
+        }
+        // The walk did try what matters: locked coins towards fresh wallets
+        // (dropped by the producer) and fees paid from locked coins.
+        assert!(
+            dropped > 20 && locked_fee_blocks > 20,
+            "{dropped} {locked_fee_blocks}"
+        );
     }
 }

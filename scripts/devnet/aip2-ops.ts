@@ -95,13 +95,23 @@ function tick() {
   return producer.post("/app/activity", { source: "web", action: "aip2_tick", wallet: A, auth: signAction(KEY_A, "app_activity", payload, { chainId, nonce: activityNonce }) });
 }
 const VESTING = /only unlocked ANET|still vesting/;
+const RESERVE = "__tpow_fee_reserve__"; // takes the remainder of every block's fees
+/** ANTS still locked across every wallet that holds any here, the fee reserve included. */
+async function totalLocked() {
+  const reserve = await producer.get<View>(`/accounts/${RESERVE}`).catch(() => ({}) as View);
+  const wallets = await Promise.all([A, C, D].map((wallet) => view(producer, wallet)));
+  return [...wallets, reserve].reduce((sum, v) => sum + (v.locked_ants ?? 0), 0);
+}
 
 if (phase === "activate") {
-  for (let i = 0; i < 30 && (await locked(A)) === undefined; i += 1) {
+  // Until block N is sealed only the producer, whose next block is governed by AIP-2, shows it.
+  const height = Number(process.env.ANET_TEST_AIP2_HEIGHT);
+  const sealedAt = async () => ((await producer.syncHead()).tip_height ?? -1) >= height;
+  for (let i = 0; i < 30 && ((await locked(A)) === undefined || !(await sealedAt())); i += 1) {
     await tick();
     await sleep(2_500);
   }
-  check(`AIP-2 activates at height ${process.env.ANET_TEST_AIP2_HEIGHT}: balances show locked and unlocked ANET`, (await locked(A)) !== undefined, await view(producer, A));
+  check(`AIP-2 activates at height ${height}: balances show locked and unlocked ANET`, (await locked(A)) !== undefined && (await sealedAt()), await view(producer, A));
 }
 
 if (phase === "pre") {
@@ -117,9 +127,11 @@ if (phase === "pre") {
   const toD = await refusal(() => send(KEY_A, D, ANET));
   check("locked coins can go to an eligible wallet (1,000 sessions)", toD === "", toD);
   await sealed();
+  // D is also a validator seat: its share of A's fee came from A's locked coins too.
   const d = await view(producer, D);
-  check("they keep their lock in the recipient", d.locked_ants === ANET, d);
-  check("the fee came from the sender's locked coins", (await locked(A)) === 1_000 * R - ANET - 25_000, await view(producer, A));
+  check("they keep their lock in the recipient", d.locked_ants === d.ants_balance && (d.ants_balance ?? 0) >= ANET, d);
+  const sender = await view(producer, A);
+  check("the fee came from the sender's locked coins and stays locked with the validators", sender.locked_ants === sender.ants_balance && (await totalLocked()) === 2_200 * R, { sender, total: await totalLocked() });
 
   const wrapped = await refusal(() => wrap(KEY_D, ANET / 10));
   check("received locked coins cannot be wrapped to WANET", VESTING.test(wrapped), wrapped);
@@ -128,8 +140,8 @@ if (phase === "pre") {
   const created = await refusal(() => producer.createToken(KEY_D, { symbol: "VEST", name: "Vest", decimals: 0, initialSupply: 1_000n, mintable: false }));
   check("the network fee may use locked coins", created === "", created);
   await sealed();
-  const after = (await locked(D)) ?? 0;
-  check("and takes at most the 25,000 ANTS fee from them", after < ANET && after >= ANET - 25_000, after);
+  const after = await view(producer, D);
+  check("and they keep their unlock times with the validators: nothing unlocked early", after.locked_ants === after.ants_balance && (await totalLocked()) === 2_200 * R, { after, total: await totalLocked() });
 }
 
 if (phase === "post") {

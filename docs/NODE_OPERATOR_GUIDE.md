@@ -153,7 +153,7 @@ To let other computers sync from you, bind the RPC to a reachable address (for e
 | `GET /sync/head` | Chain ID, genesis hash, tip, block count |
 | `GET /blocks?from=N&to=M` | Up to 256 blocks by chain position |
 | `GET /node/status` | Role, peers, ledger report (supply, issuance, tokens) |
-| `GET /accounts/{address}` | Replayed account state |
+| `GET /accounts/{address}` | Replayed account state; from the AIP-2 height also `locked_ants`, `unlocked_ants` and `unlocks` ([AIP-2](aips/aip-2.md)) |
 | `GET /tokens/anrc20` and `/tokens/anrc20/{symbol}` | Verified token registry |
 | `GET /network/seeds` | This node's peers |
 

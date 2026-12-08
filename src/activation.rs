@@ -401,22 +401,41 @@ pub struct AssetUnlockStatus {
     pub sessions_remaining_for_swap: u64,
     pub available_actions: Vec<&'static str>,
     pub unavailable_actions: Vec<&'static str>,
+    /// AIP-2, once active: the balances of `/accounts/{address}`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub locked_ants: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub unlocked_ants: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub spendable_ants: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub unlocks: Option<Vec<crate::vesting::Unlock>>,
+}
+
+/// A wallet's AIP-2 balances, once AIP-2 is active.
+pub struct VestingBalances {
+    pub locked_ants: u64,
+    pub spendable_ants: u64,
+    pub unlocks: Vec<crate::vesting::Unlock>,
 }
 
 /// Computes the transparent unlock status for a wallet. `ants_balance` is
 /// accepted (rather than derived here) so the caller can pass the SAME value
 /// already returned by `/accounts/:address`, keeping the two responses
-/// consistent by construction.
+/// consistent by construction. Under AIP-2 (`vesting`) any wallet may send:
+/// unlocked ANET to any address, locked ANET to a wallet with
+/// `MIN_SESSIONS_FOR_ANET` sessions.
 pub fn compute_asset_unlock_status(
     sessions: u64,
     bridge_funded: bool,
     ants_balance: u64,
+    vesting: Option<VestingBalances>,
 ) -> AssetUnlockStatus {
     let p2p_required = MIN_SESSIONS_FOR_ANET;
     let swap_required = swap_min_sessions();
     // Mirrors `NodeState::ensure_eligible_account` exactly: bridge-funded
     // wallets paid real value and are exempt from the mined-ANTS session gate.
-    let p2p_enabled = bridge_funded || sessions >= p2p_required;
+    let p2p_enabled = vesting.is_some() || bridge_funded || sessions >= p2p_required;
     let swap_enabled = bridge_funded || sessions >= swap_required;
     let bridge_enabled = swap_enabled && bridge_unlock_announced();
 
@@ -451,7 +470,21 @@ pub fn compute_asset_unlock_status(
         unavailable.push("bridge_to_external_network");
     }
 
-    let reason = if bridge_funded {
+    let reason = if let Some(vesting) = &vesting {
+        let locked = vesting.locked_ants;
+        let mut reason = format!(
+            "AIP-2: {} ANET is unlocked and can go to any address. {} ANET is still vesting: it can move only by transfer to a wallet with at least {p2p_required} sessions, keeping its unlock dates (see unlocks).",
+            crate::state::format_anet_fixed(ants_balance.saturating_sub(locked)),
+            crate::state::format_anet_fixed(locked),
+        );
+        if !swap_enabled {
+            reason.push_str(&format!(
+                " {} more session(s) are required to use the native DEX.",
+                swap_required.saturating_sub(sessions)
+            ));
+        }
+        reason
+    } else if bridge_funded {
         "Wallet received a backed bridge credit and is exempt from the mining session gate."
             .to_string()
     } else if tier == AssetLockTier::Locked {
@@ -470,8 +503,6 @@ pub fn compute_asset_unlock_status(
             .to_string()
     };
 
-    let _ = ants_balance; // reserved for a future "locked balance visibility" nuance
-
     AssetUnlockStatus {
         tier,
         sessions,
@@ -487,6 +518,12 @@ pub fn compute_asset_unlock_status(
         sessions_remaining_for_swap: swap_required.saturating_sub(sessions),
         available_actions: available,
         unavailable_actions: unavailable,
+        locked_ants: vesting.as_ref().map(|vesting| vesting.locked_ants),
+        unlocked_ants: vesting
+            .as_ref()
+            .map(|vesting| ants_balance.saturating_sub(vesting.locked_ants)),
+        spendable_ants: vesting.as_ref().map(|vesting| vesting.spendable_ants),
+        unlocks: vesting.map(|vesting| vesting.unlocks),
     }
 }
 
@@ -618,7 +655,7 @@ mod asset_unlock_status_tests {
 
     #[test]
     fn below_threshold_is_locked_with_no_actions() {
-        let status = compute_asset_unlock_status(999, false, 0);
+        let status = compute_asset_unlock_status(999, false, 0, None);
         assert_eq!(status.tier, AssetLockTier::Locked);
         assert!(!status.p2p_enabled);
         assert!(!status.swap_enabled);
@@ -635,7 +672,7 @@ mod asset_unlock_status_tests {
     fn min_sessions_unlocks_p2p_and_swap_by_default() {
         // Default swap threshold == MIN_SESSIONS_FOR_ANET, matching today's
         // single `ensure_eligible_account` gate exactly (no behavior change).
-        let status = compute_asset_unlock_status(MIN_SESSIONS_FOR_ANET, false, 0);
+        let status = compute_asset_unlock_status(MIN_SESSIONS_FOR_ANET, false, 0, None);
         assert_eq!(status.tier, AssetLockTier::SwapEnabled);
         assert!(status.p2p_enabled);
         assert!(status.swap_enabled);
@@ -648,11 +685,51 @@ mod asset_unlock_status_tests {
 
     #[test]
     fn bridge_funded_wallet_is_exempt_from_session_gate() {
-        let status = compute_asset_unlock_status(0, true, 500_000);
+        let status = compute_asset_unlock_status(0, true, 500_000, None);
         assert!(status.bridge_funded);
         assert!(status.p2p_enabled);
         assert!(status.swap_enabled);
         assert_eq!(status.tier, AssetLockTier::SwapEnabled);
+    }
+
+    #[test]
+    fn under_aip2_every_wallet_may_send_and_sees_its_vesting_balances() {
+        let inactive =
+            serde_json::to_value(compute_asset_unlock_status(0, false, 9, None)).unwrap();
+        for key in ["locked_ants", "unlocked_ants", "spendable_ants", "unlocks"] {
+            assert!(
+                inactive.get(key).is_none(),
+                "{key} appears only once AIP-2 is active"
+            );
+        }
+        let unlocks = vec![crate::vesting::Unlock {
+            unlock_ms: 1_813_276_800_000,
+            ants: 6,
+        }];
+        let vesting = VestingBalances {
+            locked_ants: 6,
+            spendable_ants: 2,
+            unlocks: unlocks.clone(),
+        };
+        let status = compute_asset_unlock_status(0, false, 9, Some(vesting));
+        assert_eq!(status.tier, AssetLockTier::P2pEnabled);
+        assert!(status.p2p_enabled && !status.swap_enabled);
+        assert_eq!(
+            (
+                status.locked_ants,
+                status.unlocked_ants,
+                status.spendable_ants,
+                status.unlocks
+            ),
+            (Some(6), Some(3), Some(2), Some(unlocks))
+        );
+        assert!(
+            status
+                .reason
+                .starts_with("AIP-2: 0.00000003 ANET is unlocked"),
+            "{}",
+            status.reason
+        );
     }
 
     #[test]

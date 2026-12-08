@@ -236,9 +236,11 @@ pub struct AccountView {
     pub vesting_anchor_ms: Option<i64>,
     /// Basis points (0..=10000) of mined coins currently vested for wANET
     /// swap-out: 0 during the 6-month cliff, then +2500 every 3 months.
+    /// AIP-2, once active: the unlocked share of the balance.
     pub swap_vested_bps: u64,
     /// ANTS in this wallet that cannot leave via bridge burn / DEX wrap /
     /// ANET-out swaps yet. P2P transfers are unaffected.
+    /// AIP-2, once active: `locked_ants`.
     pub swap_locked_ants: u64,
     /// AIP-2, once active: ANTS still vesting. They move only by transfer to
     /// a wallet with 1,000 sessions, keeping their unlock times.
@@ -247,6 +249,13 @@ pub struct AccountView {
     /// AIP-2, once active: ANTS that go to any address and pay for anything.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub unlocked_ants: Option<u64>,
+    /// AIP-2, once active: unlocked ANTS not committed to queued transfers,
+    /// what the wallet can send to any address or pay with now.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub spendable_ants: Option<u64>,
+    /// AIP-2, once active: the locked ANTS by unlock time, earliest first.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub unlocks: Option<Vec<vesting::Unlock>>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -1404,11 +1413,22 @@ impl NodeState {
                 Some(anchor) => crate::activation::vested_fraction_bps(anchor, now_ms),
                 None => 0,
             };
-            let locked = self.vesting_pending.is_active().then(|| {
+            let unlocks = self.vesting_pending.is_active().then(|| {
                 self.vesting_pending
-                    .locked(address, now_ms)
-                    .min(account.ants_balance)
+                    .unlocks(address, now_ms, account.ants_balance)
             });
+            let locked = unlocks.as_deref().map(vesting::sum);
+            let unlocked = locked.map(|locked| account.ants_balance.saturating_sub(locked));
+            let (swap_vested_bps, swap_locked_ants) = match (locked, unlocked) {
+                // AIP-2: only unlocked ANET leaves Layer 1.
+                (Some(locked), Some(unlocked)) => {
+                    let bps = (u128::from(unlocked) * 10_000)
+                        .checked_div(u128::from(account.ants_balance))
+                        .map_or(10_000, |bps| bps as u64);
+                    (bps, locked)
+                }
+                _ => (vested_bps, unvested.min(account.ants_balance)),
+            };
             AccountView {
                 address: account.address.clone(),
                 ants_balance: account.ants_balance,
@@ -1419,10 +1439,14 @@ impl NodeState {
                 is_validator: self.eligible_miners.iter().any(|miner| miner == address),
                 total_activated_ants: account.total_activated_ants,
                 vesting_anchor_ms: anchor_ms,
-                swap_vested_bps: vested_bps,
-                swap_locked_ants: unvested.min(account.ants_balance),
+                swap_vested_bps,
+                swap_locked_ants,
                 locked_ants: locked,
-                unlocked_ants: locked.map(|locked| account.ants_balance - locked),
+                unlocked_ants: unlocked,
+                spendable_ants: unlocked.map(|unlocked| {
+                    unlocked.saturating_sub(self.mempool_debits(address).unwrap_or(u64::MAX))
+                }),
+                unlocks,
             }
         })
     }
@@ -2859,10 +2883,12 @@ impl NodeState {
             .ants_balance;
         if sender_balance < total_debit {
             let deficit = total_debit - sender_balance;
+            // AIP-2: locked fee coins in the reserve unlock only with time.
+            let reserve_locked = self.locked_now(SYSTEM_FEE_RESERVE_ADDRESS);
             let reserve = next_accounts
                 .get_mut(SYSTEM_FEE_RESERVE_ADDRESS)
                 .ok_or_else(|| anyhow!("system fee reserve account not found"))?;
-            if reserve.ants_balance < deficit {
+            if reserve.ants_balance.saturating_sub(reserve_locked) < deficit {
                 return Err(anyhow!(
                     "insufficient fee reserve to backfill Pi settlement sender balance"
                 ));

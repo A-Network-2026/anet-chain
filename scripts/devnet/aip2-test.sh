@@ -69,8 +69,9 @@ add_sessions() { # wallet, count: completes sessions and records their rewards, 
     UPDATE users SET ants_balance = ants_balance + $2 * $R, total_sessions = total_sessions + $2,
       successful_sessions = successful_sessions + $2 WHERE wallet_address = '$1'"
 }
-ops() { # producer URL, phase of aip2-ops.ts[, label]; counts its FAIL lines
+ops() { # producer URL, phase of aip2-ops.ts[, label]; counts its FAIL lines, and a crash as one
   node "$ROOT/scripts/devnet/aip2-ops.ts" "$1" "$F1" "$CHAIN" "$WORK/state.json" "$2" "${3:-}" | tee "$WORK/ops-$2.log"
+  [ "${PIPESTATUS[0]}" = 0 ] || grep -q '^FAIL' "$WORK/ops-$2.log" || fail "aip2-ops.ts $2 crashed"
   FAILED=$((FAILED + $(grep -c '^FAIL' "$WORK/ops-$2.log")))
 }
 

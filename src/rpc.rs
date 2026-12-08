@@ -2233,6 +2233,8 @@ async fn get_account(
 /// unlocked). Pure reporting: mirrors `NodeState::ensure_eligible_account`
 /// exactly, so this can never say "unlocked" for a wallet the chain would
 /// still refuse, or vice versa. See `activation::compute_asset_unlock_status`.
+/// Once AIP-2 is active it also reports the wallet's locked, unlocked and
+/// spendable ANTS and its upcoming unlocks.
 async fn get_account_unlock_status(
     Path(address): Path<String>,
     AxumState(context): AxumState<RpcContext>,
@@ -2247,10 +2249,21 @@ async fn get_account_unlock_status(
         .account_view(&address)
         .ok_or_else(|| not_found(format!("account {address} not found")))?;
     let bridge_funded = state.bridge_funded_accounts.contains(&address);
+    let vesting = view
+        .locked_ants
+        .zip(view.spendable_ants)
+        .map(
+            |(locked_ants, spendable_ants)| crate::activation::VestingBalances {
+                locked_ants,
+                spendable_ants,
+                unlocks: view.unlocks.clone().unwrap_or_default(),
+            },
+        );
     let status = crate::activation::compute_asset_unlock_status(
         view.sessions,
         bridge_funded,
         view.ants_balance,
+        vesting,
     );
     Ok(Json(status).into_response())
 }
@@ -7370,6 +7383,8 @@ async fn explorer_api(AxumState(context): AxumState<RpcContext>) -> Html<String>
                 swap_locked_ants: 0,
                 locked_ants: None,
                 unlocked_ants: None,
+                spendable_ants: None,
+                unlocks: None,
             })
         })
         .unwrap_or_else(|| {
@@ -8147,7 +8162,7 @@ async fn explorer_account(
         <div><span>Validator Eligible</span><strong>{eligible}</strong></div>
         <div><span>Current Role</span><strong>{current_role}</strong></div>
     </div>
-</section>
+</section>{vesting_html}
 <section class="card section-surface">
     <div class="section-head"><div><p class="eyebrow">Chain Activity</p><h2>Wallet Activity Detail</h2></div><span class="muted">Session-derived work, transfer flow, and validator participation for this wallet.</span></div>
     <p class="muted section-note">{settlement_note}</p>
@@ -8180,6 +8195,7 @@ async fn explorer_account(
             status = status,
             eligible = eligible,
             current_role = current_role,
+            vesting_html = render_vesting_section(onchain.as_ref()),
             settlement_note = settlement_note,
             incoming_anchor = incoming_anchor,
             outgoing_anchor = outgoing_anchor,
@@ -9327,6 +9343,88 @@ fn render_transfer_history(
     )
 }
 
+/// Styles of the AIP-2 vesting section, sent only with it, so pages and the
+/// stylesheet stay byte-identical while AIP-2 is inactive.
+const VESTING_CSS: &str = ".vesting .balance-card { position: relative; } \
+.info-tip { position: absolute; top: 12px; right: 12px; } \
+.section-head > .info-tip { position: relative; top: 0; right: 0; } \
+.info-tip > summary { list-style: none; cursor: pointer; display: grid; place-items: center; width: 20px; height: 20px; border: 1.7px solid currentColor; border-radius: 50%; color: var(--muted); font: 700 12px/1 Roboto, Arial, sans-serif; } \
+.info-tip > summary::-webkit-details-marker { display: none; } \
+.info-tip[open] > summary, .info-tip > summary:hover { color: var(--accent); } \
+.info-tip > p { position: absolute; z-index: 5; right: 0; top: 28px; width: min(320px, 80vw); margin: 0; padding: 12px 14px; color: var(--text); background: #fff; border: 1px solid var(--line); border-radius: 12px; box-shadow: 0 8px 24px rgba(32, 33, 36, 0.16); font-size: 13px; font-weight: 400; line-height: 1.5; }";
+
+/// An (i) button that opens a short explanation.
+fn info_tip(topic: &str, text: &str) -> String {
+    format!("<details class=\"info-tip\"><summary aria-label=\"About {topic}\">i</summary><p>{text}</p></details>")
+}
+
+/// AIP-2, once active: the wallet's locked, unlocked and spendable ANET and
+/// its next unlocks. Empty before activation, so the page is unchanged.
+fn render_vesting_section(account: Option<&state::AccountView>) -> String {
+    const SHOWN: usize = 12;
+    let Some(account) = account else {
+        return String::new();
+    };
+    let (Some(locked), Some(unlocked), Some(spendable), Some(unlocks)) = (
+        account.locked_ants,
+        account.unlocked_ants,
+        account.spendable_ants,
+        account.unlocks.as_ref(),
+    ) else {
+        return String::new();
+    };
+    let card = |label: &str, ants: u64, tip: &str| {
+        format!(
+            "<div class=\"balance-card\"><span>{label}</span>{tip}<strong class=\"mono break-anywhere\">{anet} ANET</strong></div>",
+            tip = info_tip(&format!("{} ANET", label.to_lowercase()), tip),
+            anet = state::format_anet_fixed(ants),
+        )
+    };
+    let rows: String = unlocks
+        .iter()
+        .take(SHOWN)
+        .map(|unlock| {
+            let at = chrono::DateTime::from_timestamp_millis(unlock.unlock_ms)
+                .map_or_else(String::new, |at| at.format("%Y-%m-%d %H:%M:%S UTC").to_string());
+            format!(
+                "<div class=\"list-row\"><span class=\"mono\">{at}</span><strong class=\"mono break-anywhere\">{anet} ANET</strong></div>",
+                anet = state::format_anet_fixed(unlock.ants),
+            )
+        })
+        .collect();
+    let schedule = match unlocks.len() {
+        0 => "<p class=\"muted\">Nothing is locked.</p>".to_owned(),
+        shown if shown <= SHOWN => format!("<div class=\"list\">{rows}</div>"),
+        all => format!(
+            "<div class=\"list\">{rows}</div><p class=\"muted section-note\">{} later unlocks: <code>GET /accounts/{}</code> lists them all.</p>",
+            all - SHOWN,
+            escape_html(&account.address),
+        ),
+    };
+    format!(
+        "<section class=\"card section-surface vesting\"><style>{VESTING_CSS}</style><div class=\"section-head\"><div><p class=\"eyebrow\">Vesting (AIP-2)</p><h2>Locked and Unlocked ANET</h2></div></div><div class=\"balance-stack\">{locked}{unlocked}{spendable}</div><div class=\"section-head\"><div><h2>Upcoming Unlocks</h2></div>{tip}</div>{schedule}</section>",
+        locked = card(
+            "Locked",
+            locked,
+            "Still vesting. It can move only by transfer to a wallet with at least 1,000 sessions, keeping its unlock dates there. It pays for nothing else but network fees, and those keep its dates with the validators.",
+        ),
+        unlocked = card(
+            "Unlocked",
+            unlocked,
+            "Can go to any address and pay for anything this wallet may use: the DEX, .ant names, Creator NFTs and, once enabled, the bridge.",
+        ),
+        spendable = card(
+            "Spendable",
+            spendable,
+            "Unlocked ANET not already committed to this wallet's pending transfers.",
+        ),
+        tip = info_tip(
+            "upcoming unlocks",
+            "When each locked amount unlocks (UTC). ANET received from another wallet keeps that wallet's dates.",
+        ),
+    )
+}
+
 fn wallet_link(address: &str) -> String {
     format!(
         "<a class=\"address-link mono break-anywhere\" href=\"/explorer/accounts/{address}\">{address}</a>",
@@ -9779,6 +9877,65 @@ mod app_activity_limit_tests {
         assert!(app_activity_field_too_long(&request(&"s".repeat(65), "ok")));
         let long_detail = request("dex", &"d".repeat(161));
         assert!(app_activity_field_too_long(&long_detail));
+    }
+}
+
+#[cfg(test)]
+mod vesting_section_tests {
+    use std::collections::HashMap;
+
+    use super::render_vesting_section;
+    use crate::{
+        state::AccountView,
+        vesting::{self, Unlock},
+    };
+
+    fn view(unlocks: Option<Vec<Unlock>>) -> AccountView {
+        let balance = 300_000_000;
+        let locked = unlocks.as_deref().map(vesting::sum);
+        AccountView {
+            address: "ANET7BD9723DB3CE4D6BFF7E02F4DEE5B0DCE36C".to_owned(),
+            ants_balance: balance,
+            anet_balance: "3.00000000".to_owned(),
+            asset_balances: HashMap::new(),
+            sessions: 1_000,
+            mined_proofs: 0,
+            is_validator: true,
+            total_activated_ants: balance,
+            vesting_anchor_ms: Some(1_797_692_587_250),
+            swap_vested_bps: 0,
+            swap_locked_ants: 0,
+            locked_ants: locked,
+            unlocked_ants: locked.map(|locked| balance - locked),
+            spendable_ants: locked.map(|locked| balance - locked),
+            unlocks,
+        }
+    }
+
+    #[test]
+    fn the_account_page_shows_vesting_only_once_aip2_is_active() {
+        assert_eq!(render_vesting_section(None), "");
+        assert_eq!(render_vesting_section(Some(&view(None))), "");
+        let day = 86_400_000;
+        let unlocks = (0..14)
+            .map(|i| Unlock {
+                unlock_ms: 1_813_276_800_000 + i * day,
+                ants: 10_000_000,
+            })
+            .collect();
+        let html = render_vesting_section(Some(&view(Some(unlocks))));
+        for text in [
+            "<span>Locked</span>",
+            "<span>Unlocked</span>",
+            "<span>Spendable</span>",
+            "<summary aria-label=\"About locked ANET\">i</summary>",
+            "1.40000000 ANET",
+            "2027-06-18 00:00:00 UTC",
+            "2 later unlocks",
+        ] {
+            assert!(html.contains(text), "{text}");
+        }
+        assert_eq!(html.matches("class=\"list-row\"").count(), 12);
     }
 }
 

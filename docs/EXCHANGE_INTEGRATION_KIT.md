@@ -55,9 +55,9 @@ Only these routes exist; nothing else in this kit is assumed.
 |---|---|---|
 | `GET /sync/head` | producer, follower | chain ID, genesis hash, tip height and hash, `block_count` |
 | `GET /blocks?from=N&to=M&position=true` | producer, follower (follower: positions) | up to 256 blocks by chain position; each signed transfer includes `tx_hash` and `signature` |
-| `GET /accounts/{address}` | producer, follower | `ants_balance`, `total_activated_ants`, `sessions`, token balances |
+| `GET /accounts/{address}` | producer, follower | `ants_balance`, `total_activated_ants`, `sessions`, token balances; once AIP-2 is active also `locked_ants`, `unlocked_ants` and `unlocks` (unlock time and ANTS of each locked installment), and on the producer `spendable_ants` (unlocked minus queued transfers) |
 | `GET /accounts/{address}/activity?limit=&offset=` | producer | newest-first history with `status` (`queued`/`confirmed`), `confirmations`, `tx_hash`; and `next_nonce` |
-| `GET /accounts/{address}/unlock-status` | producer | whether the wallet may send P2P, swap or bridge |
+| `GET /accounts/{address}/unlock-status` | producer | whether the wallet may send P2P, swap or bridge; once AIP-2 is active also the four balance fields above |
 | `GET /network/fee` | producer | `active`, `fixed_fee_ants` |
 | `POST /transactions` | producer | broadcast a signed transfer |
 | `GET /node/status` | follower | peers and the ledger report: `native_supply_ants`, `activation_credited_ants`, itemized `legacy_issuance` |
@@ -159,6 +159,13 @@ fee income + customer liabilities). With `WINDOWS_SSH_HOST=<host>`, a second com
 same chain. Result on 2026-12-08: all 20 checks passed, 19 of them without the second computer
 (log in the release evidence). The run also prints 3 `FINDING` notes about the current
 1,000-session recipient rule and account-level vesting; these are observations, not checks.
+
+`scripts/devnet/exchange-sim-test.sh aip2` runs the same exchange on a devnet that crosses its
+[AIP-2](aips/aip-2.md) height live: a fresh deposit address per customer, swept to a hot wallet with
+no sessions, withdrawals to a customer's fresh wallet, exactly-once crediting by deposit address,
+idempotent retries and reconciliation; a deposit of coins still vesting is refused by the producer,
+and when a rogue producer seals one anyway, the exchange's own follower rejects the block and
+credits nothing. Result on 2026-12-08 (AIP-2 not active on mainnet): all 25 checks passed.
 
 ## 11. Founder dependencies an exchange should know
 

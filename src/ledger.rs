@@ -193,11 +193,17 @@ impl LedgerVerifier {
         self.accounts.get(address)
     }
 
-    /// AIP-2, once active: the wallet's ANTS still locked at `now_ms`.
-    pub fn locked_ants(&self, address: &str, now_ms: i64) -> Option<u64> {
+    /// AIP-2, once active: the wallet's installments still locked at
+    /// `now_ms`, at most `balance` ANTS (`vesting::Ledger::unlocks`).
+    pub fn unlocks(
+        &self,
+        address: &str,
+        now_ms: i64,
+        balance: u64,
+    ) -> Option<Vec<vesting::Unlock>> {
         self.vesting
             .is_active()
-            .then(|| self.vesting.locked(address, now_ms))
+            .then(|| self.vesting.unlocks(address, now_ms, balance))
     }
 
     /// AIP-2: a block from a peer may be dated at most two hours ahead of
@@ -1525,7 +1531,7 @@ mod tests {
     fn followers_reject_locked_coins_sent_to_a_wallet_below_1000_sessions() {
         use crate::{
             transaction::sign_transfer_for_test,
-            vesting::{TEST_CHAIN, TEST_HEIGHT},
+            vesting::{self, TEST_CHAIN, TEST_HEIGHT},
         };
         let (a, c, fresh) = (wallet(KEY_A), wallet(KEY_C), wallet(KEY_B));
         let credit = 1_000 * LAUNCH_REWARD_ANTS;
@@ -1567,6 +1573,92 @@ mod tests {
         ledger
             .apply(1, &transfer(&c))
             .expect("locked coins may move to a wallet with 1,000 sessions");
-        assert_eq!(ledger.locked_ants(&c, 0), Some(1_000_000), "and keep their lock");
+        assert_eq!(
+            ledger
+                .unlocks(&c, 0, u64::MAX)
+                .map(|unlocks| vesting::sum(&unlocks)),
+            Some(1_000_000),
+            "and keep their lock"
+        );
+    }
+
+    #[test]
+    fn followers_keep_fees_paid_with_locked_coins_locked_in_the_validators() {
+        use crate::{
+            transaction::sign_transfer_for_test,
+            vesting::{self, TEST_CHAIN, TEST_HEIGHT},
+        };
+        let (a, c, validator) = (wallet(KEY_A), wallet(KEY_C), wallet(KEY_B));
+        let credit = 1_000 * LAUNCH_REWARD_ANTS;
+        let mut ledger = LedgerVerifier::new(TEST_CHAIN);
+        let changes = vec![
+            account(&a, credit, 1_000),
+            account(&c, 0, 1_200),
+            account(&validator, 0, 1_000),
+        ];
+        ledger
+            .apply(
+                0,
+                &block(
+                    0,
+                    credit,
+                    vec![activation(&a, 1_000, credit, credit)],
+                    changes,
+                    HashMap::new(),
+                ),
+            )
+            .unwrap();
+        // The only validator takes the 25,000 ANTS fee A pays from locked coins.
+        let start = Utc
+            .timestamp_opt(1_700_000_000 + TEST_HEIGHT as i64 * 10, 0)
+            .unwrap();
+        let pay = sign_transfer_for_test(KEY_A, &c, 1_000_000, 25_000, 1, TEST_CHAIN);
+        let sealed = Block::new(
+            TEST_HEIGHT,
+            start,
+            start + Duration::seconds(2),
+            "linked-by-caller".to_owned(),
+            vec![pay],
+            0,
+            vec![validator.clone()],
+            None,
+            Vec::new(),
+            HashMap::new(),
+            HashMap::new(),
+            HashMap::new(),
+            Vec::new(),
+            Vec::new(),
+            String::new(),
+            String::new(),
+        )
+        .unwrap();
+        ledger.apply(1, &sealed).unwrap();
+        let locked = |ledger: &LedgerVerifier, address: &str| {
+            ledger
+                .unlocks(address, 0, u64::MAX)
+                .map(|unlocks| vesting::sum(&unlocks))
+        };
+        assert_eq!(
+            locked(&ledger, &validator),
+            Some(25_000),
+            "the fee keeps A's lock"
+        );
+        assert_eq!(ledger.account(&validator).unwrap().ants_balance, 25_000);
+
+        // Spending it before it unlocks, other than by transfer, breaks the rules.
+        let spent = block(
+            TEST_HEIGHT + 1,
+            0,
+            vec![],
+            vec![account(&validator, 0, 1_000)],
+            HashMap::new(),
+        );
+        let error = ledger.clone_for_test().apply(2, &spent).unwrap_err();
+        assert!(
+            format!("{error:#}").contains(&format!(
+                "{validator} spends 25000 locked ANTS outside a transfer"
+            )),
+            "{error:#}"
+        );
     }
 }
