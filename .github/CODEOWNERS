@@ -1,0 +1,55 @@
+# Who reviews changes to each path. The last matching line wins.
+# GitHub enforces this only when a ruleset or branch protection requires code-owner review,
+# which is not configured yet (GOVERNANCE.md). When reviewers are appointed, add the security
+# reviewer to the consensus-critical lines.
+
+*                         @A-Network-2026
+
+# Consensus-critical: block validity, ledger and supply rules, vesting, signatures, sync,
+# block storage, recovery and the published genesis.
+/src/activation.rs        @A-Network-2026
+/src/authority.rs         @A-Network-2026
+/src/block.rs             @A-Network-2026
+/src/bridge_vault.rs      @A-Network-2026
+/src/consensus.rs         @A-Network-2026
+/src/creator_nft.rs       @A-Network-2026
+/src/db.rs                @A-Network-2026
+/src/dex.rs               @A-Network-2026
+/src/domain.rs            @A-Network-2026
+/src/events.rs            @A-Network-2026
+/src/fee.rs               @A-Network-2026
+/src/follower.rs          @A-Network-2026
+/src/ledger.rs            @A-Network-2026
+/src/main.rs              @A-Network-2026
+/src/nft_identity.rs      @A-Network-2026
+/src/restore.rs           @A-Network-2026
+/src/session_commit.rs    @A-Network-2026
+/src/state.rs             @A-Network-2026
+/src/sync.rs              @A-Network-2026
+/src/token.rs             @A-Network-2026
+/src/transaction.rs       @A-Network-2026
+/src/vesting.rs           @A-Network-2026
+/config/genesis/          @A-Network-2026
+
+# Wallet signing libraries
+/sdk/                     @A-Network-2026
+
+# Dependencies, toolchain, CI, releases, installers, deployment, secret scanning
+/Cargo.toml               @A-Network-2026
+/Cargo.lock               @A-Network-2026
+/rust-toolchain.toml      @A-Network-2026
+/Dockerfile               @A-Network-2026
+/render.yaml              @A-Network-2026
+/.github/                 @A-Network-2026
+/.github/CODEOWNERS       @A-Network-2026
+/.gitleaks.toml           @A-Network-2026
+/packaging/               @A-Network-2026
+/scripts/                 @A-Network-2026
+
+# Policy
+/SECURITY.md              @A-Network-2026
+/GOVERNANCE.md            @A-Network-2026
+/MAINTAINERS.md           @A-Network-2026
+/FREEZE.md                @A-Network-2026
+/docs/AIP.md              @A-Network-2026
+/docs/aips/               @A-Network-2026

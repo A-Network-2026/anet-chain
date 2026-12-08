@@ -54,6 +54,10 @@ Documentation:
 - `docs/CREATOR_NFT_SPEC.md` and `docs/AMENDMENT_v5.1_CREATOR_NFTS.md` — Creator NFTs: 1/1 artworks with royalties and an on-chain fixed-price market (0.5.0, from block 45,000)
 - `docs/DEVELOPER_GUIDE.md` — RPC, TypeScript SDK (`sdk/typescript`), wallet and explorer integration
 - `docs/AUDIT_2026-11-13.md` — repository and infrastructure audit
+- `docs/RELEASE_VERIFICATION.md` — check release downloads: checksums and build provenance
+- `docs/MONITORING.md` — the hourly independent chain monitor
+
+Project policies: `SECURITY.md` (report vulnerabilities privately), `CONTRIBUTING.md`, `GOVERNANCE.md`, `MAINTAINERS.md`, `CODE_OF_CONDUCT.md`.
 
 If Rust is not installed locally, you can still build the node through Docker or GitHub Actions.
 
@@ -518,6 +522,8 @@ The container starts the node with `--bootstrap --start-node` and persists chain
 
 - `.github/workflows/node-ci.yml` builds and tests the node on Linux, macOS and Windows (`cargo build/test --release --locked`), uploads the per-platform binaries as workflow artifacts, and tests, builds and audits the TypeScript SDK.
 - `.github/workflows/validate-ui-activity-schema.yml` validates the UI activity schema fixtures.
+- `.github/workflows/security.yml` — `cargo audit`, secret scan and dependency review.
+- `.github/workflows/chain-monitor.yml` — see `docs/MONITORING.md`.
 
 ## Container image
 

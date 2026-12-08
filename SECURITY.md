@@ -1,68 +1,82 @@
-# Security Policy — A-Network L1 (anet-chain)
+# Security policy
 
-This is the security policy for the Rust L1 binary at `anet-chain/`.
-For the BNB Chain contracts and frontend, see the SECURITY.md in the
-`A-Network-2026` repository.
+This policy covers this repository: the ANET Core node (`anet-private-mainnet`), its release
+binaries, the installers in `packaging/`, the SDKs in `sdk/` and the CI workflows in
+`.github/`.
+
+## Report a vulnerability privately
+
+Do not open a public issue, pull request or discussion about a vulnerability.
+
+- **GitHub private vulnerability reporting:** on the repository's **Security** tab choose
+  **Report a vulnerability**, or open
+  https://github.com/A-Network-2026/anet-chain/security/advisories/new
+- **Email:** info@a-network.net, with "Security" in the subject.
+
+Include what is affected (file, function, endpoint, release or commit), how to reproduce it,
+preferably on a local devnet (`scripts/devnet/`) or your own node, the impact you expect, and
+whether and how you want to be credited.
 
 ## Scope
 
-| Component | Path | Notes |
-|---|---|---|
-| L1 consensus | `src/consensus.rs` | Canonical-hash + low-s + strict nonce. |
-| L1 RPC | `src/rpc.rs` | Public JSON-RPC. Rate-limited. |
-| Bridge EIP-712 verifier | `src/bridge_vault.rs` | Verifies signatures over the BSC vault's domain. |
-| State + DB | `src/state.rs`, `src/db.rs` | Block & account storage. |
-| Mining / activation | `src/activation.rs`, `src/dex.rs`, `src/token.rs` | Issuance, lifecycle gates. |
+In scope:
 
-Out of scope: theoretical attacks without a working PoC against a
-local devnet; DoS via your own client against your own node; issues
-in dependencies without a working exploit path against the binary.
+- **Consensus:** block and transaction validity, the producer signature rule, activation
+  heights, and any case where followers or the verifier (`--follow-peer`, `--verify-peer`)
+  accept a block they should reject, or reject a valid one.
+- **Supply:** anything that creates ANET beyond the 21,000,000 ANET cap
+  (1 ANET = 100,000,000 ANTS) or outside the issuance and activation rules, or that changes
+  existing balances.
+- **Vesting:** coins that unlock earlier than the rules allow (activation vesting, AIP-2).
+- **Keys and signatures:** signature verification, replay, nonces, address derivation,
+  handling of the producer's signing key, and key handling in the SDKs.
+- **Node RPC and explorer:** crashes or unintended behaviour from crafted requests or peer
+  data, injection in explorer pages.
+- **Release integrity:** CI workflows, release binaries, `SHA256SUMS`, build provenance and
+  the installers.
 
-## How to report
+Out of scope:
 
-**Do not open a public GitHub issue.**
+- The mobile app, the website and the Web2 mining backend, which are not in this repository.
+  Report problems with them to info@a-network.net.
+- Volumetric denial of service and spam.
+- Findings in third-party services (GitHub, Render) that this repository does not cause.
+- Vulnerable dependencies with no exploitable path through this node. Open a normal issue
+  once the advisory is public.
+- Social engineering and physical attacks.
 
-Email: **security@a-network.dev**.
+## Supported versions
 
-Include:
+Security fixes go into `main` and the next release. Only the latest release,
+https://github.com/A-Network-2026/anet-chain/releases/latest, is supported; node operators
+should upgrade to it.
 
-1. A clear description of the vulnerability.
-2. The exact file and, if possible, the commit SHA.
-3. A reproduction recipe against `cargo run -- --dev` or an
-   equivalent local setup.
-4. Your severity assessment and the asset at risk.
-5. Preferred attribution.
+## What to expect
 
-## Response timeline
+The project has one maintainer, so these are goals, not guarantees:
 
-- **48 hours** for acknowledgement.
-- **5 business days** for triage and severity assignment.
-- **Critical** (chain halt, signature forge, fund loss via bridge):
-  fix within 14 days, coordinated disclosure.
-- **High** (significant correctness issue, non-fund): fix within 30
-  days.
-- **Medium / Low**: next release cycle.
+| Step | Goal |
+|---|---|
+| Acknowledge the report | 48 hours |
+| Assess validity and severity | 5 business days |
+| Fix a critical issue (consensus failure, supply or vesting bypass, forged signature, key exposure) | 14 days |
+| Fix other issues | 30 days, or the next release |
 
-## Validator-specific issues
+We agree a disclosure date with you, normally after a fixed release is out and node operators
+have had time to upgrade. A consensus fix may need a published activation height
+(`docs/AIP.md`). The maintainer cannot reverse confirmed transactions (`GOVERNANCE.md`).
 
-If you are a Phase 2 validator (see `VALIDATOR_RECRUITMENT_SPEC.md`)
-and you observe an L1 anomaly in the field — equivocation, missing
-blocks, suspicious gossip — use the validator-only channel disclosed
-to you at onboarding, not this public email.
+There is no bug bounty and no payment is promised. Reporters who want credit are named in the
+advisory and the release notes.
 
-## Safe harbor
+## Good-faith research
 
-Good-faith research is welcome. We commit to:
+Test against your own node, a local devnet or a copy of the public chain data. Do not attack
+the production nodes or other people's nodes, do not access data or funds that are not yours,
+and stop once you can show the problem. We will not pursue legal action against research that
+follows these rules and is reported privately.
 
-- Not pursue legal action for accidental, good-faith violations.
-- Work with you on a coordinated fix.
-- Credit you publicly if you wish.
+## Audits
 
-Good-faith means: you stop at proof of vulnerability, do not move
-real funds, do not disclose publicly before patch.
-
-## Audit history
-
-The L1 binary has not yet had a formal external audit. An audit
-package analogous to `contracts/AUDIT_PACKAGE.md` is planned once
-the contracts audit is complete.
+No independent security audit of the node has been completed. `docs/AUDIT_2026-11-13.md` is
+the project's own review.

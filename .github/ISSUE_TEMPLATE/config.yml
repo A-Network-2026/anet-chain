@@ -1,0 +1,8 @@
+blank_issues_enabled: true
+contact_links:
+  - name: Report a security vulnerability
+    url: https://github.com/A-Network-2026/anet-chain/security/advisories/new
+    about: Report privately, never in a public issue. See SECURITY.md; email info@a-network.net also works.
+  - name: Run a node
+    url: https://github.com/A-Network-2026/anet-chain/blob/main/docs/NODE_OPERATOR_GUIDE.md
+    about: Install, sync and check a verifying node on macOS, Linux, Windows or Android.

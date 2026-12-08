@@ -1,0 +1,65 @@
+name: AIP draft
+description: Propose a change to the Layer 1 rules, the RPC or SDK interfaces, or the project process (docs/AIP.md).
+title: "AIP draft: "
+body:
+  - type: markdown
+    attributes:
+      value: |
+        This issue is step 1 (Discuss) of docs/AIP.md. If the idea gets support, the draft follows as a
+        pull request adding `docs/aips/aip-<n>.md`. Security problems go through SECURITY.md, not here.
+  - type: dropdown
+    id: kind
+    attributes:
+      label: Kind
+      options:
+        - Consensus (which blocks or transactions are valid)
+        - Interface (RPC routes, SDK, wallet formats)
+        - Process (how the project decides)
+    validations:
+      required: true
+  - type: textarea
+    id: motivation
+    attributes:
+      label: Motivation
+      description: The problem, with evidence.
+    validations:
+      required: true
+  - type: textarea
+    id: specification
+    attributes:
+      label: Specification
+      description: The exact rules and constants, as far as known.
+    validations:
+      required: true
+  - type: dropdown
+    id: compatibility
+    attributes:
+      label: Compatibility
+      options:
+        - Soft fork (only narrows the rules; older nodes keep following)
+        - Hard fork (older nodes stop)
+        - Not a consensus change
+    validations:
+      required: true
+  - type: textarea
+    id: security
+    attributes:
+      label: Security
+      description: Attacks considered and why they fail.
+  - type: textarea
+    id: activation
+    attributes:
+      label: Activation
+      description: A proposed block height, or how to choose it. It must be published in a release at least one day before the height.
+  - type: textarea
+    id: test-plan
+    attributes:
+      label: Test plan
+      description: Unit tests, `scripts/devnet/` runs and the full-history replay.
+  - type: checkboxes
+    id: limits
+    attributes:
+      label: Limits
+      options:
+        - label: This proposal does not change the 21,000,000 ANET cap, the issuance schedule or existing balances.
+          required: true

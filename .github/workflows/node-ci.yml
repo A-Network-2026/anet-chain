@@ -7,6 +7,10 @@ on:
   pull_request:
   workflow_dispatch:
 
+# Read-only by default. Only the release job gets write access.
+permissions:
+  contents: read
+
 jobs:
   node:
     strategy:
@@ -15,12 +19,14 @@ jobs:
         os: [ubuntu-latest, macos-latest, windows-latest]
     runs-on: ${{ matrix.os }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
       # rust-toolchain.toml pins the compiler; rustup installs it on first use.
       - run: rustup show
       - run: cargo build --release --locked
       - run: cargo test --release --locked
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: anet-node-${{ runner.os }}
           path: |
@@ -32,12 +38,14 @@ jobs:
   android:
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
       - run: rustup show
       - run: rustup target add aarch64-linux-android
-      - run: cd ~ && cargo +stable install cargo-ndk --locked
+      - run: cd ~ && cargo +stable install cargo-ndk --version 4.1.2 --locked
       - run: cargo ndk -t arm64-v8a --platform 24 build --release --locked
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: anet-node-Android
           path: target/aarch64-linux-android/release/anet-private-mainnet
@@ -49,29 +57,54 @@ jobs:
       run:
         working-directory: sdk/typescript
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-node@v4
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version: 22
+          package-manager-cache: false
       - run: npm ci
       - run: npm test
       - run: npm run build
       - run: npm audit --omit=dev
 
+  # CycloneDX SBOM for a release, generated without write access.
+  sbom:
+    if: startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - run: cd ~ && cargo +stable install cargo-cyclonedx --version 0.5.10 --locked
+      # One document for all release platforms (--target all), from Cargo.lock and cargo metadata.
+      - name: Generate SBOM
+        env:
+          TAG: ${{ github.ref_name }}
+        run: cargo +stable cyclonedx --format json --spec-version 1.5 --target all --override-filename "anet-core-$TAG-sbom.cdx"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: sbom
+          path: anet-core-${{ github.ref_name }}-sbom.cdx.json
+          if-no-files-found: error
+
   # A version tag (v*) publishes the tested binaries as an ANET Core release.
   release:
     if: startsWith(github.ref, 'refs/tags/v')
-    needs: [node, sdk, android]
+    needs: [node, sdk, android, sbom]
     runs-on: ubuntu-latest
     permissions:
-      contents: write
+      contents: write     # create the release
+      id-token: write     # Sigstore signing certificate for the attestation
+      attestations: write # store the attestation
     steps:
-      - uses: actions/download-artifact@v4
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           path: dist
-      - name: Package and publish
+      # Asset names are fixed: packaging/termux/install.sh and the guides download them by name.
+      - name: Package
         env:
-          GH_TOKEN: ${{ github.token }}
           TAG: ${{ github.ref_name }}
         run: |
           set -e
@@ -83,6 +116,21 @@ jobs:
             tar -czf "anet-core-$TAG-$name.tar.gz" -C "anet-node-$os" .
           done
           sha256sum anet-core-*.tar.gz > SHA256SUMS
-          gh release create "$TAG" anet-core-*.tar.gz SHA256SUMS --repo "$GITHUB_REPOSITORY" \
+          mv "sbom/anet-core-$TAG-sbom.cdx.json" .
+      # Signed SLSA build provenance for every published file (docs/RELEASE_VERIFICATION.md).
+      - uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
+        with:
+          subject-path: |
+            dist/anet-core-*.tar.gz
+            dist/SHA256SUMS
+            dist/anet-core-*-sbom.cdx.json
+      - name: Publish
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ github.ref_name }}
+        run: |
+          set -e
+          cd dist
+          gh release create "$TAG" anet-core-*.tar.gz SHA256SUMS "anet-core-$TAG-sbom.cdx.json" --repo "$GITHUB_REPOSITORY" \
             --title "ANET Core $TAG" \
-            --notes "Reference node for A Network Layer 1, built and tested by CI. Check downloads against SHA256SUMS. Run a node: docs/NODE_OPERATOR_GUIDE.md"
+            --notes "Reference node for A Network Layer 1, built and tested by CI. Check downloads against SHA256SUMS and their build provenance: docs/RELEASE_VERIFICATION.md. Run a node: docs/NODE_OPERATOR_GUIDE.md"

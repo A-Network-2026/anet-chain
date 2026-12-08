@@ -1,0 +1,170 @@
+name: Chain monitor
+
+# Independent check of the public network from GitHub's servers, every hour.
+# Read-only: it downloads the latest release, verifies the producer's full
+# history with it and compares the tips of the public nodes. docs/MONITORING.md
+
+on:
+  schedule:
+    - cron: '23 * * * *'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: chain-monitor
+  cancel-in-progress: false
+
+jobs:
+  monitor:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    permissions:
+      contents: read
+      attestations: read
+    defaults:
+      run:
+        shell: bash
+    env:
+      REPO: A-Network-2026/anet-chain
+      CHAIN_ID: anet-private-mainnet-1
+      PLATFORM: linux-x86_64
+      PRODUCER: https://explorer.a-network.net
+      # Run by the project: no answer fails the check. The first one is the reference.
+      REQUIRED_NODES: https://explorer.a-network.net https://anet-private-mainnet.onrender.com
+      # A home computer: no answer is only a warning.
+      OPTIONAL_NODES: https://anet-i5.tailaadc35.ts.net
+      MAX_TIP_AGE_SECONDS: 7200
+      MAX_LAG_BLOCKS: 10
+      # A full verification downloads the whole chain from the producer (about 100 MB on
+      # 2026-12-08, growing). 1 = every scheduled run; 6 = four times a day.
+      FULL_VERIFY_EVERY_HOURS: 1
+    steps:
+      - name: Download the latest release and check SHA256SUMS
+        id: release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          release=$(curl -fsSL --retry 3 --retry-all-errors --max-time 60 \
+            -H 'Accept: application/vnd.github+json' ${GH_TOKEN:+-H "Authorization: Bearer $GH_TOKEN"} \
+            "https://api.github.com/repos/$REPO/releases/latest")
+          tag=$(jq -r '.tag_name' <<<"$release")
+          asset="anet-core-$tag-$PLATFORM.tar.gz"
+          base="https://github.com/$REPO/releases/download/$tag"
+          echo "Latest release: $tag"
+          mkdir -p release
+          cd release
+          curl -fsSL --retry 3 --retry-all-errors --max-time 300 -o "$asset" "$base/$asset"
+          curl -fsSL --retry 3 --retry-all-errors --max-time 60 -o SHA256SUMS "$base/SHA256SUMS"
+          grep " $asset\$" SHA256SUMS | sha256sum -c -
+          tar -xzf "$asset"
+          ./anet-private-mainnet --version
+          attested=$(jq -r --arg sbom "anet-core-$tag-sbom.cdx.json" 'any(.assets[]; .name == $sbom)' <<<"$release")
+          { echo "tag=$tag"; echo "asset=$asset"; echo "attested=$attested"; } >> "$GITHUB_OUTPUT"
+
+      # Releases built by the hardened release job carry an SBOM and signed provenance.
+      - name: Check build provenance
+        if: ${{ !cancelled() && steps.release.outcome == 'success' }}
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ steps.release.outputs.tag }}
+          ASSET: ${{ steps.release.outputs.asset }}
+          ATTESTED: ${{ steps.release.outputs.attested }}
+        run: |
+          set -euo pipefail
+          cd release
+          if [ "$ATTESTED" = true ]; then
+            for file in "$ASSET" SHA256SUMS; do
+              gh attestation verify "$file" --repo "$REPO" \
+                --signer-workflow "$REPO/.github/workflows/node-ci.yml" --source-ref "refs/tags/$TAG"
+            done
+          else
+            echo "::notice::$TAG was published before releases carried build provenance; it was checked against SHA256SUMS only."
+          fi
+
+      - name: Verify the producer's full chain
+        if: ${{ !cancelled() && steps.release.outcome == 'success' }}
+        timeout-minutes: 20
+        run: |
+          set -euo pipefail
+          hour=$(date -u +%H)
+          if [ "$GITHUB_EVENT_NAME" = schedule ] && [ $(( 10#$hour % FULL_VERIFY_EVERY_HOURS )) -ne 0 ]; then
+            echo "Skipped: on schedule the full verification runs every $FULL_VERIFY_EVERY_HOURS hours (hour $hour UTC)."
+            exit 0
+          fi
+          release/anet-private-mainnet --verify-peer "$PRODUCER" --expect-chain-id "$CHAIN_ID" --verify-once
+
+      - name: Check that the producer's newest block is recent
+        if: ${{ !cancelled() }}
+        run: |
+          set -euo pipefail
+          get() { curl -fsS --retry 3 --retry-all-errors --retry-delay 5 --max-time 30 "$1"; }
+          if ! head=$(get "$PRODUCER/sync/head"); then
+            echo "::error::$PRODUCER did not answer /sync/head"
+            exit 1
+          fi
+          tip_hash=$(jq -r '.tip_hash' <<<"$head")
+          tip_height=$(jq -r '.tip_height' <<<"$head")
+          block=$(get "$PRODUCER/blocks/$tip_hash")
+          if [ "$(jq -r '.hash' <<<"$block")" != "$tip_hash" ]; then
+            echo "::error::$PRODUCER returned another block for its tip $tip_hash"
+            exit 1
+          fi
+          epoch_end=$(jq -r '.epoch_end' <<<"$block")
+          age=$(jq -rn --arg t "$epoch_end" 'now - ($t | sub("\\.[0-9]+"; "") | fromdateiso8601) | floor')
+          echo "Tip: height $tip_height, hash $tip_hash, epoch_end $epoch_end, ${age}s ago"
+          if [ "$age" -gt "$MAX_TIP_AGE_SECONDS" ]; then
+            echo "::error::The newest block (height $tip_height) ended ${age}s ago, more than ${MAX_TIP_AGE_SECONDS}s: block production may have stopped."
+            exit 1
+          fi
+
+      - name: Compare the tips of the public nodes
+        if: ${{ !cancelled() }}
+        run: |
+          set -euo pipefail
+          get() { curl -fsS --retry 2 --retry-all-errors --retry-delay 5 --max-time 30 "$1"; }
+          hash_at() { get "$1/blocks?from=$2&to=$2&position=true" | jq -r '.[0].hash // empty'; }
+          ref=${REQUIRED_NODES%% *}
+          if ! ref_head=$(get "$ref/sync/head"); then
+            echo "::error::$ref did not answer /sync/head"
+            exit 1
+          fi
+          ref_count=$(jq -r '.block_count' <<<"$ref_head")
+          ref_genesis=$(jq -r '.genesis_hash' <<<"$ref_head")
+          echo "$ref: $(jq -c . <<<"$ref_head")"
+          failed=0
+          for node in $REQUIRED_NODES $OPTIONAL_NODES; do
+            [ "$node" = "$ref" ] && continue
+            case " $OPTIONAL_NODES " in *" $node "*) level=warning ;; *) level=error ;; esac
+            if ! head=$(get "$node/sync/head"); then
+              echo "::$level::$node did not answer /sync/head"
+              if [ "$level" = error ]; then failed=1; fi
+              continue
+            fi
+            echo "$node: $(jq -c . <<<"$head")"
+            count=$(jq -r '.block_count' <<<"$head")
+            if [ "$(jq -r '.chain_id' <<<"$head")" != "$CHAIN_ID" ] || [ "$(jq -r '.genesis_hash' <<<"$head")" != "$ref_genesis" ]; then
+              echo "::error::$node reports another chain or genesis block"
+              failed=1
+              continue
+            fi
+            # Compare one block: the newest position that both nodes have.
+            position=$(( (count < ref_count ? count : ref_count) - 1 ))
+            ours=$(hash_at "$ref" "$position") || ours=""
+            theirs=$(hash_at "$node" "$position") || theirs=""
+            if [ -z "$ours" ] || [ -z "$theirs" ]; then
+              echo "::$level::could not read the block at position $position from $ref or $node"
+              if [ "$level" = error ]; then failed=1; fi
+            elif [ "$ours" != "$theirs" ]; then
+              echo "::error::Conflicting blocks at position $position: $ref has $ours, $node has $theirs"
+              failed=1
+            else
+              echo "Same block at position $position ($theirs). Blocks: $ref $ref_count, $node $count"
+              if [ $(( ref_count - count )) -gt "$MAX_LAG_BLOCKS" ]; then
+                echo "::warning::$node is $(( ref_count - count )) blocks behind $ref"
+              fi
+            fi
+          done
+          exit "$failed"

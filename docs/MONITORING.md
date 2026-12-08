@@ -1,0 +1,75 @@
+# Chain monitor
+
+`.github/workflows/chain-monitor.yml` checks the public network from GitHub's servers, outside
+the project's own machines. It runs every hour at minute 23 (UTC) and on demand (Actions →
+Chain monitor → Run workflow). It is read-only: the job token can only read the repository
+and its attestations, it uses no secrets, it does not check out the code, and the only program
+it runs is the published release binary.
+
+## What it checks
+
+| Step | Fails when |
+|---|---|
+| Downloads the latest release's `anet-core-<tag>-linux-x86_64.tar.gz` and `SHA256SUMS`, checks the hash and starts the binary | the hash does not match, a file is missing, or the binary does not start |
+| For releases that carry an SBOM, checks the build provenance of the archive and `SHA256SUMS` with `gh attestation verify`, requiring `node-ci.yml` and the release tag (older releases get a notice) | the provenance is missing or does not match |
+| Runs `anet-private-mainnet --verify-peer https://explorer.a-network.net --expect-chain-id anet-private-mainnet-1 --verify-once`, which downloads the producer's whole history and re-verifies every block: hash chain, producer signatures, transaction signatures, ledger and supply rules | any block or the reported tip fails verification |
+| Reads the producer's tip from `/sync/head`, fetches that block from `/blocks/<hash>` and checks its `epoch_end` | the newest block ended more than 2 hours ago (`MAX_TIP_AGE_SECONDS`) |
+| Compares https://explorer.a-network.net (reference), https://anet-private-mainnet.onrender.com and https://anet-i5.tailaadc35.ts.net: chain id, genesis block, and the block hash at the newest chain position both nodes have | two nodes have different blocks at the same position, or a node reports another chain or genesis; also when one of the first two does not answer |
+
+Warnings, which do not fail the run: anet-i5 (a home computer) does not answer, or a node is
+more than 10 blocks behind the reference (`MAX_LAG_BLOCKS`).
+
+Each check runs even when an earlier one failed, except the two that need the downloaded
+release. The full verification runs on every scheduled run unless `FULL_VERIFY_EVERY_HOURS`
+is raised (see Bandwidth below).
+
+## How alerts reach the owner
+
+A failed run turns the workflow red on the Actions tab. GitHub emails the result of scheduled
+runs to the user who created the workflow; if someone else later changes the `cron` line,
+that user receives them instead, and after a scheduled workflow is disabled and re-enabled,
+the user who re-enabled it does. Manual runs notify whoever started them.
+
+For the owner to get the emails:
+
+1. The commit that adds this workflow (or changes its `cron`) is pushed to `main` by the
+   @A-Network-2026 account.
+2. In that account's GitHub settings, Notifications → System → Actions: email on, and
+   "Only notify for failed workflows" checked.
+
+Warnings do not send email; they appear on the run's summary page.
+
+## Limits
+
+- **Best effort timing.** GitHub may start scheduled runs late or skip them when it is busy.
+  This is not a pager: expect detection within one to two hours, not minutes.
+- **Automatic disabling.** GitHub disables scheduled workflows in a public repository after
+  60 days without activity in the repository. Re-enable it on the Actions tab; notifications
+  then go to whoever re-enabled it.
+- **Default branch only.** Scheduled runs use the workflow file on `main`.
+- **Quiet network.** The producer seals a block only when there is work. Today that is every
+  3 to 6 minutes, but the chain has paused for 7.8 and 10.7 days before
+  (`docs/AMENDMENT_v5.3_BLOCK_SIGNING_AUTHORITY.md`). A long quiet spell also fails the
+  2-hour check: it means "look at the producer", not "the chain is broken".
+- **Public view only.** The monitor cannot see the producer's database, the Web2 ledger, its
+  keys or pending transactions. Like any follower, it cannot check activation credits against
+  the Web2 data, only against the published caps.
+- **Same rules as the release.** The verification uses the latest release's rules; a bug in
+  that release is a bug in the monitor. Followers on other machines keep verifying every
+  block between runs; the monitor adds an outside view, run on GitHub.
+- **Bandwidth.** The full verification downloads the whole chain from the producer: about
+  100 MB on 2026-12-08 (46,040 blocks; 2.5 minutes in a test over a home connection), growing
+  with the chain. Hourly that is about 2.5 GB a day of outbound traffic from the Render
+  producer, which Render bills beyond the plan's allowance. `FULL_VERIFY_EVERY_HOURS: 6` in the
+  workflow limits it to four scheduled runs a day; manual runs always verify.
+
+## Checking by hand
+
+```bash
+curl -s https://explorer.a-network.net/sync/head
+curl -s https://anet-i5.tailaadc35.ts.net/sync/head
+anet-private-mainnet --verify-peer https://explorer.a-network.net \
+  --expect-chain-id anet-private-mainnet-1 --verify-once
+```
+
+Node operators can also watch their own follower: `docs/NODE_OPERATOR_GUIDE.md`, section 8.

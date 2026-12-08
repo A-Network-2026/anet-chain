@@ -1,0 +1,65 @@
+# gitleaks configuration, used by .github/workflows/security.yml and for local scans:
+#   gitleaks git --config .gitleaks.toml --redact .
+#
+# The default rules apply. The allowlists below name exact values that are known not to
+# be secrets, so any other value in the same files is still reported. Never allowlist a
+# whole file or directory. Add a value only after checking it, and say why.
+
+title = "anet-chain"
+
+[extend]
+useDefault = true
+
+# Private keys used only on local devnets and in unit tests: scripts/devnet/*.ts,
+# sdk/typescript/test/sdk.test.ts, and the test modules of src/transaction.rs and
+# src/state.rs. Their addresses are ANET7BD9723DB3CE4D6BFF7E02F4DEE5B0DCE36C,
+# ANET55F4D76633104076B891E2DD56F391EC84BF, ANETC97F3D380594DB96CB67FF4202BC4E49CA98 and
+# ANET3E024279A61F19CC36935094EAA0CAC04CB8; none had a mainnet account on 2026-12-08.
+# Anyone can read these keys, so never send real ANET to those addresses.
+[[allowlists]]
+description = "Devnet and unit-test private keys (public test fixtures, no mainnet account)"
+targetRules = ["generic-api-key"]
+regexes = [
+  '''^1c3edf983ac636a65a842ce7c78d9aa706d3b113bce036f7a4f6f7d6f7f6f7a1$''',
+  '''^2d3edf983ac636a65a842ce7c78d9aa706d3b113bce036f7a4f6f7d6f7f6f7b2$''',
+  '''^3e3edf983ac636a65a842ce7c78d9aa706d3b113bce036f7a4f6f7d6f7f6f7c3$''',
+  '''^4f3edf983ac636a65a842ce7c78d9aa706d3b113bce036f7a4f6f7d6f7f6f7f6$''',
+]
+
+# Test vector in src/transaction.rs: the wallet address, action hash and signature of a
+# signed authorization made with the test key of ANET7BD9723DB3CE4D6BFF7E02F4DEE5B0DCE36C.
+# Addresses, hashes and signatures are public data.
+[[allowlists]]
+description = "Signed-authorization test vector in src/transaction.rs (public values)"
+targetRules = ["generic-api-key"]
+regexes = [
+  '''^1af9b8bca5a10ffd3f6c4ad70cd9ffe5aaa0579605f30fd83dbaca0659b81398007b14ae530fc9e3b18db7b7c02ddb4ffe586ca4510f922732137e581f7578be00$''',
+  '''^1fee74658248d60195dc0727ee015290038fb1c29dc9d494f7fcb285c728e931$''',
+  '''^ANET7BD9723DB3CE4D6BFF7E02F4DEE5B0DCE36C$''',
+]
+
+# Creator NFT token id in a src/rpc.rs test. Token ids are public identifiers.
+[[allowlists]]
+description = "Creator NFT token id in a src/rpc.rs test"
+targetRules = ["generic-api-key"]
+regexes = [
+  '''^ACN-6C3E44EB491C5F619A2C$''',
+]
+
+# USDC token contract on BNB Smart Chain, in
+# scripts/payout-automation/payout-executor/.env.example. A public contract address.
+[[allowlists]]
+description = "Public USDC contract address on BNB Smart Chain in an .env.example"
+targetRules = ["generic-api-key"]
+regexes = [
+  '''^0x8ac76a51cc950d9822d68b83fe1ad97b32cd580d$''',
+]
+
+# scripts/payout-automation/RENDER_WORKER_SETUP.md: the rule reads the line after the
+# `PAYOUT_EXECUTOR_API_KEY=<your-secret-key>` placeholder as a key. It is a setting name.
+[[allowlists]]
+description = "Setting name after a placeholder in RENDER_WORKER_SETUP.md"
+targetRules = ["generic-api-key"]
+regexes = [
+  '''^SCHEDULE_INTERVAL_MINUTES=5$''',
+]

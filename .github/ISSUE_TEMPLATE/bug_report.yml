@@ -1,0 +1,62 @@
+name: Bug report
+description: The node, an installer, an SDK or the docs do not work as described.
+labels: [bug]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Do not report security vulnerabilities here. Report them privately: see SECURITY.md.
+        Remove keys, tokens and personal data from everything you paste.
+  - type: input
+    id: version
+    attributes:
+      label: Version
+      description: Output of `anet-private-mainnet --version`, or the commit you built.
+      placeholder: anet-private-mainnet 0.6.8
+    validations:
+      required: true
+  - type: dropdown
+    id: platform
+    attributes:
+      label: Platform
+      options:
+        - macOS
+        - Linux
+        - Windows
+        - Android (Termux)
+        - Docker
+        - Other
+    validations:
+      required: true
+  - type: dropdown
+    id: area
+    attributes:
+      label: Area
+      options:
+        - Follower node (--follow-peer)
+        - Verifier (--verify-peer)
+        - Producer or public RPC
+        - Installer (packaging/)
+        - TypeScript or Python SDK
+        - Documentation
+        - Other
+    validations:
+      required: true
+  - type: textarea
+    id: what-happened
+    attributes:
+      label: What happened
+      description: What you did, what you expected, and what happened instead.
+    validations:
+      required: true
+  - type: textarea
+    id: reproduce
+    attributes:
+      label: Steps to reproduce
+      description: Exact commands and settings.
+  - type: textarea
+    id: logs
+    attributes:
+      label: Logs
+      description: Relevant log lines, and the output of `/node/status` if you run a follower.
+      render: text

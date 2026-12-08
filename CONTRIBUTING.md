@@ -1,72 +1,93 @@
-# Contributing to anet-chain
+# Contributing
 
-The A-Network L1 chain is open source under the MIT License (see
-`LICENSE`). Anyone can run a node, run a validator (see
-`VALIDATOR_RECRUITMENT_SPEC.md`), and submit improvements.
+ANET Core is open source under the MIT License (`LICENSE`). By contributing you agree that
+your work is licensed under MIT; there is no CLA.
 
-## Before you start
+Before you start:
 
-- **Security issues** go through `SECURITY.md`, not pull requests.
-- **Consensus changes** require an accepted ANET Improvement Proposal
-  (`docs/AIP.md`) before any code is written. Do not surprise us with a
-  consensus PR.
-- **Validator recruitment** is a separate process documented in
-  `VALIDATOR_RECRUITMENT_SPEC.md`.
+- **Security problems** are reported privately (`SECURITY.md`), never in issues or pull
+  requests.
+- **Consensus changes**, which change what blocks or transactions are valid, need an accepted
+  ANET Improvement Proposal before they are merged (`docs/AIP.md`).
+- **The feature freeze in `FREEZE.md` is active.** Accepted without an exception: bug fixes,
+  security and reliability hardening, and chores (dependencies, CI, monitoring, docs).
+  Anything else needs the owner's written approval, logged in `FREEZE.md`.
+- Everyone follows `CODE_OF_CONDUCT.md`.
 
-## What we accept
+## Build and test
 
-- Bug fixes with a regression test.
-- Performance improvements that preserve consensus byte-for-byte and
-  include a benchmark.
-- New RPC tests, fuzz harnesses, property tests.
-- Documentation, especially clarifications to `DEPLOY.md` and the
-  validator spec.
-- Tooling improvements (build scripts, CI, observability).
+You need Rust through rustup (`rust-toolchain.toml` pins the compiler), Node.js 22.18 or
+later for the TypeScript SDK, and Python 3.9 or later with `coincurve` for the Python
+reference.
 
-## What we do not accept
+```bash
+cargo build --release --locked
+cargo test --release --locked
+(cd sdk/typescript && npm ci && npm test && npm run build)
+python3 -m unittest discover -s sdk/python
+```
 
-- Consensus changes without a design doc + sign-off.
-- New external dependencies without justification.
-- Refactors that are not byte-for-byte behaviour-preserving for the
-  consensus surface.
-- Speculative features that anticipate a Phase 3+ validator set we
-  have not yet recruited.
+Run `rustfmt` and `cargo clippy --all-targets` on what you change and add no new warnings. The
+tree is not fully formatted yet: do not reformat unrelated code in the same change, because it
+hides the real diff.
 
-## Process
+The devnet tests in `scripts/devnet/` run a producer on a throwaway PostgreSQL and follower
+nodes on localhost. They need cargo, Node.js 22.18+, python3, `psql`, and the PostgreSQL
+server binaries (`initdb`, `pg_ctl`, `postgres`) on `PATH` or in `$PG_BIN`.
 
-1. **Open an issue first.** Describe the problem, the proposed fix,
-   and the test plan.
-2. **One logical change per PR.**
-3. **Tests are required** for code changes. `cargo test` must pass.
-   Consensus-touching changes additionally require a property test
-   or fuzz target.
-4. **Commit messages** follow `<scope>(<area>): <summary>` with a
-   body explaining *why*.
-5. **Sign off** with a real name or stable handle.
+| Script | Covers |
+|---|---|
+| `multinode-test.sh` | A producer and three followers, signed native and ANRC-20 operations, outages, failover, hostile peers |
+| `unlock-boundary-test.sh` | Genesis Unlock at exactly 1,000 sessions, database outage, producer restart |
+| `aip2-test.sh` | AIP-2 across its activation height, including its soft-fork behaviour |
+| `exchange-sim-test.sh` | The exchange integration kit, end to end |
+| `slow-db-test.sh` | A slow production database |
 
-## Style
+Run the ones your change touches, and all of them for a consensus change. A consensus change
+also needs the full-history replay, which checks every mainnet block under the new code:
 
-- `cargo fmt --check` and `cargo clippy -- -D warnings` must pass.
-- Match the existing module structure. New top-level modules need
-  justification in the PR description.
-- No `unsafe` without a written safety comment and reviewer
-  approval.
-- Prefer `thiserror` for error types in line with current usage.
+```bash
+ANET_VERIFY_DIR=<unpacked chain-archive> cargo test --release -- --ignored verify_downloaded_history
+```
+
+The archive is published daily at
+https://github.com/A-Network-2026/A-Network-2026/releases/tag/chain-archive.
+
+CI also runs `cargo audit` and a secret scan. To run the scan yourself:
+`gitleaks git --config .gitleaks.toml --redact .`
+
+## How consensus changes are activated
+
+1. The AIP is accepted and the owner's approval is logged in `FREEZE.md`.
+2. The new rule only applies from an activation height listed in a published table, such as
+   `AMENDMENTS` in `src/fee.rs` or `ACTIVATIONS` in `src/vesting.rs`. Without a mainnet entry
+   the rule stays inactive on mainnet. Devnets set `ANET_TEST_*` variables, which mainnet
+   ignores.
+3. Unit tests, the devnet tests and the full-history replay pass.
+4. The release that adds the mainnet height ships at least one day before that height and
+   says which nodes must upgrade and by when. `GET /network/consensus` reports the rule, and
+   the specification is sealed on Layer 1 with a `ProtocolUpdate` record.
+
+A rule may cover the whole history only if every past block already satisfies it (amendment
+5.2). Nothing may change the 21,000,000 ANET cap, the issuance schedule or existing balances.
+
+## Commits and pull requests
+
+- One logical change per pull request, with tests. Fill in the pull request template.
+- Commit messages: a short summary line, then a body that explains why. During the freeze,
+  start the summary with the `FREEZE.md` type (`fix:`, `security:`, `hardening:`,
+  `chore:`). Release commits read `Release X.Y.Z: <summary>`.
+- **`[skip render]`.** A push to `main` deploys the production producer on Render unless the
+  commit message contains `[skip render]`. Put it in every commit that must not deploy:
+  documentation, CI, packaging, and code that is not released yet.
+- A `v*` tag publishes an ANET Core release from CI. Release asset names never change,
+  because installers download them by name.
+- No secrets, keys or personal data in code, fixtures, logs or history. A test key must be a
+  public test fixture, allowlisted by exact value in `.gitleaks.toml` with the reason.
+- Give a reason for every new dependency.
+- Refactors of consensus code must not change behaviour.
 
 ## Review
 
-- Consensus or bridge-verifier PRs require **two** project
-  reviewers.
-- Everything else requires one reviewer.
-- We will tell you clearly when something is good and merge it. We
-  will also be explicit about why something is rejected.
-
-## CLA
-
-No CLA. By submitting a PR you confirm you have the right to
-license your contribution under MIT.
-
-## Questions
-
-Public discussion: project Discord / X.
-Anything sensitive: per `SECURITY.md`.
+One maintainer reviews and merges today; two-person review is not possible yet
+(`GOVERNANCE.md`). Expect questions about consensus impact, tests and activation.
