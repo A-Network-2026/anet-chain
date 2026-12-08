@@ -1,5 +1,7 @@
 # A Network Validator Deployment Guide
 
+> **Status, December 2026.** Section 0 (follower node) is current. The later sections describe running a block *producer*, which needs the operator's database and signing key; A Network has one producer and validator seats do not sign blocks. Their scripts (`bootstrap-validator.sh`, `recover-node.sh`, `docker-compose.decentralized.yml`) were removed. To run an independent node, follow `docs/NODE_OPERATOR_GUIDE.md` and the install packages in `packaging/`. Multi-validator consensus is a proposal (`docs/CONSENSUS_TRANSITION_PROPOSAL.md`), not live.
+
 ## 0. Run a Follower Node (anyone, including phone via Termux)
 
 A **follower node** is the simplest way to participate: it performs Bitcoin-style

@@ -1,5 +1,7 @@
 # A-Network L1 — Validator Recruitment & Technical Spec
 
+> **Status, December 2026: not live; kept as a historical record.** Blocks are produced by one producer. Validator seats (wallets with 1,000 sessions) receive fee shares but do not sign or vote on blocks. Multi-validator consensus is a proposal that has not been built or tested (`docs/CONSENSUS_TRANSITION_PROPOSAL.md`). To help today, run a verifying node: `docs/NODE_OPERATOR_GUIDE.md`.
+
 **Status:** Open call for independent validator operators.
 **Tracker milestone:** #8 (L1 multi-validator set, 3+ independent operators).
 **Prepared:** May 28, 2026.

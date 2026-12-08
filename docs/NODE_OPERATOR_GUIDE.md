@@ -45,7 +45,7 @@ All platforms also need [Rust via rustup](https://rustup.rs). The repository pin
 
 The CI workflow builds and tests every platform. The release notes state which platforms were verified for each release.
 
-Allow about 200 MB of disk for mainnet (145 MB at block 39,600) plus growth. A follower needs no database.
+Allow about 200 MB of disk for mainnet (146–162 MB at chain position 45,980 in December 2026, growing about 0.7 MB a day) plus room for growth. A follower needs no database.
 
 ## 4. Build
 
@@ -56,6 +56,8 @@ cargo build --release --locked
 ```
 
 The binary is `target/release/anet-private-mainnet` (`.exe` on Windows). The CI workflow (`.github/workflows/node-ci.yml`) also publishes per-platform binaries as workflow artifacts.
+
+Release binaries: each version tag publishes `anet-core-<tag>-linux-x86_64.tar.gz`, `-macos-arm64` and `-windows-x86_64`, built and tested by CI, with a `SHA256SUMS` file. Check a download before using it: `shasum -a 256 -c SHA256SUMS` (macOS, Linux) or `Get-FileHash <file> -Algorithm SHA256` (Windows). The binaries are not code-signed yet, so macOS may ask you to allow the file the first time.
 
 ## 5. Run
 
@@ -85,7 +87,20 @@ One-shot audit without keeping a store:
   --expect-chain-id anet-private-mainnet-1 --verify-once
 ```
 
-The first sync of mainnet takes about 4–5 minutes. Restarts re-verify the local store in a few seconds and then fetch only new blocks.
+The first sync of mainnet takes about two minutes on a home connection (December 2026: 118 s on a MacBook, 138 s on a Windows desktop, 36 s from another node on the same network). Restarts re-verify the local store in a few seconds and then fetch only new blocks.
+
+### Run as a service
+
+`packaging/` installs the node so it starts by itself, restarts after a crash, runs at background priority, keeps its RPC on `127.0.0.1:9090`, and runs a health check every 10 minutes (local tip against `explorer.a-network.net`, memory, CPU, store size, free disk; node logs rotate at 50 MB). Point each installer at the binary you built or downloaded.
+
+| Platform | Install | Runs as | Logs and health |
+|---|---|---|---|
+| macOS | `packaging/macos/install.sh BINARY` | LaunchAgents `net.a-network.node` and `net.a-network.node-health` for the signed-in user | `~/anet-node/logs/node.log`, `health.log` |
+| Linux, or WSL2 with systemd | `sudo packaging/linux/install.sh BINARY` | `anet-node.service` as the unprivileged user `anet-node`, plus `anet-node-health.timer` | `journalctl -u anet-node`, `journalctl -u anet-node-health` |
+| Windows 10/11 | Elevated PowerShell: `powershell -ExecutionPolicy Bypass -File packaging\windows\install-anet-node.ps1 -Binary anet-private-mainnet.exe [-NodeHome E:\anet\node]` | Scheduled task `ANET Node` at startup as `LOCAL SERVICE` (restarts 30 s after any exit), plus `ANET Node Health` | `%ProgramData%\ANET\node\logs` |
+| Docker | `docker compose -f packaging/docker/compose.follower.yml up -d --build` | Container `anet-node` as user `anet`, restarted unless stopped | `docker compose logs`, container health check |
+
+Each platform has an uninstall script next to its installer; uninstalling keeps the verified store. A laptop node pauses while the computer sleeps and catches up when it wakes, so it is not a 24/7 node unless the computer stays awake and online.
 
 ## 6. Peers
 
@@ -141,3 +156,8 @@ To let other computers sync from you, bind the RPC to a reachable address (for e
 ## 11. Local multi-node test
 
 `scripts/devnet/multinode-test.sh` starts a producer on a temporary PostgreSQL, three followers (one following the producer, one following that follower, one following both), runs signed operations through the TypeScript SDK, and tests restart, failover, a tampered block, a self-consistent chain that mints ANET, and rebuilding a producer from a downloaded history with `--restore-from`. It needs PostgreSQL server binaries (`PG_BIN=...`), Node.js ≥ 22.18 and Python 3.
+
+Two more devnet tests use the same setup:
+
+- `scripts/devnet/unlock-boundary-test.sh`: the Genesis Unlock at 998, 999, 1,000 and 1,001 sessions, banned and deleted accounts, a flagged session, a wallet crossing 1,000 while a follower is offline, idle syncs, a database outage and a producer restart; every wallet is credited exactly once and a follower verifies every credit.
+- `scripts/devnet/exchange-sim-test.sh`: the exchange simulator from `docs/EXCHANGE_INTEGRATION_KIT.md`. With `WINDOWS_SSH_HOST=<host>`, a second computer also verifies the resulting chain.

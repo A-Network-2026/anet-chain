@@ -1,0 +1,43 @@
+# ANET verifying node (follower) in Docker: re-verifies every block from
+# genesis and serves a read-only RPC on 127.0.0.1:9090. No database, no keys.
+#
+#   docker compose -f packaging/docker/compose.follower.yml up -d --build
+#   curl -s http://127.0.0.1:9090/node/status
+services:
+  anet-node:
+    build:
+      context: ../..
+      dockerfile: Dockerfile
+    user: anet
+    command:
+      - anet-private-mainnet
+      - --follow-peer
+      - https://explorer.a-network.net,https://anet-private-mainnet.onrender.com
+      - --expect-chain-id
+      - anet-private-mainnet-1
+      - --follower-store
+      - /app/data/store
+      - --rpc-bind
+      - 0.0.0.0:9090
+    environment:
+      RUST_LOG: info
+    ports:
+      - "127.0.0.1:9090:9090"
+    volumes:
+      - anet_node_store:/app/data
+    restart: unless-stopped
+    stop_grace_period: 30s
+    healthcheck:
+      test: ["CMD", "bash", "-c", "exec 3<>/dev/tcp/127.0.0.1/9090 && printf 'GET /health HTTP/1.0\\r\\n\\r\\n' >&3 && head -1 <&3 | grep -q ' 200 '"]
+      interval: 60s
+      timeout: 10s
+      retries: 3
+      start_period: 10m
+    logging:
+      driver: json-file
+      options:
+        max-size: 10m
+        max-file: "3"
+
+volumes:
+  anet_node_store:

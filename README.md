@@ -44,7 +44,10 @@ cargo run --release -- --verify-peer https://explorer.a-network.net \
 
 Documentation:
 
-- `docs/NODE_OPERATOR_GUIDE.md` — run a follower node on macOS, Linux or Windows
+- `docs/NODE_OPERATOR_GUIDE.md` — run a follower node on macOS, Linux or Windows, by hand or as a service (`packaging/`)
+- `docs/EXCHANGE_INTEGRATION_KIT.md` — native ANET for exchanges: formats, signing, deposits, withdrawals, finality, current blockers; Python reference in `sdk/python`
+- `docs/aips/aip-2.md` — draft: vesting follows the coins, unlocked ANET moves freely
+- `docs/CONSENSUS_TRANSITION_PROPOSAL.md` — proposal and security analysis for multi-validator consensus (not implemented)
 - `docs/ANRC20_SPEC.md` — the ANRC-20 native token standard
 - `docs/ANT_DOMAINS_SPEC.md` — `.ant` names: registry, resolution and domain marketplace
 - `docs/AMENDMENT_v4.9_NETWORK_FEE_AND_NFT_IDENTITY.md` — fixed 25,000 ANTS network fee and native NFT Identity records (0.4.0)
