@@ -21,7 +21,16 @@ foreach ($dir in "store", "logs") { icacls (Join-Path $NodeHome $dir) /grant "*S
 
 Stop-ScheduledTask -TaskName "ANET Node" -ErrorAction SilentlyContinue
 Get-Process anet-node -ErrorAction SilentlyContinue | Stop-Process -Force
-Copy-Item $Binary "$NodeHome\bin\anet-node.exe" -Force
+# Stopping is asynchronous: wait for the old process to release the binary before replacing it.
+Get-Process anet-node -ErrorAction SilentlyContinue | Wait-Process -Timeout 30 -ErrorAction SilentlyContinue
+$copied = $false
+for ($i = 0; $i -lt 15 -and -not $copied; $i++) {
+    try { Copy-Item $Binary "$NodeHome\bin\anet-node.exe" -Force; $copied = $true } catch { Start-Sleep 1 }
+}
+if (-not $copied) {
+    Start-ScheduledTask -TaskName "ANET Node" -ErrorAction SilentlyContinue
+    throw "Could not replace anet-node.exe; the node was restarted on the previous binary."
+}
 Copy-Item (Join-Path $PSScriptRoot "node-health.ps1") "$NodeHome\bin\node-health.ps1" -Force
 & "$NodeHome\bin\anet-node.exe" --version
 
