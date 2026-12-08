@@ -103,6 +103,12 @@ pg_start || exit 2
 sleep 2
 PSQL="psql -q -h 127.0.0.1 -p $PGPORT -U anet"
 $PSQL -d postgres -c "CREATE DATABASE anet_devnet" && $PSQL -d anet_devnet -f "$ROOT/scripts/devnet/schema.sql" || exit 2
+# Columns and table the dashboard metrics behind /stats/investor read (activation does not use them).
+$PSQL -d anet_devnet -c "ALTER TABLE users ADD COLUMN email_verified BOOLEAN, ADD COLUMN last_seen_at TIMESTAMPTZ,
+    ADD COLUMN is_mining BOOLEAN, ADD COLUMN session_end_time TIMESTAMPTZ, ADD COLUMN last_mining_start TIMESTAMPTZ,
+    ADD COLUMN claimed_anet NUMERIC, ADD COLUMN country TEXT;
+  CREATE TABLE network_stats (total_mined_ants BIGINT, total_anet_distributed NUMERIC, is_mining_active BOOLEAN);
+  INSERT INTO network_stats VALUES (0, 0, TRUE)" || exit 2
 
 # The producer starts from an empty ledger so every credit is sealed on-chain.
 export ANET_CHAIN_ID="$CHAIN" PGSSLMODE=disable ANET_EPOCH_SECONDS=2 ANET_WEB2_SYNC_SECONDS=3 \
@@ -170,6 +176,9 @@ report="$(curl -sf "$F1/node/status" | json "(d['ledger']['native_supply_ants'],
   || fail "follower ledger report $report, expected ($total, $total, 0)"
 [ "$(receipts "$F1")" = "$(receipts "$PRODUCER")" ] && pass "the follower holds the same $(receipts "$F1") activation receipts" \
   || fail "receipts differ: follower $(receipts "$F1"), producer $(receipts "$PRODUCER")"
+investor="$(curl -sf -H 'Accept: application/json' "$PRODUCER/stats/investor" | json "d['native_supply_ants']")"
+[ "$investor" = "$total" ] && pass "the producer's /stats/investor native_supply_ants matches the follower ($investor)" \
+  || fail "/stats/investor native_supply_ants is '$investor', the follower verified $total"
 
 [ "$FAILED" = 0 ] && echo "UNLOCK BOUNDARY TEST: ALL PASSED" || echo "UNLOCK BOUNDARY TEST: $FAILED FAILED"
 exit "$FAILED"

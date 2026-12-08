@@ -195,8 +195,16 @@ struct ReadinessResponse {
 #[derive(Debug, Serialize)]
 struct InvestorMetricsResponse {
     chain_id: String,
+    /// Sum of wallet balances. Kept under its historical name; it is not
+    /// Genesis Unlock activation (followers report that as
+    /// `activation_credited_ants`).
     activated_supply_ants: u64,
     activated_supply_anet: String,
+    /// The same sum of wallet balances, under an accurate name.
+    wallet_balances_ants: u64,
+    /// All native ANET: wallets, DEX pool reserves and the ANET backing WANET,
+    /// computed like the followers' `native_supply_ants`.
+    native_supply_ants: u64,
     latest_block_height: Option<u64>,
     current_epoch_end: String,
     seconds_until_epoch_end: i64,
@@ -1224,7 +1232,10 @@ fn is_public_rpc_endpoint(endpoint: &str) -> bool {
 }
 
 fn default_seed_nodes() -> Vec<String> {
-    vec!["https://node1.a-network.net".to_owned()]
+    vec![
+        "https://explorer.a-network.net".to_owned(),
+        "https://anet-private-mainnet.onrender.com".to_owned(),
+    ]
 }
 
 fn default_public_rpc_endpoints() -> Vec<String> {
@@ -5865,6 +5876,7 @@ async fn get_investor_metrics(
     }
 
     let summary = load_network_summary_cached(&context).await;
+    let native_supply_ants = context.state.read().await.native_supply_ants();
 
     let metrics = load_dashboard_metrics_fast().await?;
 
@@ -5874,6 +5886,8 @@ async fn get_investor_metrics(
             chain_id: summary.chain_id,
             activated_supply_ants: summary.total_ants,
             activated_supply_anet: summary.total_anet,
+            wallet_balances_ants: summary.total_ants,
+            native_supply_ants,
             latest_block_height: summary.latest_block_height,
             current_epoch_end: summary.current_epoch_end.to_rfc3339(),
             seconds_until_epoch_end: summary.seconds_until_epoch_end,

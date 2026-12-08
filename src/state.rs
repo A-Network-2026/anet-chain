@@ -1393,6 +1393,26 @@ impl NodeState {
         })
     }
 
+    /// All native ANET: wallet balances, DEX pool reserves and the ANET backing
+    /// WANET, the same total followers report as `native_supply_ants`.
+    pub fn native_supply_ants(&self) -> u64 {
+        let wallets: u128 = self
+            .accounts
+            .values()
+            .map(|account| u128::from(account.ants_balance))
+            .sum();
+        let pools: u128 = self
+            .dex_pools
+            .values()
+            .map(|pool| pool.anet_reserve_ants)
+            .sum();
+        let wanet = self
+            .token_registry
+            .get(WANET_SYMBOL)
+            .map_or(0, |token| u128::from(token.total_supply));
+        u64::try_from(wallets + pools + wanet).unwrap_or(u64::MAX)
+    }
+
     pub fn network_summary(&self) -> NetworkSummary {
         let now = Utc::now();
         let (current_epoch_start, current_epoch_end) =
