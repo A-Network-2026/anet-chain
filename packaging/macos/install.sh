@@ -73,7 +73,13 @@ EOF
 
 for label in net.a-network.node net.a-network.node-health; do
   launchctl bootout "$DOMAIN/$label" 2>/dev/null || true
-  launchctl bootstrap "$DOMAIN" "$AGENTS/$label.plist"
+  # bootout returns before launchd has removed the job; bootstrapping too early fails with error 5.
+  for _ in $(seq 1 20); do launchctl print "$DOMAIN/$label" >/dev/null 2>&1 || break; sleep 0.5; done
+  for attempt in 1 2 3; do
+    launchctl bootstrap "$DOMAIN" "$AGENTS/$label.plist" && break
+    [ "$attempt" = 3 ] && { echo "could not load $label"; exit 1; }
+    sleep 2
+  done
 done
 
 echo "Installed. Status: curl -s http://$RPC_BIND/health ; logs: $NODE_HOME/logs"
