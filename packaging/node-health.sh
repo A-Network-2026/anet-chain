@@ -17,11 +17,13 @@ local_count=$(curl -fsS -m 10 "$RPC/sync/head" 2>/dev/null | num block_count)
 peer_count=$(curl -fsS -m 20 "$PEER/sync/head" 2>/dev/null | num block_count)
 peers_in_sync=$(curl -fsS -m 10 "$RPC/node/status" 2>/dev/null | grep -o '"in_sync"' | wc -l | tr -d ' ')
 
-pid=$(pgrep -f -- "--follower-store" | head -1)
-rss_mb=-; cpu=-
+pid=$(pgrep -f -- "--follower-store $NODE_HOME/store" | head -1)
+rss_mb=-; cpu_s=-
 if [ -n "$pid" ]; then
-  read -r rss_kb cpu < <(ps -o rss=,%cpu= -p "$pid")
-  rss_mb=$((rss_kb / 1024))
+  rss_mb=$(( $(ps -o rss= -p "$pid") / 1024 ))
+  # Total CPU seconds used since start ([DD-][HH:]MM:SS[.ss]); ps %cpu is a decaying average on macOS.
+  cpu_s=$(ps -o time= -p "$pid" | awk '{n = split($1, a, ":"); s = a[n] + (n > 1 ? a[n-1] * 60 : 0);
+    if (n > 2) { m = split(a[n-2], h, "-"); s += (m > 1 ? h[1] * 86400 + h[2] * 3600 : h[1] * 3600) } printf "%d", s}')
 fi
 store_mb=$(du -sk "$NODE_HOME/store" 2>/dev/null | awk '{print int($1/1024)}')
 disk_free_gb=$(df -k "$NODE_HOME" | awk 'NR==2 {print int($4/1048576)}')
@@ -38,7 +40,7 @@ else
 fi
 [ "${disk_free_gb:-0}" -lt 2 ] && status="$status,LOW_DISK"
 
-echo "$(date -u +%Y-%m-%dT%H:%M:%SZ) status=$status health=$http_code local=${local_count:--} peer=${peer_count:--} lag=$lag peers_in_sync=$peers_in_sync rss_mb=$rss_mb cpu=$cpu store_mb=${store_mb:--} disk_free_gb=$disk_free_gb"
+echo "$(date -u +%Y-%m-%dT%H:%M:%SZ) status=$status health=$http_code local=${local_count:--} peer=${peer_count:--} lag=$lag peers_in_sync=$peers_in_sync rss_mb=$rss_mb cpu_s=$cpu_s store_mb=${store_mb:--} disk_free_gb=$disk_free_gb"
 
 for log in "$NODE_HOME"/logs/*.log; do
   [ -f "$log" ] || continue
