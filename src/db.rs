@@ -109,7 +109,8 @@ pub struct ExplorerCommunitySnapshot {
     pub group_usage: Vec<ColonyGroupUsageRow>,
 }
 
-static SHARED_DB_CLIENT: OnceCell<Arc<Client>> = OnceCell::const_new();
+static SHARED_DB_CLIENT: tokio::sync::Mutex<Option<Arc<Client>>> =
+    tokio::sync::Mutex::const_new(None);
 static LEDGER_CAPABILITIES_CACHE: OnceCell<LedgerCapabilities> = OnceCell::const_new();
 static EXPLORER_SCHEMA_CACHE: OnceCell<ExplorerSchemaCapabilities> = OnceCell::const_new();
 
@@ -136,12 +137,16 @@ struct ExplorerSchemaCapabilities {
 
 const LAST_HASH_META_KEY: &str = "LAST_HASH";
 
+/// The shared chain-database client. Once its connection has closed (a
+/// PostgreSQL restart or failover) it is replaced by a new connection.
 pub async fn connect() -> Result<Arc<Client>> {
-    let client = SHARED_DB_CLIENT
-        .get_or_try_init(|| async { connect_fresh().await.map(Arc::new) })
-        .await?;
-
-    Ok(Arc::clone(client))
+    let mut shared = SHARED_DB_CLIENT.lock().await;
+    if let Some(client) = shared.as_ref().filter(|client| !client.is_closed()) {
+        return Ok(Arc::clone(client));
+    }
+    let client = Arc::new(connect_fresh().await?);
+    *shared = Some(Arc::clone(&client));
+    Ok(client)
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

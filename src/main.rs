@@ -273,6 +273,7 @@ async fn main() -> Result<()> {
         }
 
         let shared_state = Arc::new(RwLock::new(node_state));
+        tokio::spawn(state::keep_chain_db_connected(shared_state.clone()));
         if consensus_enabled() {
             let consensus_state = shared_state.clone();
             tokio::spawn(async move {

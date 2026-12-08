@@ -54,6 +54,37 @@ pub const MIGRATION_SWEEP_MEMO_PREFIX: &str = "migration:resweep:";
 
 pub type SharedState = Arc<RwLock<NodeState>>;
 
+/// A PostgreSQL restart or failover closes the shared chain-database
+/// connection for good. Every few seconds, replace a closed client (connecting
+/// outside the state lock) so block production and the RPC handlers recover
+/// without a process restart.
+pub async fn keep_chain_db_connected(state: SharedState) {
+    let mut failing = false;
+    loop {
+        tokio::time::sleep(std::time::Duration::from_secs(3)).await;
+        if !state.read().await.chain_db.is_closed() {
+            continue;
+        }
+        match tokio::time::timeout(std::time::Duration::from_secs(10), db::connect()).await {
+            Ok(Ok(client)) => {
+                state.write().await.chain_db = client;
+                failing = false;
+                tracing::info!("chain database connection restored");
+            }
+            outcome => {
+                if !failing {
+                    let error = match outcome {
+                        Ok(Err(error)) => format!("{error:#}"),
+                        _ => "connect timed out".to_owned(),
+                    };
+                    tracing::warn!(%error, "chain database connection lost; reconnecting");
+                }
+                failing = true;
+            }
+        }
+    }
+}
+
 /// Derive the active validator set from on-chain account state alone.
 ///
 /// Bitcoin-aligned (deterministic, no governance, no off-chain registry):
