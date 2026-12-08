@@ -41,7 +41,7 @@ Before the checkpoint, native ANET that did not come from mining activation is a
 | Linux (x86_64/arm64) | `build-essential`, `pkg-config`, `libssl-dev` |
 | Windows 10/11 | Visual Studio Build Tools (C++ workload) |
 
-All platforms also need [Rust via rustup](https://rustup.rs). The repository pins Rust 1.88.0 in `rust-toolchain.toml`, and rustup installs it automatically.
+All platforms also need [Rust via rustup](https://rustup.rs). The repository pins Rust 1.88.0 in `rust-toolchain.toml`, and rustup installs it automatically. Android phones run the release binary in Termux instead (section 5).
 
 The CI workflow builds and tests every platform. The release notes state which platforms were verified for each release.
 
@@ -57,7 +57,7 @@ cargo build --release --locked
 
 The binary is `target/release/anet-private-mainnet` (`.exe` on Windows). The CI workflow (`.github/workflows/node-ci.yml`) also publishes per-platform binaries as workflow artifacts.
 
-Release binaries: each version tag publishes `anet-core-<tag>-linux-x86_64.tar.gz`, `-macos-arm64` and `-windows-x86_64`, built and tested by CI, with a `SHA256SUMS` file. Check a download before using it: `shasum -a 256 -c SHA256SUMS` (macOS, Linux) or `Get-FileHash <file> -Algorithm SHA256` (Windows). The binaries are not code-signed yet, so macOS may ask you to allow the file the first time.
+Release binaries: each version tag publishes `anet-core-<tag>-linux-x86_64.tar.gz`, `-macos-arm64`, `-windows-x86_64` and (from 0.6.8) `-android-aarch64`, built by CI, with a `SHA256SUMS` file. CI runs the test suite on Linux, macOS and Windows; the Android binary is built with the Android NDK and was tested in Termux on Android 14. Check a download before using it: `shasum -a 256 -c SHA256SUMS` (macOS, Linux) or `Get-FileHash <file> -Algorithm SHA256` (Windows). The binaries are not code-signed yet, so macOS may ask you to allow the file the first time.
 
 ## 5. Run
 
@@ -99,8 +99,33 @@ The first sync of mainnet takes about two minutes on a home connection (December
 | Linux, or WSL2 with systemd | `sudo packaging/linux/install.sh BINARY` | `anet-node.service` as the unprivileged user `anet-node`, plus `anet-node-health.timer` | `journalctl -u anet-node`, `journalctl -u anet-node-health` |
 | Windows 10/11 | Elevated PowerShell: `powershell -ExecutionPolicy Bypass -File packaging\windows\install-anet-node.ps1 -Binary anet-private-mainnet.exe [-NodeHome E:\anet\node]` | Scheduled task `ANET Node` at startup as `LOCAL SERVICE` (restarts 30 s after any exit), plus `ANET Node Health` | `%ProgramData%\ANET\node\logs` |
 | Docker | `docker compose -f packaging/docker/compose.follower.yml up -d --build` | Container `anet-node` as user `anet`, restarted unless stopped | `docker compose logs`, container health check |
+| Android phone (Termux) | See below: one command installs the release binary | Background process started by `anet-node-start` (and at boot with Termux:Boot) | `~/anet-node/logs/node.log`, `anet-node-status` |
 
 Each platform has an uninstall script next to its installer; uninstalling keeps the verified store. A laptop node pauses while the computer sleeps and catches up when it wakes, so it is not a 24/7 node unless the computer stays awake and online.
+
+### Android phone (Termux)
+
+A phone can keep its own verified copy of A Network. It runs the same node as a computer, with no root, no account and no keys.
+
+1. Install **Termux** from [F-Droid](https://f-droid.org/packages/com.termux/) or [GitHub](https://github.com/termux/termux-app/releases) (the `arm64-v8a` APK).
+2. In Termux:
+
+   ```bash
+   pkg update -y
+   curl -fsSLO https://raw.githubusercontent.com/A-Network-2026/anet-chain/main/packaging/termux/install.sh
+   bash install.sh
+   ```
+
+   The installer downloads the latest `android-aarch64` release, checks it against `SHA256SUMS`, starts the node, and adds three commands: `anet-node-status`, `anet-node-stop` and `anet-node-start`.
+3. Run `anet-node-status`. `status=OK … lag=0` means the phone holds the same verified chain as the network.
+
+**Offline.** The node keeps its verified copy and keeps answering on `127.0.0.1:9090`; `anet-node-status` shows `PEER_UNREACHABLE`. When the phone is back online, the node downloads only the blocks it missed, checks each one, and is in sync again within one check (every 5 minutes on phones). Nothing needs to be done.
+
+**Battery, storage and data.** About 170 MB of storage and 160 MB of memory. The first sync downloads about 100 MB and takes 2–3 minutes; after that, a few MB a day. Android may pause Termux while the screen is off; the node catches up when it runs again. To keep it running with the screen off, run `termux-wake-lock` (uses more battery; best while charging). To start it when the phone boots, install the Termux:Boot app and open it once; the installer already added `~/.termux/boot/anet-node`.
+
+**Other phones.** The release binary is for 64-bit ARM (`uname -m` prints `aarch64`), which covers almost every phone sold since 2017. On other phones the installer stops; building from source in Termux (`pkg install rust git pkg-config openssl`, then `cargo build --release`) may work but is untested and slow.
+
+**Mining.** A node does not mine, and running one earns nothing: it checks the chain and keeps a copy. Mining stays in the A Network app. A session needs a connection only to start; it then runs for 6 hours on the network and is credited even if the phone goes offline. Mining with no connection at all is not possible: an offline phone cannot prove that 6 hours passed (its clock can be changed and phones can be emulated), so every offline claim would have to be taken on trust, and anyone could create ANET.
 
 ## 6. Peers
 

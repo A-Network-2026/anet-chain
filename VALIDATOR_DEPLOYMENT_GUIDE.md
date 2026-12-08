@@ -33,9 +33,9 @@ The poll interval is `ANET_VERIFY_INTERVAL_SECONDS` (default 60). The store path
 may also be set with `ANET_FOLLOWER_STORE`. The follower resumes from its
 persisted tip on restart, so it never re-downloads history it already verified.
 
-**On a phone (Termux):** install a Rust toolchain in Termux, build the binary
-(`cargo build --release`), and run the same `--follow-peer` command. The verified
-chain is stored on the device. (Block production / peer-to-peer gossip is a later
+**On a phone (Termux):** follow "Android phone (Termux)" in `docs/NODE_OPERATOR_GUIDE.md`:
+one command installs the release binary, checks its SHA-256 and starts the node. The
+verified chain is stored on the device and catches up by itself after the phone was offline. (Block production / peer-to-peer gossip is a later
 phase; this follower is the read-only replication + verification foundation.)
 
 > Eligibility note: anyone may run a *follower* to replicate and verify the
