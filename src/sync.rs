@@ -277,6 +277,7 @@ pub async fn verify_against_peer(
                 previous_epoch_end,
                 &head.chain_id,
             )?;
+            ledger.check_block_time(block, chrono::Utc::now().timestamp_millis())?;
             ledger.apply(next_position, block)?;
             transactions_verified =
                 transactions_verified.saturating_add(tally.transactions_verified);

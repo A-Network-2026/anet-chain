@@ -21,6 +21,7 @@ mod state;
 mod sync;
 mod token;
 mod transaction;
+mod vesting;
 
 use std::{net::SocketAddr, path::Path, path::PathBuf, sync::Arc};
 

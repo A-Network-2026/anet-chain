@@ -7368,6 +7368,8 @@ async fn explorer_api(AxumState(context): AxumState<RpcContext>) -> Html<String>
                 vesting_anchor_ms: None,
                 swap_vested_bps: 0,
                 swap_locked_ants: 0,
+                locked_ants: None,
+                unlocked_ants: None,
             })
         })
         .unwrap_or_else(|| {

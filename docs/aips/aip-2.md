@@ -3,7 +3,7 @@
 | Field | Value |
 |---|---|
 | Kind | Consensus (vesting enforcement) and producer admission rules |
-| Status | Draft for owner and community review, 2026-12-08. Not implemented, not active |
+| Status | Draft for owner and community review, 2026-12-08. Implemented behind an unpublished activation height (§8); not active |
 | Activation | A block height set by the implementing release, after approval and a sealed whitepaper amendment; before bridge export is enabled and before any native exchange integration |
 | Changes to supply, issuance or the vesting schedule | None |
 
@@ -122,3 +122,54 @@ followers.
    is the same either way; it only changes which party holds which installments.
 2. Should the activation height be before the first Genesis Unlock, or before bridge export,
    whichever comes first? Bridge export is the latest safe point.
+
+## 8. Implementation status
+
+Implemented in the node (unreleased) behind an activation height. No height is published, so AIP-2
+is inactive on `anet-private-mainnet-1` and mainnet behaviour is unchanged. A devnet enables it with
+`ANET_TEST_AIP2_HEIGHT` and may shorten the vesting month with `ANET_TEST_VESTING_MONTH_MS`; the day
+used for rounding then shrinks with it (a thirtieth of the month). Both are ignored on mainnet and on
+any chain with a published amendment height. Code: `src/vesting.rs` (installments and block rules),
+`src/state.rs` (producer), `src/ledger.rs` (followers); test: `scripts/devnet/aip2-test.sh`.
+
+Decisions for review:
+
+1. **Order within a block.** The block's other operations come first, as the producer applies them,
+   then its transfers in block order, then the fee distribution; *t* is the block's `epoch_end`. From
+   the activation height a node refuses a block from a peer that is dated more than two hours ahead
+   of its own clock (Bitcoin's rule), so a producer cannot unlock coins early by dating blocks in the
+   future; the node accepts the block once its clock catches up, and does not re-check blocks it
+   already stored. Nodes need a correct clock (automatic network time).
+2. **Other debits** (bridge, DEX, `.ant` and Creator NFT payments, bids) are verified by followers per
+   account per block: the balance left before the transfers must cover the locked coins, except up to
+   the network fees the account paid in that block. So followers verify `.ant` and Creator NFT
+   payments too, by their effect on the account rather than operation by operation. The producer is
+   stricter: each debit must fit the unlocked balance left after its fee and the queued transfers.
+3. **Transfers.** The fee, then the amount, come from unlocked coins first. The locked part keeps its
+   unlock times and needs a recipient whose last sealed session count reaches 1,000 before the block.
+   Locked coins that pay a fee leave the earliest installments and reach the validators unlocked.
+4. **Rounding.** Day rounding and the ⌊*C*/4⌋ split mean that for coins that never move the lock ends
+   at most one day later, and holds at most 3 ANTS more per credit, than today's
+   `unvested_activated_ants`; never earlier. The §4 invariant is tested in that form (transfers
+   conserve locked coins; only time, fees and clawbacks reduce them) in unit tests, not on every
+   block in production.
+5. **Migration** keeps only the latest installments up to the balance, as today's lock is capped at
+   the balance. Mined coins without a sealed anchor vest from the last block before the activation
+   height, never earlier than from their real anchor: a legacy wallet that migrated before activation
+   passes its coins, but not its anchor, to its secp wallet. Today such coins stay locked for
+   swap-out until a credit seals an anchor. In mainnet's sealed history one wallet has such coins,
+   1,000 ANTS left by an early integration-test transfer.
+6. **Clawback** removes the clawed-back ANTS from the wallet's locked installments, earliest unlock
+   first, and the rest stay locked: every debit lowers the activated balance a clawback removes, so a
+   wallet that spent received coins first would otherwise keep mined coins without their lock. A
+   **legacy wallet migration** seals a `WalletMigration` event that moves the installments to the secp
+   wallet, which must hold 1,000 sessions after the block.
+7. **Producer.** Admission uses the wall clock, normally earlier than the sealing block's
+   `epoch_end`, and every block is checked with the follower rules before it is sealed: a transfer
+   that can no longer be sealed is dropped with the sender's later transfers. Once active the
+   unlocked check replaces today's swap-out rule; the 1,000-session gates of the DEX and the bridge
+   stay. `/accounts/{address}` adds `locked_ants` and `unlocked_ants` (also on followers); the
+   `swap_*` fields and `/accounts/{address}/unlock-status` still describe today's rules.
+
+Not done: wallets and the explorer do not show the new balances, `exchange-sim-test.sh` still
+describes today's rules (its AIP-2 cases are in `aip2-test.sh`), and no activation height is proposed.

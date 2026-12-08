@@ -155,7 +155,9 @@ follower outage (credits nothing), exactly-once crediting, offline-signed withdr
 idempotent retries, invalid-address and insufficient-balance refusals, a refused withdrawal to a
 fresh wallet with refund, and reconciliation (hot wallet = starting funds − fees paid + validator
 fee income + customer liabilities). With `WINDOWS_SSH_HOST=<host>`, a second computer verifies the
-same chain. Result on 2026-12-08: all 23 checks passed (log in the release evidence).
+same chain. Result on 2026-12-08: all 20 checks passed, 19 of them without the second computer
+(log in the release evidence). The run also prints 3 `FINDING` notes about the current
+1,000-session recipient rule and account-level vesting; these are observations, not checks.
 
 ## 11. Founder dependencies an exchange should know
 

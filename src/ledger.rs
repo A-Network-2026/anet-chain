@@ -18,7 +18,10 @@
 //!   always equals the open auction bids;
 //! * every Creator NFT operation carries a valid, non-replayed signature, is
 //!   sealed at or above its activation height, obeys the identity, ownership,
-//!   listing, price, royalty and buyer-eligibility rules, and pays its fee.
+//!   listing, price, royalty and buyer-eligibility rules, and pays its fee;
+//! * from the AIP-2 height, locked (vesting) coins move only by transfer to a
+//!   wallet with 1,000 sessions, and every other debit except the network fee
+//!   uses only unlocked coins (`vesting`).
 //!
 //! Native ANET is the conserved quantity "account balances + DEX pool ANET
 //! reserves + WANET supply": wrapping moves ANET into WANET 1:1.
@@ -40,6 +43,7 @@ use crate::{
     state::{self, AccountState, SYSTEM_FEE_RESERVE_ADDRESS, WANET_SYMBOL},
     token::Anrc20Token,
     transaction::{verify_signed_action_authorization, SignedActionAuthorization},
+    vesting,
 };
 
 /// Last block of a chain's legacy era. Up to and including this block, native
@@ -89,6 +93,8 @@ pub struct LedgerReport {
     pub creator_nfts: usize,
     pub creator_nft_ops_verified: u64,
     pub creator_nft_activation_height: u64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub aip2_height: Option<u64>,
 }
 
 pub struct LedgerVerifier {
@@ -103,6 +109,7 @@ pub struct LedgerVerifier {
     creator_nfts: CreatorNftRegistry,
     /// Wallets with a sealed Layer 1 settlement in an earlier block.
     settled: HashSet<String>,
+    vesting: vesting::Ledger,
     report: LedgerReport,
 }
 
@@ -118,6 +125,7 @@ impl LedgerVerifier {
         let checkpoint = ISSUANCE_CHECKPOINTS
             .iter()
             .find(|checkpoint| checkpoint.chain_id == chain_id);
+        let vesting = vesting::Ledger::new(chain_id);
         Self {
             chain_id: chain_id.to_owned(),
             checkpoint,
@@ -134,8 +142,10 @@ impl LedgerVerifier {
                 issuance_checkpoint: checkpoint.map(|c| c.position),
                 amendment_height: crate::fee::amendment_height(chain_id),
                 creator_nft_activation_height: creator_nft::activation_height(chain_id),
+                aip2_height: vesting.activation_height(),
                 ..LedgerReport::default()
             },
+            vesting,
         }
     }
 
@@ -152,6 +162,7 @@ impl LedgerVerifier {
             identities: self.identities.clone(),
             creator_nfts: self.creator_nfts.clone(),
             settled: self.settled.clone(),
+            vesting: self.vesting.clone(),
             report: self.report.clone(),
         }
     }
@@ -180,6 +191,19 @@ impl LedgerVerifier {
 
     pub fn account(&self, address: &str) -> Option<&AccountState> {
         self.accounts.get(address)
+    }
+
+    /// AIP-2, once active: the wallet's ANTS still locked at `now_ms`.
+    pub fn locked_ants(&self, address: &str, now_ms: i64) -> Option<u64> {
+        self.vesting
+            .is_active()
+            .then(|| self.vesting.locked(address, now_ms))
+    }
+
+    /// AIP-2: a block from a peer may be dated at most two hours ahead of
+    /// `clock_ms` (`vesting::Ledger::check_block_time`).
+    pub fn check_block_time(&self, block: &Block, clock_ms: i64) -> Result<()> {
+        self.vesting.check_block_time(block, clock_ms)
     }
 
     pub fn tokens(&self) -> &HashMap<String, Anrc20Token> {
@@ -229,8 +253,14 @@ impl LedgerVerifier {
             .checked_add(crate::fee::sealed_total(&block.events)?)
             .ok_or_else(|| anyhow!("network fee total overflowed"))?;
 
+        self.vesting.prepare(block.block_height, &self.accounts);
         state::replay_block_incremental(&mut self.accounts, block)
             .with_context(|| format!("block at position {position} failed ledger replay"))?;
+        self.vesting
+            .finish_block(block, &self.accounts)
+            .with_context(|| {
+                format!("block at position {position} breaks the AIP-2 vesting rules")
+            })?;
         self.check_tokens(position, block)?;
         self.pools = block.dex_pools.clone();
         self.tokens = block.token_registry.clone();
@@ -1489,5 +1519,54 @@ mod tests {
         assert!(token.listing.is_none());
         assert_eq!(producer.view(&id), Some(token), "the follower holds the producer's registry");
         assert_eq!(creator_nft::activation_height(TEST_CHAIN), ACT);
+    }
+
+    #[test]
+    fn followers_reject_locked_coins_sent_to_a_wallet_below_1000_sessions() {
+        use crate::{
+            transaction::sign_transfer_for_test,
+            vesting::{TEST_CHAIN, TEST_HEIGHT},
+        };
+        let (a, c, fresh) = (wallet(KEY_A), wallet(KEY_C), wallet(KEY_B));
+        let credit = 1_000 * LAUNCH_REWARD_ANTS;
+        let mut ledger = LedgerVerifier::new(TEST_CHAIN);
+        let changes = vec![account(&a, credit, 1_000), account(&c, 0, 1_200)];
+        ledger
+            .apply(0, &block(0, credit, vec![activation(&a, 1_000, credit, credit)], changes, HashMap::new()))
+            .unwrap();
+        assert_eq!(ledger.report().aip2_height, Some(TEST_HEIGHT));
+        // The miner's coins are all still vesting at the activation height.
+        let transfer = |to: &str| {
+            let start = Utc.timestamp_opt(1_700_000_000 + TEST_HEIGHT as i64 * 10, 0).unwrap();
+            let pay = sign_transfer_for_test(KEY_A, to, 1_000_000, 1_000, 1, TEST_CHAIN);
+            Block::new(
+                TEST_HEIGHT,
+                start,
+                start + Duration::seconds(2),
+                "linked-by-caller".to_owned(),
+                vec![pay],
+                0,
+                Vec::new(),
+                None,
+                Vec::new(),
+                HashMap::new(),
+                HashMap::new(),
+                HashMap::new(),
+                Vec::new(),
+                Vec::new(),
+                String::new(),
+                String::new(),
+            )
+            .unwrap()
+        };
+        let error = ledger.clone_for_test().apply(1, &transfer(&fresh)).unwrap_err();
+        assert!(
+            format!("{error:#}").contains(&format!("breaks the AIP-2 vesting rules: block {TEST_HEIGHT}: a transfer from {a} moves 1000000 locked ANTS to {fresh}")),
+            "{error:#}"
+        );
+        ledger
+            .apply(1, &transfer(&c))
+            .expect("locked coins may move to a wallet with 1,000 sessions");
+        assert_eq!(ledger.locked_ants(&c, 0), Some(1_000_000), "and keep their lock");
     }
 }

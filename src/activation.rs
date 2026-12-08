@@ -187,7 +187,7 @@ pub fn lifetime_emission_ants() -> u64 {
 // not mined) are never vested; only the mined `total_activated_ants` are.
 
 /// Milliseconds in one 30-day month (the schedule's fixed unit).
-const VESTING_MONTH_MS: i64 = 30 * 24 * 60 * 60 * 1000;
+pub const VESTING_MONTH_MS: i64 = 30 * 24 * 60 * 60 * 1000;
 
 /// Cliff before the first tranche unlocks: 6 months from first activation.
 pub const VESTING_CLIFF_MS: i64 = 6 * VESTING_MONTH_MS;

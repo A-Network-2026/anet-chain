@@ -519,9 +519,15 @@ async fn sync_from(
         }
         let mut verified = Vec::with_capacity(blocks.len());
         let mut failure = None;
+        let clock_ms = Utc::now().timestamp_millis();
         for (offset, block) in blocks.into_iter().enumerate() {
             let position = next + offset as u64;
-            match follower.verify_and_apply(position, &block, &chain_id) {
+            let checked = follower
+                .ledger
+                .as_ref()
+                .map_or(Ok(()), |ledger| ledger.check_block_time(&block, clock_ms))
+                .and_then(|()| follower.verify_and_apply(position, &block, &chain_id));
+            match checked {
                 Ok(()) => {
                     follower.tip = Some(block.clone());
                     verified.push(block);
@@ -663,12 +669,22 @@ async fn rpc_status(State(shared): State<Shared>) -> Json<NodeStatus> {
 
 async fn rpc_account(State(shared): State<Shared>, UrlPath(address): UrlPath<String>) -> Response {
     let follower = shared.read().await;
-    match follower
-        .ledger
-        .as_ref()
-        .and_then(|ledger| ledger.account(&address.trim().to_uppercase()))
-    {
-        Some(account) => Json(account.clone()).into_response(),
+    let address = address.trim().to_uppercase();
+    let Some(ledger) = follower.ledger.as_ref() else {
+        return (StatusCode::NOT_FOUND, "account not found").into_response();
+    };
+    match ledger.account(&address) {
+        Some(account) => match ledger.locked_ants(&address, Utc::now().timestamp_millis()) {
+            // AIP-2, once active: the locked and unlocked balances too.
+            Some(locked) => {
+                let locked = locked.min(account.ants_balance);
+                let mut view = serde_json::json!(account);
+                view["locked_ants"] = locked.into();
+                view["unlocked_ants"] = (account.ants_balance - locked).into();
+                Json(view).into_response()
+            }
+            None => Json(account.clone()).into_response(),
+        },
         None => (StatusCode::NOT_FOUND, "account not found").into_response(),
     }
 }

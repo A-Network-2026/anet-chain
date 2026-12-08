@@ -29,6 +29,7 @@ use crate::{
         canonical_json_string, verify_tpow_proof_crypto, SignedActionAuthorization,
         TPoWProofSubmission, Transaction,
     },
+    vesting,
 };
 
 pub const SYSTEM_FEE_RESERVE_ADDRESS: &str = "__tpow_fee_reserve__";
@@ -239,6 +240,13 @@ pub struct AccountView {
     /// ANTS in this wallet that cannot leave via bridge burn / DEX wrap /
     /// ANET-out swaps yet. P2P transfers are unaffected.
     pub swap_locked_ants: u64,
+    /// AIP-2, once active: ANTS still vesting. They move only by transfer to
+    /// a wallet with 1,000 sessions, keeping their unlock times.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub locked_ants: Option<u64>,
+    /// AIP-2, once active: ANTS that go to any address and pay for anything.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub unlocked_ants: Option<u64>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -452,6 +460,11 @@ pub struct NodeState {
     /// Network fee debited for the action currently executing (payer, ANTS).
     /// The swap-out vesting check adds it back: fees stay inside L1.
     fee_in_flight: Option<(String, u64)>,
+    /// AIP-2 installments as of the last sealed block (`vesting::Ledger`).
+    vesting: vesting::Ledger,
+    /// `vesting` prepared for the next block, with the pending credits,
+    /// clawbacks and wallet migrations applied: what admission checks against.
+    vesting_pending: vesting::Ledger,
 }
 
 /// One sealed or pending operation on a `.ant` name.
@@ -552,7 +565,15 @@ impl NodeState {
             .await?;
         let blocks = db::load_chain_blocks(chain_db.as_ref()).await?;
         validate_block_sequence(&blocks, &genesis.chain_id)?;
-        replay_blocks(&mut accounts, &blocks)?;
+        let mut vesting = vesting::Ledger::new(&genesis.chain_id);
+        replay_blocks(&mut accounts, &blocks, &mut vesting)?;
+        let mut vesting_pending = vesting.clone();
+        vesting_pending.prepare(
+            blocks
+                .last()
+                .map_or(0, |block| block.block_height.saturating_add(1)),
+            &accounts,
+        );
         // Replay can restore newer session snapshots, so validator selection
         // must run after replay rather than against the genesis-only accounts.
         let eligible_miners = compute_validators_from_accounts(&accounts);
@@ -649,6 +670,8 @@ impl NodeState {
             nft_identity_rejections: HashMap::new(),
             creator_nfts,
             fee_in_flight: None,
+            vesting,
+            vesting_pending,
         })
     }
 
@@ -1257,6 +1280,10 @@ impl NodeState {
         // block hash). Done before the metadata-changed bookkeeping below so a
         // block is produced whenever any receipt was emitted.
         if !session_events.is_empty() {
+            let now_ms = Utc::now().timestamp_millis();
+            for event in &session_events {
+                self.vesting_pending.apply_event(event, now_ms);
+            }
             self.pending_events.append(&mut session_events);
             metadata_changed = true;
         }
@@ -1377,6 +1404,11 @@ impl NodeState {
                 Some(anchor) => crate::activation::vested_fraction_bps(anchor, now_ms),
                 None => 0,
             };
+            let locked = self.vesting_pending.is_active().then(|| {
+                self.vesting_pending
+                    .locked(address, now_ms)
+                    .min(account.ants_balance)
+            });
             AccountView {
                 address: account.address.clone(),
                 ants_balance: account.ants_balance,
@@ -1389,6 +1421,8 @@ impl NodeState {
                 vesting_anchor_ms: anchor_ms,
                 swap_vested_bps: vested_bps,
                 swap_locked_ants: unvested.min(account.ants_balance),
+                locked_ants: locked,
+                unlocked_ants: locked.map(|locked| account.ants_balance - locked),
             }
         })
     }
@@ -1485,13 +1519,17 @@ impl NodeState {
         // send and receive side.
         let sender_bridge_funded = self.bridge_funded_accounts.contains(&transaction.from);
         let recipient_bridge_funded = self.bridge_funded_accounts.contains(&transaction.to);
+        // AIP-2: unlocked ANET moves between any addresses; only the locked
+        // part of a transfer needs a recipient with 1,000 sessions (below).
+        let aip2 = self.vesting_pending.is_active();
 
         let sender = self
             .accounts
             .get(&transaction.from)
             .ok_or_else(|| anyhow!("sender account not found in state"))?;
 
-        if !Self::allow_ineligible_wallet_test_mode()
+        if !aip2
+            && !Self::allow_ineligible_wallet_test_mode()
             && !sender_bridge_funded
             && sender.sessions < crate::activation::MIN_SESSIONS_FOR_ANET
         {
@@ -1501,18 +1539,20 @@ impl NodeState {
             ));
         }
 
-        let recipient = self.accounts.get(&transaction.to).ok_or_else(|| {
-            anyhow!("recipient must complete at least 1000 Web2 sessions before receiving ANET")
-        })?;
+        if !aip2 {
+            let recipient = self.accounts.get(&transaction.to).ok_or_else(|| {
+                anyhow!("recipient must complete at least 1000 Web2 sessions before receiving ANET")
+            })?;
 
-        if !Self::allow_ineligible_wallet_test_mode()
-            && !recipient_bridge_funded
-            && recipient.sessions < crate::activation::MIN_SESSIONS_FOR_ANET
-        {
-            return Err(anyhow!(
-                "recipient must complete at least {} Web2 sessions before participating in P2P ANET transfers",
-                crate::activation::MIN_SESSIONS_FOR_ANET
-            ));
+            if !Self::allow_ineligible_wallet_test_mode()
+                && !recipient_bridge_funded
+                && recipient.sessions < crate::activation::MIN_SESSIONS_FOR_ANET
+            {
+                return Err(anyhow!(
+                    "recipient must complete at least {} Web2 sessions before participating in P2P ANET transfers",
+                    crate::activation::MIN_SESSIONS_FOR_ANET
+                ));
+            }
         }
 
         let committed_nonce = self
@@ -1585,6 +1625,17 @@ impl NodeState {
         if available < required {
             return Err(anyhow!("insufficient ANTS balance for transaction and fee"));
         }
+        if aip2 {
+            // Queued transfers spend unlocked coins first, so what they leave
+            // unlocked is what this one may send to any address.
+            let unlocked = available.saturating_sub(self.locked_now(&transaction.from));
+            if required > unlocked && !self.vesting_pending.is_eligible(&transaction.to) {
+                return Err(anyhow!(
+                    "this transfer needs {required} ANTS (amount plus fee) and {unlocked} ANTS are unlocked beyond your queued transfers; ANET still vesting can go only to a wallet with at least {} sessions (AIP-2)",
+                    crate::activation::MIN_SESSIONS_FOR_ANET
+                ));
+            }
+        }
 
         self.mempool.push(transaction);
         Ok(transaction_id)
@@ -1603,18 +1654,31 @@ impl NodeState {
             })
     }
 
-    /// Immediate debits (DEX, bridge) must leave queued transfers funded.
+    /// Immediate debits (DEX, bridge) must leave queued transfers funded and,
+    /// under AIP-2, may use only unlocked ANET.
     fn ensure_spendable(&self, address: &str, amount_ants: u64) -> Result<()> {
         let balance = self
             .accounts
             .get(address)
             .map_or(0, |account| account.ants_balance);
-        if balance.saturating_sub(self.mempool_debits(address)?) < amount_ants {
+        let free = balance.saturating_sub(self.mempool_debits(address)?);
+        if free < amount_ants {
             return Err(anyhow!(
                 "insufficient ANET balance: this needs {amount_ants} ANTS beyond your queued transfers"
             ));
         }
+        let unlocked = free.saturating_sub(self.locked_now(address));
+        if unlocked < amount_ants {
+            return Err(vesting::only_unlocked(amount_ants, unlocked));
+        }
         Ok(())
+    }
+
+    /// AIP-2: ANTS of `address` still vesting now, as of the pending state
+    /// (always 0 before the activation height).
+    fn locked_now(&self, address: &str) -> u64 {
+        self.vesting_pending
+            .locked(address, Utc::now().timestamp_millis())
     }
 
     pub fn has_pending_block_work(&self) -> bool {
@@ -2071,6 +2135,16 @@ impl NodeState {
                 .checked_add(*amt)
                 .ok_or_else(|| anyhow!("asset balance overflowed on secp side"))?;
         }
+        // AIP-2: the installments move with the balance, so the secp wallet
+        // must be able to hold locked coins.
+        if self.locked_now(&legacy_norm) > 0
+            && !crate::activation::is_session_eligible(secp_acct.sessions)
+        {
+            return Err(anyhow!(
+                "the legacy wallet holds ANET still vesting, which can move only to a wallet with at least {} sessions",
+                crate::activation::MIN_SESSIONS_FOR_ANET
+            ));
+        }
 
         let mut next_accounts = self.accounts.clone();
         let legacy_next = next_accounts
@@ -2084,6 +2158,14 @@ impl NodeState {
         next_accounts.insert(secp_norm.clone(), secp_acct);
 
         self.accounts = next_accounts;
+        if self.vesting_pending.is_active() {
+            let event = ChainEvent::new(vesting::WALLET_MIGRATION_EVENT)
+                .attr("legacy", &legacy_norm)
+                .attr("secp", &secp_norm);
+            self.vesting_pending
+                .apply_event(&event, Utc::now().timestamp_millis());
+            self.emit_event(event);
+        }
         self.pending_block_event = Some(format!(
             "WalletMigration: {legacy_norm} -> {secp_norm} ants={ants_moved} sessions={sessions_moved}"
         ));
@@ -3056,9 +3138,12 @@ impl NodeState {
             self.domains
                 .prepare(op, &auth.payload, wallet, domain::now_ms(), &eligible)?;
 
-        let touched = stage_payments(&self.accounts, &prepared.payments, &|address| {
-            self.mempool_debits(address)
-        })?;
+        let touched = stage_payments(
+            &self.accounts,
+            &prepared.payments,
+            &|address| self.mempool_debits(address),
+            &|address| self.locked_now(address),
+        )?;
 
         let event = domain::sealed_event(&prepared, auth)?;
         let name = prepared.name.clone();
@@ -3165,6 +3250,7 @@ impl NodeState {
             &self.accounts,
             &prepared,
             &|address| self.mempool_debits(address),
+            &|address| self.locked_now(address),
             fee_ants,
         )?;
 
@@ -3232,6 +3318,10 @@ impl NodeState {
     /// are on top of the mined total and stay freely swappable; P2P transfers
     /// are never gated by this rule.
     fn ensure_vested_for_swap_out(&self, address: &str, debit_ants: u64) -> Result<()> {
+        // AIP-2 replaces this rule with the unlocked check in `ensure_spendable`.
+        if self.vesting_pending.is_active() {
+            return Ok(());
+        }
         let Some(account) = self.accounts.get(address) else {
             return Ok(()); // no account -> the debit path reports its own error
         };
@@ -3368,6 +3458,19 @@ impl NodeState {
                 "dropped queued transfers whose funds were spent before sealing"
             );
         }
+        if self.vesting_pending.is_active() {
+            let dropped = self.vesting_pending.retain_transfers(
+                epoch_end.timestamp_millis(),
+                &self.accounts,
+                &mut transactions,
+            );
+            if dropped > 0 {
+                tracing::warn!(
+                    dropped,
+                    "dropped queued transfers that would move locked ANET to an ineligible wallet (AIP-2)"
+                );
+            }
+        }
         let activated_supply_ants = self.pending_activated_supply_ants;
         let pending_block_event = self.pending_block_event.clone();
         let mut events = self.pending_events.clone();
@@ -3430,6 +3533,12 @@ impl NodeState {
         block.state_root = bitcoin_merkle_root_for_serializable(&block.account_state_changes)?;
         block.validate_structure()?;
         validate_amendment_rules(&self.chain_id, &block)?;
+        // Followers run the same check; never seal a block they would reject.
+        let mut vesting = self.vesting.clone();
+        vesting.prepare(block_height, &self.persisted_accounts);
+        vesting
+            .finish_block(&block, &next_accounts)
+            .context("refusing to seal a block that breaks the AIP-2 vesting rules")?;
         block.hash = block.compute_hash()?;
 
         if !block.validate_hash()? {
@@ -3443,6 +3552,10 @@ impl NodeState {
 
         self.accounts = next_accounts;
         self.persisted_accounts = self.accounts.clone();
+        self.vesting_pending = vesting.clone();
+        self.vesting_pending
+            .prepare(block_height.saturating_add(1), &self.persisted_accounts);
+        self.vesting = vesting;
         for transaction in &block.transactions {
             if transaction.nonce > 0 {
                 self.account_nonces
@@ -3530,14 +3643,20 @@ pub async fn bootstrap_chain_store(
     db::ensure_chain_initialized(chain_db.as_ref(), &genesis.chain_id, genesis.genesis_time).await
 }
 
-fn replay_blocks(accounts: &mut HashMap<String, AccountState>, blocks: &[Block]) -> Result<()> {
+fn replay_blocks(
+    accounts: &mut HashMap<String, AccountState>,
+    blocks: &[Block],
+    vesting: &mut vesting::Ledger,
+) -> Result<()> {
     reconcile_replay_sender_balances(accounts, blocks)?;
 
     for block in blocks {
+        vesting.prepare(block.block_height, accounts);
         apply_block(accounts, block)?;
         for (address, account) in &block.account_state_changes {
             accounts.insert(address.clone(), account.clone());
         }
+        vesting.finish_block(block, accounts)?;
     }
 
     Ok(())
@@ -3729,32 +3848,8 @@ fn collect_mining_accrual_from_blocks(blocks: &[Block], chain_id: &str) -> HashM
 /// the same schedule from the same blocks.
 fn collect_activation_anchors(blocks: &[Block]) -> HashMap<String, i64> {
     let mut anchors: HashMap<String, i64> = HashMap::new();
-    for block in blocks {
-        for event in &block.events {
-            if event.event_type != "SessionActivation" {
-                continue;
-            }
-            let credited = event
-                .attributes
-                .get("credited_ants")
-                .and_then(|value| value.parse::<u64>().ok())
-                .unwrap_or(0);
-            if credited == 0 {
-                continue;
-            }
-            let Some(address) = event.attributes.get("address") else {
-                continue;
-            };
-            let anchor = event
-                .attributes
-                .get("vesting_anchor_ms")
-                .and_then(|value| value.parse::<i64>().ok())
-                .unwrap_or_else(|| event.timestamp.timestamp_millis());
-            anchors
-                .entry(address.trim().to_uppercase())
-                .and_modify(|existing| *existing = (*existing).min(anchor))
-                .or_insert(anchor);
-        }
+    for event in blocks.iter().flat_map(|block| &block.events) {
+        vesting::record_anchor(&mut anchors, event);
     }
     anchors
 }
@@ -4634,6 +4729,7 @@ fn stage_payments(
     accounts: &HashMap<String, AccountState>,
     payments: &[domain::Payment],
     queued_debits: &dyn Fn(&str) -> Result<u64>,
+    locked: &dyn Fn(&str) -> u64,
 ) -> Result<HashMap<String, AccountState>> {
     let mut touched: HashMap<String, AccountState> = HashMap::new();
     for payment in payments {
@@ -4656,6 +4752,13 @@ fn stage_payments(
                 payment.amount_ants
             ));
         }
+        let unlocked = payer
+            .ants_balance
+            .saturating_sub(reserved)
+            .saturating_sub(locked(&payment.from));
+        if unlocked < payment.amount_ants {
+            return Err(vesting::only_unlocked(payment.amount_ants, unlocked));
+        }
         debit_anet(payer, payment.amount_ants)?;
         let payee = touched
             .get_mut(&payment.to)
@@ -4672,6 +4775,7 @@ fn stage_creator_nft_payments(
     accounts: &HashMap<String, AccountState>,
     prepared: &creator_nft::Prepared,
     queued_debits: &dyn Fn(&str) -> Result<u64>,
+    locked: &dyn Fn(&str) -> u64,
     fee_ants: u64,
 ) -> Result<HashMap<String, AccountState>> {
     let balance = accounts
@@ -4689,7 +4793,7 @@ fn stage_creator_nft_payments(
             prepared.spend_ants
         ));
     }
-    stage_payments(accounts, &prepared.payments, queued_debits)
+    stage_payments(accounts, &prepared.payments, queued_debits, locked)
 }
 
 fn debit_asset(account: &mut AccountState, symbol: &str, amount: u64) -> Result<()> {
@@ -4975,6 +5079,7 @@ mod tests {
     use crate::session_commit::SessionTree;
     use crate::token::Anrc20Token;
     use crate::transaction::Transaction;
+    use crate::vesting;
 
     #[test]
     fn sealed_action_nonces_refuse_reordered_or_replayed_authorizations() {
@@ -5619,8 +5724,12 @@ mod tests {
         let mut accounts = HashMap::from([(sender.to_owned(), account(sender, 1_000))]);
         let block = historical_block(0, "GENESIS", vec![tx(sender, 1, 1, "user-transfer")]);
 
-        let error = replay_blocks(&mut accounts, &[block])
-            .expect_err("ordinary user debits must not be synthetically funded");
+        let error = replay_blocks(
+            &mut accounts,
+            &[block],
+            &mut vesting::Ledger::new("anet-test-chain"),
+        )
+        .expect_err("ordinary user debits must not be synthetically funded");
 
         assert!(error
             .to_string()
@@ -5655,8 +5764,12 @@ mod tests {
 
         let mut accounts: HashMap<String, AccountState> = HashMap::new();
         let block = historical_block(0, "GENESIS", vec![legacy_transfer]);
-        replay_blocks(&mut accounts, &[block])
-            .expect("legacy-unsigned bootstrap transfers must replay via sender topup");
+        replay_blocks(
+            &mut accounts,
+            &[block],
+            &mut vesting::Ledger::new("anet-test-chain"),
+        )
+        .expect("legacy-unsigned bootstrap transfers must replay via sender topup");
     }
 
     #[test]
@@ -5681,8 +5794,12 @@ mod tests {
         block.total_fees_ants = crate::transaction::MIN_FEE_ANTS;
         let mut accounts = HashMap::new();
 
-        replay_blocks(&mut accounts, &[block])
-            .expect("bridge credit replay should top up treasury");
+        replay_blocks(
+            &mut accounts,
+            &[block],
+            &mut vesting::Ledger::new("anet-test-chain"),
+        )
+        .expect("bridge credit replay should top up treasury");
 
         assert_eq!(accounts[recipient].ants_balance, 42);
         assert_eq!(
@@ -5988,7 +6105,12 @@ mod tests {
             .account_state_changes
             .insert(address.to_owned(), updated);
 
-        replay_blocks(&mut accounts, &[block]).expect("state delta replay succeeds");
+        replay_blocks(
+            &mut accounts,
+            &[block],
+            &mut vesting::Ledger::new("anet-test-chain"),
+        )
+        .expect("state delta replay succeeds");
         assert_eq!(accounts[address].ants_balance, 42);
         assert_eq!(accounts[address].sessions, 2_000);
     }
@@ -6185,18 +6307,19 @@ mod tests {
         };
         let none = |_: &str| -> anyhow::Result<u64> { Ok(0) };
         let queued_one = |wallet: &str| -> anyhow::Result<u64> { Ok(u64::from(wallet == CNFT_B)) };
+        let unlocked = |_: &str| 0;
 
-        let short = super::stage_creator_nft_payments(&accounts(99_999), &buy, &none, fee).unwrap_err();
+        let short = super::stage_creator_nft_payments(&accounts(99_999), &buy, &none, &unlocked, fee).unwrap_err();
         assert_eq!(
             short.to_string(),
             format!("insufficient ANET balance: buying {id} needs 100000 ANTS plus the 25000 ANTS network fee beyond your queued transfers")
         );
         assert!(
-            super::stage_creator_nft_payments(&accounts(100_000), &buy, &queued_one, fee).is_err(),
+            super::stage_creator_nft_payments(&accounts(100_000), &buy, &queued_one, &unlocked, fee).is_err(),
             "ANET committed to queued transfers cannot pay"
         );
 
-        let touched = super::stage_creator_nft_payments(&accounts(100_000), &buy, &none, fee).unwrap();
+        let touched = super::stage_creator_nft_payments(&accounts(100_000), &buy, &none, &unlocked, fee).unwrap();
         assert_eq!(touched[CNFT_B].ants_balance, 0);
         assert_eq!(touched[CNFT_B].activated_ants, 0);
         assert_eq!(touched[CNFT_S].ants_balance, 90_000, "the seller gets price - royalty");
@@ -6206,8 +6329,12 @@ mod tests {
 
         // Exactly the `.ant` mechanics: the same staging rejects the same shortfall.
         let ant_sale = [crate::domain::Payment { from: CNFT_B.into(), to: CNFT_S.into(), amount_ants: 100_000 }];
-        let err = super::stage_payments(&accounts(99_999), &ant_sale, &none).unwrap_err();
+        let err = super::stage_payments(&accounts(99_999), &ant_sale, &none, &unlocked).unwrap_err();
         assert!(err.to_string().contains("needs 100000 ANTS beyond your queued transfers"));
+        // AIP-2: coins still vesting cannot pay.
+        let vesting = |_: &str| 1;
+        let err = super::stage_payments(&accounts(100_000), &ant_sale, &none, &vesting).unwrap_err();
+        assert!(err.to_string().contains("only unlocked ANET can pay"), "{err}");
     }
 
     fn account_with_balance(address: &str, ants: u64) -> AccountState {

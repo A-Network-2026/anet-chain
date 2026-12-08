@@ -89,6 +89,14 @@ pub fn is_active(chain_id: &str, height: u64) -> bool {
     amendment_height(chain_id).is_some_and(|start| height >= start)
 }
 
+/// Whether the chain has a published amendment height (devnet settings never
+/// apply to it).
+pub fn is_published(chain_id: &str) -> bool {
+    AMENDMENTS
+        .iter()
+        .any(|amendment| amendment.chain_id == chain_id)
+}
+
 pub fn is_fee_route(route: &str) -> bool {
     FEE_ROUTES.contains(&route)
 }
