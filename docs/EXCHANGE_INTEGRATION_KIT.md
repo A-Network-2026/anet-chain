@@ -175,6 +175,12 @@ pre-mine for exchanges: all post-checkpoint native ANET comes from sealed mining
 the 251.89 ANET of pre-checkpoint issuance is itemized by every follower (`legacy_issuance` in
 `/node/status`).
 
+Two supply figures are published. The follower's `native_supply_ants` is all native ANET (wallet
+balances, DEX pool reserves and WANET backing), recomputed from every block. The producer's
+`GET /stats/investor` field `activated_supply_ants` is only the sum of wallet balances (137.38 ANET
+on 2026-12-08); despite its name it does not mean Genesis Unlock activation, which is
+`activation_credited_ants` in the follower report (0 until the first wallet reaches 1,000 sessions).
+
 ## 13. Security recommendations
 
 - Verify `chain_id` and the genesis hash at startup; refuse any other chain.
