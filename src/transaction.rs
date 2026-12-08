@@ -110,6 +110,35 @@ impl SignedTransactionRequest {
         tx.validate_signed_for_chain(&tx.chain_id)?;
         Ok(tx)
     }
+
+    /// Signs this transfer the way every ANET wallet does (app, browser
+    /// extension, SDKs): `from` becomes the key's address, `tx_hash` the
+    /// SHA-256 of the canonical preimage, and `signature` its RFC 6979 low-s
+    /// recoverable signature (r || s || recovery id).
+    pub fn sign(mut self, secret: &secp256k1::SecretKey) -> Result<Self> {
+        let secp = Secp256k1::signing_only();
+        self.from = derive_address_from_public_key(&PublicKey::from_secret_key(&secp, secret));
+        let preimage = canonical_signing_bytes(
+            &self.tx_type,
+            &self.from,
+            &self.to,
+            self.amount_ants,
+            self.fee_ants,
+            self.nonce,
+            self.timestamp,
+            &self.chain_id,
+            &self.payload,
+        )?;
+        let digest = Sha256::digest(preimage);
+        let (recovery_id, compact) = secp
+            .sign_ecdsa_recoverable(&Message::from_digest_slice(&digest)?, secret)
+            .serialize_compact();
+        let mut signature = compact.to_vec();
+        signature.push(recovery_id.to_i32() as u8);
+        self.tx_hash = hex::encode(digest);
+        self.signature = hex::encode(signature);
+        Ok(self)
+    }
 }
 
 impl Transaction {
@@ -755,36 +784,36 @@ pub(crate) fn sign_transfer_for_test(
     nonce: u64,
     chain_id: &str,
 ) -> Transaction {
-    let secp = Secp256k1::new();
     let secret = secp256k1::SecretKey::from_slice(&hex::decode(private_key_hex).expect("key hex"))
         .expect("secret key");
-    let from = derive_address_from_public_key(&PublicKey::from_secret_key(&secp, &secret));
-    let timestamp = Utc::now();
-    let payload = serde_json::json!({});
-    let preimage = canonical_signing_bytes(
-        "transfer", &from, to, amount_ants, fee_ants, nonce, timestamp, chain_id, &payload,
-    )
-    .expect("transfer preimage");
-    let tx_hash = hex::encode(Sha256::digest(preimage));
-    let message = Message::from_digest_slice(&hex::decode(&tx_hash).expect("hash")).expect("digest");
-    let (recovery_id, compact) = secp
-        .sign_ecdsa_recoverable(&message, &secret)
-        .serialize_compact();
-    let mut signature = compact.to_vec();
-    signature.push(recovery_id.to_i32() as u8);
-    Transaction {
+    let signed = SignedTransactionRequest {
         tx_type: "transfer".to_owned(),
-        from,
+        from: String::new(),
         to: to.to_owned(),
         amount_ants,
         fee_ants,
         nonce,
-        memo: String::new(),
-        timestamp,
+        timestamp: Utc::now(),
         chain_id: chain_id.to_owned(),
-        payload,
-        signature: hex::encode(signature),
-        tx_hash,
+        payload: serde_json::json!({}),
+        signature: String::new(),
+        tx_hash: String::new(),
+    }
+    .sign(&secret)
+    .expect("signed transfer");
+    Transaction {
+        tx_type: signed.tx_type,
+        from: signed.from,
+        to: signed.to,
+        amount_ants,
+        fee_ants,
+        nonce,
+        memo: String::new(),
+        timestamp: signed.timestamp,
+        chain_id: signed.chain_id,
+        payload: signed.payload,
+        signature: signed.signature,
+        tx_hash: signed.tx_hash,
     }
 }
 
@@ -1178,6 +1207,40 @@ mod tests {
         }))
         .unwrap();
         request.into_transaction().expect("SDK-signed transfer verifies on the node");
+    }
+
+    #[test]
+    fn signing_reproduces_the_sdk_transfer_vector() {
+        // The transfer of sdk/typescript/test/sdk.test.ts and sdk/python.
+        let secret = SecretKey::from_slice(
+            &hex::decode("4f3edf983ac636a65a842ce7c78d9aa706d3b113bce036f7a4f6f7d6f7f6f7f6")
+                .unwrap(),
+        )
+        .unwrap();
+        let signed = SignedTransactionRequest {
+            tx_type: "transfer".to_owned(),
+            from: String::new(),
+            to: "ANETFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFF".to_owned(),
+            amount_ants: 1000,
+            fee_ants: 1000,
+            nonce: 1,
+            timestamp: chrono::DateTime::parse_from_rfc3339("2026-11-13T00:00:00.000Z")
+                .unwrap()
+                .with_timezone(&Utc),
+            chain_id: "anet-private-mainnet-1".to_owned(),
+            payload: json!({"memo": "vector"}),
+            signature: String::new(),
+            tx_hash: String::new(),
+        }
+        .sign(&secret)
+        .unwrap();
+        assert_eq!(signed.from, "ANET7BD9723DB3CE4D6BFF7E02F4DEE5B0DCE36C");
+        assert_eq!(
+            signed.tx_hash,
+            "6d67a01224553f1c57e4eb04ddafe4ec6537ef97d6b24ec5f48524772e485ebe"
+        );
+        assert_eq!(signed.signature, "8b07e36c1a3311409bbef468e38e40f023cf1b984f45f6a7b7d1fe3435743d294847dd31c270d908a411cf30a05b3641c8a419d43f87aea494bf2d1c8f5fa77300");
+        signed.into_transaction().expect("verifies on the node");
     }
 
     #[test]

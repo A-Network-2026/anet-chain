@@ -95,7 +95,8 @@ validation over RPC, raw broadcast through followers.
 Signing needs no network access. Reference implementations, checked against the same test vector as
 the node: TypeScript `sdk/typescript` (`signTransfer`, `AnetClient`) and Python
 `sdk/python/anet_reference.py` (`sign_transfer`, `recover_signer`; tests in
-`sdk/python/test_anet_reference.py`).
+`sdk/python/test_anet_reference.py`). The node binary's command-line wallet signs and broadcasts
+the same format from a terminal (`tx sign`, `tx broadcast`; `docs/CLI_WALLET.md`).
 
 ## 6. Deposits
 

@@ -1,6 +1,9 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 
+import { sha256 } from "@noble/hashes/sha2.js";
+import { utf8ToBytes } from "@noble/hashes/utils.js";
+
 import {
   addressFromPrivateKey,
   canonicalJson,
@@ -42,6 +45,19 @@ test("signatures match the node's test vector byte for byte", () => {
   assert.equal(action.signature, "1af9b8bca5a10ffd3f6c4ad70cd9ffe5aaa0579605f30fd83dbaca0659b81398007b14ae530fc9e3b18db7b7c02ddb4ffe586ca4510f922732137e581f7578be00");
   const tx = signTransfer(KEY, { to: TO, amountAnts: 1000, nonce: 1, memo: "vector" }, { chainId: CHAIN, timestamp: AT });
   assert.equal(tx.tx_hash, "6d67a01224553f1c57e4eb04ddafe4ec6537ef97d6b24ec5f48524772e485ebe");
+});
+
+test("recovery phrases give the same addresses as the app, the browser and the CLI wallet", () => {
+  // Shared with `addresses_match_the_app_browser_and_sdks` (src/wallet.rs): a phrase's key is
+  // SHA-256 of its text without surrounding whitespace; capitals and inner spaces count.
+  const fromPhrase = (phrase: string) => addressFromPrivateKey(sha256(utf8ToBytes(phrase.trim())));
+  const legal = "legal winner thank year wave sausage worth useful legal winner thank yellow";
+  assert.equal(fromPhrase(legal), "ANETED62BE26BFE1EA104F57CBC2D0CAF5E647C7");
+  assert.equal(fromPhrase(` \t${legal} \n`), "ANETED62BE26BFE1EA104F57CBC2D0CAF5E647C7");
+  assert.equal(fromPhrase(`L${legal.slice(1)}`), "ANET2150DFCED29CF446CB8D480A1011BB50A7F7");
+  assert.equal(fromPhrase(legal.replace("legal winner thank yellow", "legal  winner thank yellow")), "ANETC0D13EA1A034E1061A571C537EE4841BAD8B");
+  assert.equal(fromPhrase("my old ant wallet 2026"), "ANET2F94BB240D9626CF9445E553638530C48108");
+  assert.equal(fromPhrase("ñandú café 🐜"), "ANET144D4A2E164A33FC5BE7D3323F04DE12E40E");
 });
 
 test("verifyAction recovers the signer and rejects tampering", () => {

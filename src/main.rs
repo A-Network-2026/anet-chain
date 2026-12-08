@@ -22,6 +22,8 @@ mod sync;
 mod token;
 mod transaction;
 mod vesting;
+mod wallet;
+mod wallet_cli;
 
 use std::{net::SocketAddr, path::Path, path::PathBuf, sync::Arc};
 
@@ -32,7 +34,12 @@ use tokio::sync::RwLock;
 use tokio::time::{self, Duration};
 
 #[derive(Debug, Parser)]
-#[command(author, version, about = "ANTS Mainnet node with Genesis Activation")]
+#[command(
+    author,
+    version,
+    about = "ANTS Mainnet node with Genesis Activation",
+    args_conflicts_with_subcommands = true
+)]
 struct Cli {
     #[arg(long)]
     init_genesis: bool,
@@ -108,15 +115,27 @@ struct Cli {
     /// continuously following the tip.
     #[arg(long)]
     follow_once: bool,
+
+    // Command-line wallet (docs/CLI_WALLET.md); it starts no node.
+    #[command(subcommand)]
+    wallet: Option<wallet_cli::Command>,
 }
 
 #[tokio::main]
 async fn main() -> Result<()> {
+    // Wallet commands skip the node's .env, logging and safety checks. The
+    // binary named `anet-cli` offers only them.
+    if wallet_cli::invoked_as_anet_cli() {
+        return wallet_cli::run(wallet_cli::AnetCli::parse().command).await;
+    }
+    let cli = Cli::parse();
+    if let Some(command) = cli.wallet {
+        return wallet_cli::run(command).await;
+    }
+
     dotenvy::dotenv().ok();
     init_tracing();
     validate_production_safety_flags()?;
-
-    let cli = Cli::parse();
 
     if cli.print_producer_address {
         let address = block::producer_address()
@@ -709,4 +728,30 @@ fn is_truthy_env(key: &str) -> bool {
             normalized == "1" || normalized == "true" || normalized == "yes" || normalized == "on"
         })
         .unwrap_or(false)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::Cli;
+    use clap::{CommandFactory, Parser};
+
+    #[test]
+    fn node_flags_parse_as_before_and_never_mix_with_wallet_commands() {
+        Cli::command().debug_assert();
+        let cli = Cli::try_parse_from([
+            "anet-node",
+            "--follow-peer",
+            "https://explorer.a-network.net",
+            "--rpc-bind",
+            "127.0.0.1:9090",
+            "--follow-once",
+        ])
+        .unwrap();
+        assert!(cli.wallet.is_none() && cli.follow_once && cli.follow_peer.is_some());
+        assert!(Cli::try_parse_from(["anet-node", "--start-node", "wallet", "list"]).is_err());
+        assert!(Cli::try_parse_from(["anet-node", "wallet", "list"])
+            .unwrap()
+            .wallet
+            .is_some());
+    }
 }

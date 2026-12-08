@@ -45,6 +45,7 @@ cargo run --release -- --verify-peer https://explorer.a-network.net \
 Documentation:
 
 - `docs/NODE_OPERATOR_GUIDE.md` — run a follower node on macOS, Linux, Windows or an Android phone (Termux), by hand or as a service (`packaging/`)
+- `docs/CLI_WALLET.md` — command-line wallet in the node binary: create and restore wallets, balances and vesting, send, offline signing, watch-only (Filipino: `docs/CLI_WALLET.fil.md`)
 - `docs/EXCHANGE_INTEGRATION_KIT.md` — native ANET for exchanges: formats, signing, deposits, withdrawals, finality, current blockers; Python reference in `sdk/python`
 - `docs/aips/aip-2.md` — draft: vesting follows the coins, unlocked ANET moves freely
 - `docs/CONSENSUS_TRANSITION_PROPOSAL.md` — proposal and security analysis for multi-validator consensus (not implemented)
