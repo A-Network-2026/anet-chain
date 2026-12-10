@@ -124,11 +124,12 @@ A problem found after *H* is handled by a new AIP with its own activation height
 
 ## 6. Readiness checklist
 
-Status on 2026-12-10, 17:55 UTC (*H* = 48,000; tip 46,946):
+Status on 2026-12-10, 18:25 UTC (*H* = 48,000; tip 46,950):
 
 - [x] Owner approval of AIP-2, including §8 decisions 8 (fees keep their unlock times) and 9 (RPC):
       2026-12-10
-- [ ] Whitepaper amendment sealed on-chain: drafted, awaiting the owner
+- [x] Whitepaper amendment sealed on-chain: version 5.10, SHA-256 `c80dee41…2efd9`, `ProtocolUpdate`
+      in block 46,950 (`whitepaper-seal.json`)
 - [ ] Independent review of `src/vesting.rs` and its wiring in `src/state.rs` and `src/ledger.rs`:
       not done; the owner chose to activate without it (AI reviews only)
 - [x] `cargo build --release --locked && cargo test --release --locked`; CI green on Linux, macOS and
@@ -147,10 +148,11 @@ Status on 2026-12-10, 17:55 UTC (*H* = 48,000; tip 46,946):
 - [x] Network time on the producer, the standby and the followers (Mac offset 0.01 s, Windows
       0.02 s; the producer's blocks carry the current time)
 - [x] Bridge export disabled until after *H*
-- [ ] Wallet apps, web wallet and extension show locked and unlocked balances, or a notice is
-      published: notice drafted, awaiting the owner
-- [ ] Announcement with height, projected UTC time, and what changes for users, exchanges and node
-      operators: drafted, awaiting the owner
+- [x] Wallet apps, web wallet and extension show locked and unlocked balances, or a notice is
+      published: notice on a-network.net (home page) and in whitepaper 5.10; wallet display of
+      locked and unlocked balances still to build
+- [x] Announcement with height, projected UTC time, and what changes for users, exchanges and node
+      operators: a-network.net home page (10 Dec); the owner posts it in the community channels
 - [x] Monitoring of section 7 in place: `chain-monitor.yml` (hourly cross-node comparison, full
       verification every 6 hours) plus the checks of section 7 around *H*
 
