@@ -86,6 +86,14 @@ ANET Wallet browser extension, ng website at ng mga SDK, kaya pareho ang lalabas
 walang app, login o server na kailangan para ma-recover ito. I-check ang address na ipi-print
 bago ka umasa dito.
 
+- Kapag naka-paste ang phrase sa ilang linya (halimbawa isang salita bawat linya), babasahin ito
+  hanggang dulo: pagdudugtungin ng CLI ang mga linya gamit ang space at hihinto ito kapag buo na
+  ang BIP-39 phrase o private key, o kapag may blangkong linya. Sa macOS at Linux, itinatapon
+  ang anumang na-paste pagkatapos nito, kaya walang salita ng phrase ang mapupunta sa password
+  prompt o sa shell history mo; sa Windows, i-paste ito sa iisang linya.
+- Tinatanggihan ang iisang salita: walang recovery phrase na iisang salita lang, at madaling
+  hulaan ang secret na iisang salita.
+
 - Ang spaces at line breaks bago at pagkatapos ng phrase ay hindi binibilang, gaya sa lahat ng
   A Network wallet.
 - Pero binibilang ang capital letters at sobrang spaces sa loob ng phrase: ang key ay SHA-256
@@ -156,6 +164,15 @@ ang isa-sign: sender, recipient, amount, fee, total, nonce, chain id, memo at no
 nag-confirm ka at nag-type ng password, saka lang ito magsa-sign sa computer mo, iche-check ang
 signature gamit ang sariling verifier ng node, at ibo-broadcast. Ipi-print nito ang
 transaction hash.
+
+Bago i-broadcast, sine-save ang signed transfer sa wallet directory (`sent/HASH.json`). Kapag
+hindi sumagot ang node, nag-timeout, o server error ang sagot, hindi alam ang resulta: baka
+na-queue na ito ng producer. I-check gamit ang `anet-cli tx status HASH --from alice` at kung
+wala roon, i-send ulit ang parehong file gamit ang `anet-cli tx broadcast
+~/.anet/wallets/sent/HASH.json`: dahil sa nonce nito, hindi ito kailanman mababayaran nang
+dalawang beses. Huwag munang patakbuhin ulit ang `send` para sa parehong bayad hangga't hindi mo
+alam, dahil pipirma iyon ng pangalawa at hiwalay na transfer. Kapag tinanggihan (halimbawa
+"insufficient balance" o "stale nonce"), walang na-queue.
 
 - Amount: ANET na hanggang 8 decimals (`--amount 1.5`) o buong ANTS (`--ants 150000000`).
   Tinatanggihan ang negative, sobra sa 8 decimals at sobrang laki; integer math lang ang gamit
@@ -261,10 +278,12 @@ user ang environment.
 
 **Recovery phrase.** Gumagawa ang `wallet new` ng 12-word BIP-39 English phrase mula sa 128
 random bits, parehong format na ginagawa ng A Network backend (`bip39.generateMnemonic(128)`).
-Ang ANET key ay SHA-256 ng text ng phrase, eksakto gaya ng sa app, kaya parehong wallet ang
-mare-restore doon; at dahil valid na BIP-39 phrase ito, makukuha rin ng app ang EVM
-(MetaMask) key mula rito. Galing ang word list sa `bip39` crate (rust-bitcoin, CC0); walang
-kinopyang word list sa repository na ito.
+Ang ANET key ay SHA-256 ng text ng phrase, ang parehong paraan na gamit ng app, ng ANET Wallet
+browser extension, ng website wallet at ng mga SDK. Mare-restore ang wallet gamit ang phrase sa
+CLI na ito, sa browser extension at sa website wallet; ang A Network app ay nagbubukas lang ng
+wallet ng account na naka-sign in, kaya hindi nito ma-import ang wallet na ginawa rito. Galing
+ang word list sa `bip39` crate (rust-bitcoin, CC0); walang kinopyang word list sa repository na
+ito.
 
 **Keys at address.** Ang secret na 64 hex characters (puwedeng may `0x`) ay ang secp256k1
 private key; kung iba, phrase ito at ang key ay SHA-256 ng UTF-8 text nito na tinanggalan ng

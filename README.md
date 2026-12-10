@@ -57,6 +57,7 @@ Documentation:
 - `docs/AUDIT_2026-11-13.md` — repository and infrastructure audit
 - `docs/RELEASE_VERIFICATION.md` — check release downloads: checksums and build provenance
 - `docs/MONITORING.md` — the hourly independent chain monitor
+- `docs/SECURITY_MODEL.md` — double spending, replay, copied chains, finality, and what followers cannot check
 
 Project policies: `SECURITY.md` (report vulnerabilities privately), `CONTRIBUTING.md`, `GOVERNANCE.md`, `MAINTAINERS.md`, `CODE_OF_CONDUCT.md`.
 

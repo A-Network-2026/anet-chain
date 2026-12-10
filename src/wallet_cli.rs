@@ -217,7 +217,8 @@ fn wallet_command(action: WalletAction, opts: &Options) -> Result<()> {
             save_keystore(&wallets, &name, &wallet::new_phrase()?)?;
             eprintln!(
                 "\nWrite down the 12-word recovery phrase now and keep it offline: it restores this \
-                 wallet on any computer or in the A Network app. Show it once with:\n  {} wallet export {name} --show-secret",
+                 wallet in this command-line wallet, the ANET Wallet browser extension or the \
+                 website wallet (the A Network app opens only its own account's wallet). Show it once with:\n  {} wallet export {name} --show-secret",
                 program()
             );
         }
@@ -227,7 +228,7 @@ fn wallet_command(action: WalletAction, opts: &Options) -> Result<()> {
             standard,
         } => {
             wallets.ensure_free(&name)?;
-            let input = hidden_line("Recovery phrase or private key (hidden): ")?;
+            let input = read_secret()?;
             save_keystore(&wallets, &name, &chosen_form(&input, as_typed, standard)?)?;
             eprintln!("Check that this is the address you expect before you rely on it.");
         }
@@ -269,6 +270,105 @@ fn save_keystore(wallets: &WalletDir, name: &str, secret: &str) -> Result<()> {
     println!("Address:  {}", keystore.address);
     println!("Keystore: {} (encrypted)", path.display());
     Ok(())
+}
+
+/// The recovery phrase or private key, typed hidden. In a terminal a phrase
+/// pasted over several lines is read to its end (a complete BIP-39 phrase,
+/// a private key, or an empty line), and anything pasted after it is
+/// discarded, so no word of it shows or reaches the password prompts or the shell.
+fn read_secret() -> Result<Zeroizing<String>> {
+    let secret = if io::stdin().is_terminal() {
+        hidden_lines(
+            "Recovery phrase or private key (hidden): ",
+            "Enter the rest of the phrase, or press Enter if that was all of it (hidden): ",
+        )?
+    } else {
+        hidden_line("")?
+    };
+    refuse_single_word(&secret)?;
+    Ok(secret)
+}
+
+/// A private key, or a BIP-39 phrase with a valid checksum in standard form.
+fn is_complete_secret(secret: &str) -> bool {
+    let text = wallet::trim_secret(secret);
+    wallet::is_private_key(text)
+        || wallet::is_bip39(&wallet::standard_phrase(text).unwrap_or_else(|| Zeroizing::new(text.to_owned())))
+}
+
+/// No recovery phrase is one word, and a one-word secret is easy to guess:
+/// it is almost always the first line of a phrase pasted over several lines.
+fn refuse_single_word(secret: &str) -> Result<()> {
+    let text = wallet::trim_secret(secret);
+    if !wallet::is_private_key(text) && text.split_whitespace().count() < 2 {
+        bail!(
+            "that is a single word, not a recovery phrase (a private key has 64 hex characters): \
+             enter the whole phrase, with spaces between the words"
+        );
+    }
+    Ok(())
+}
+
+/// Terminal lines joined by spaces until they form a complete secret or a
+/// line is empty. Echo stays off for all of them; afterwards input that was
+/// pasted but not read is discarded before echo returns.
+#[cfg(unix)]
+fn hidden_lines(prompt: &str, more: &str) -> Result<Zeroizing<String>> {
+    struct Restore(libc::termios);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            // Let the rest of a paste arrive, drop it, then echo again.
+            std::thread::sleep(Duration::from_millis(100));
+            // SAFETY: plain calls on the terminal's file descriptor.
+            unsafe {
+                libc::tcflush(libc::STDIN_FILENO, libc::TCIFLUSH);
+                libc::tcsetattr(libc::STDIN_FILENO, libc::TCSANOW, &self.0);
+            }
+        }
+    }
+    // SAFETY: termios is plain data, filled in by tcgetattr.
+    let mut term: libc::termios = unsafe { std::mem::zeroed() };
+    if unsafe { libc::tcgetattr(libc::STDIN_FILENO, &mut term) } != 0 {
+        bail!("cannot read the terminal settings");
+    }
+    let _restore = Restore(term);
+    term.c_lflag &= !libc::ECHO;
+    term.c_lflag |= libc::ECHONL;
+    if unsafe { libc::tcsetattr(libc::STDIN_FILENO, libc::TCSANOW, &term) } != 0 {
+        bail!("cannot hide the input");
+    }
+    let mut secret = Zeroizing::new(String::with_capacity(1024));
+    eprint!("{prompt}");
+    loop {
+        io::stderr().flush()?;
+        let mut line = Zeroizing::new(String::with_capacity(256));
+        if io::stdin().lock().read_line(&mut line)? == 0 || line.trim().is_empty() {
+            break;
+        }
+        if !secret.is_empty() {
+            secret.push(' ');
+        }
+        secret.push_str(line.trim_end_matches(['\n', '\r']));
+        if is_complete_secret(&secret) {
+            break;
+        }
+        eprint!("{more}");
+    }
+    Ok(secret)
+}
+
+/// Without Unix terminal control, each line is read hidden on its own.
+#[cfg(not(unix))]
+fn hidden_lines(prompt: &str, more: &str) -> Result<Zeroizing<String>> {
+    let mut secret = hidden_line(prompt)?;
+    while !is_complete_secret(&secret) {
+        let line = hidden_line(more)?;
+        if line.trim().is_empty() {
+            break;
+        }
+        secret = Zeroizing::new(format!("{} {}", secret.as_str(), line.as_str()));
+    }
+    Ok(secret)
 }
 
 /// The text that derives a restored wallet. Spaces around it never count, as
@@ -540,7 +640,20 @@ async fn send(transfer: &Transfer, opts: &Options) -> Result<()> {
         opts,
         Some(node.url.as_str()),
     )?;
-    submit(&node, &signed).await
+    let file = save_signed(&wallets, &signed)?;
+    submit(&node, &signed, &file).await
+}
+
+/// Keeps the signed transfer before it is broadcast, so an unknown outcome
+/// can be checked and this same transfer resent: never a second one.
+fn save_signed(wallets: &WalletDir, signed: &SignedTransactionRequest) -> Result<PathBuf> {
+    let dir = wallets.path().join("sent");
+    fs::create_dir_all(&dir).with_context(|| format!("cannot create {}", dir.display()))?;
+    let path = dir.join(format!("{}.json", signed.tx_hash));
+    fs::write(&path, format!("{}\n", serde_json::to_string_pretty(signed)?))
+        .with_context(|| format!("cannot write {}", path.display()))?;
+    eprintln!("Signed transfer {} saved to {}", signed.tx_hash, path.display());
+    Ok(path)
 }
 
 fn sign_offline(
@@ -648,25 +761,44 @@ async fn broadcast(file: &Path, opts: &Options) -> Result<()> {
     let node = Node::new(opts)?;
     show(&signed, None, Some(node.url.as_str()));
     confirm("Broadcast this signed transfer?", opts.yes)?;
-    submit(&node, &signed).await
+    submit(&node, &signed, file).await
 }
 
-async fn submit(node: &Node, signed: &SignedTransactionRequest) -> Result<()> {
-    let answer = node.post("/transactions", signed).await?;
-    let status = answer["status"].as_str().unwrap_or("queued");
-    println!("Broadcast:    accepted by {} ({status})", node.url);
-    println!("Transaction:  {}", signed.tx_hash);
+/// Broadcasts a signed transfer saved at `file`. When the outcome is unknown
+/// (no answer, a timeout, a server error) the user is told to check and to
+/// resend this same transfer, which its nonce makes impossible to pay twice.
+async fn submit(node: &Node, signed: &SignedTransactionRequest, file: &Path) -> Result<()> {
     let node_flag = if node.url == DEFAULT_NODE {
         String::new()
     } else {
         format!(" --node {}", node.url)
     };
-    eprintln!(
-        "It settles when the block producer seals its next block. Check with:\n  {} tx status {} --from {}{node_flag}",
+    let check = format!(
+        "{} tx status {} --from {}{node_flag}",
         program(),
         signed.tx_hash,
         signed.from
     );
+    let answer = match node.post_transfer(signed).await {
+        Ok(Ok(answer)) => answer,
+        Ok(Err(refusal)) => bail!(
+            "{refusal}\nNothing was queued: transfer {} was not sent.",
+            signed.tx_hash
+        ),
+        Err(error) => bail!(
+            "{error:#}\nThe outcome is unknown: {} may have queued transfer {}. Check first:\n  {check}\n\
+             If it is not there, resend this same signed transfer, which can never be paid twice:\n  {} tx broadcast {}{node_flag}\n\
+             Do not run `send` again for this payment until you know: that would sign a second transfer.",
+            node.url,
+            signed.tx_hash,
+            program(),
+            file.display()
+        ),
+    };
+    let status = answer["status"].as_str().unwrap_or("queued");
+    println!("Broadcast:    accepted by {} ({status})", node.url);
+    println!("Transaction:  {}", signed.tx_hash);
+    eprintln!("It settles when the block producer seals its next block. Check with:\n  {check}");
     Ok(())
 }
 
@@ -919,6 +1051,15 @@ fn program() -> String {
         .unwrap_or_else(|| "anet-node".to_owned())
 }
 
+/// The `error` of a JSON answer, else the answer itself, shortened.
+fn reason(text: &str) -> String {
+    let reason = serde_json::from_str::<Value>(text)
+        .ok()
+        .and_then(|body| body["error"].as_str().map(str::to_owned))
+        .unwrap_or_else(|| text.to_owned());
+    reason.trim().chars().take(400).collect()
+}
+
 /// A read-only JSON client for one node.
 struct Node {
     url: String,
@@ -959,27 +1100,33 @@ impl Node {
         self.read(response).await.map(Some)
     }
 
-    async fn post(&self, path: &str, body: &SignedTransactionRequest) -> Result<Value> {
+    /// Submits a signed transfer. `Ok(Err(reason))`: the node refused it (a
+    /// 4xx answer), so nothing was queued. `Err`: the outcome is unknown.
+    async fn post_transfer(
+        &self,
+        body: &SignedTransactionRequest,
+    ) -> Result<std::result::Result<Value, String>> {
         let response = self
             .http
-            .post(format!("{}{path}", self.url))
+            .post(format!("{}/transactions", self.url))
             .json(body)
             .send()
             .await
             .with_context(|| format!("cannot reach {}", self.url))?;
-        self.read(response).await
+        let status = response.status();
+        if status.is_client_error() {
+            let text = response.text().await.unwrap_or_default();
+            return Ok(Err(format!("{} refused ({status}): {}", self.url, reason(&text))));
+        }
+        self.read(response).await.map(Ok)
     }
 
     async fn read(&self, response: reqwest::Response) -> Result<Value> {
         let status = response.status();
         let text = response.text().await?;
         if !status.is_success() {
-            let reason = serde_json::from_str::<Value>(&text)
-                .ok()
-                .and_then(|body| body["error"].as_str().map(str::to_owned))
-                .unwrap_or(text);
-            let reason: String = reason.trim().chars().take(400).collect();
-            bail!("{} refused ({status}): {reason}", self.url);
+            let verb = if status.is_server_error() { "failed" } else { "refused" };
+            bail!("{} {verb} ({status}): {}", self.url, reason(&text));
         }
         serde_json::from_str(&text)
             .with_context(|| format!("{} did not answer with JSON", self.url))
@@ -1043,6 +1190,23 @@ mod tests {
             "anet-cli --start-node",
         ] {
             assert!(parse(bad).is_err(), "{bad}");
+        }
+    }
+
+    #[test]
+    fn a_pasted_phrase_is_read_until_complete_and_one_word_is_refused() {
+        let phrase = "legal winner thank year wave sausage worth useful legal winner thank yellow";
+        assert!(super::is_complete_secret(phrase));
+        assert!(super::is_complete_secret(" Legal Winner thank year wave sausage worth useful legal winner thank yellow\n"));
+        assert!(super::is_complete_secret(&"ab".repeat(32)));
+        assert!(!super::is_complete_secret("legal winner thank year wave sausage"), "6 of 12 words");
+        assert!(!super::is_complete_secret("an older custom phrase"), "ends with an empty line");
+
+        assert!(super::refuse_single_word(phrase).is_ok());
+        assert!(super::refuse_single_word(&format!("0x{}", "ab".repeat(32))).is_ok());
+        for one in ["legal", " legal\n", "Legalwinnerthank"] {
+            let error = super::refuse_single_word(one).unwrap_err();
+            assert!(error.to_string().contains("single word"), "{error}");
         }
     }
 }

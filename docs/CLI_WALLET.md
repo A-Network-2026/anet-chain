@@ -81,6 +81,13 @@ The wallet is derived on your computer exactly as the A Network app, the ANET Wa
 extension, the website and the SDKs derive it, so you get the same address: no app, login or
 server is needed to recover it. Check the address it prints before relying on it.
 
+- A phrase pasted over several lines (for example one word per line) is read to its end: the
+  CLI joins the lines with spaces and stops at a complete BIP-39 phrase or private key, or at
+  an empty line. On macOS and Linux anything pasted after it is discarded, so no word of the
+  phrase reaches the password prompts or your shell history; on Windows, paste it on one line.
+- A single word is refused: no recovery phrase is one word, and a one-word secret is easy to
+  guess.
+
 - Spaces and line breaks before and after the phrase never count, as in every A Network
   wallet.
 - Capitals and extra spaces inside a phrase do count: the key is SHA-256 of the exact text.
@@ -147,6 +154,14 @@ reads the fee rule, the balance and the next nonce, then shows exactly what will
 sender, recipient, amount, fee, total, nonce, chain id, memo and node. Only after you confirm
 and type the password does it sign, on your computer, check the signature with the node's own
 verifier, and broadcast it. It prints the transaction hash.
+
+The signed transfer is saved in the wallet directory (`sent/HASH.json`) before it is
+broadcast. If the node does not answer, times out or reports a server error, the outcome is
+unknown: the producer may have queued the transfer. Check with `anet-cli tx status HASH --from
+alice` and, if it is not there, resend the same file with `anet-cli tx broadcast
+~/.anet/wallets/sent/HASH.json`: its nonce means it can never be paid twice. Do not run `send`
+again for the same payment until you know, because that signs a second, separate transfer.
+A refusal (for example "insufficient balance" or "stale nonce") means nothing was queued.
 
 - Amounts: ANET with at most 8 decimals (`--amount 1.5`) or whole ANTS (`--ants 150000000`).
   Negative numbers, more than 8 decimals and amounts that overflow are refused; the wallet
@@ -247,10 +262,11 @@ environment.
 
 **Recovery phrase.** `wallet new` makes a 12-word BIP-39 English phrase from 128 random bits,
 the same format the A Network backend generates (`bip39.generateMnemonic(128)`). The ANET key
-is SHA-256 of the phrase text, exactly as in the app, so the phrase restores the same wallet
-there; because it is a valid BIP-39 phrase, the app can also derive its EVM (MetaMask) key
-from it. The word list comes from the `bip39` crate (rust-bitcoin, CC0); none is copied into
-this repository.
+is SHA-256 of the phrase text, the derivation the app, the ANET Wallet browser extension, the
+website wallet and the SDKs all use. The phrase restores the wallet in this CLI, the browser
+extension and the website wallet; the A Network app opens only the wallet of the account you
+sign in with, so it cannot import a wallet created here. The word list comes from the `bip39`
+crate (rust-bitcoin, CC0); none is copied into this repository.
 
 **Keys and addresses.** A secret of 64 hex characters (optionally `0x`) is the secp256k1
 private key; anything else is a phrase and the key is SHA-256 of its UTF-8 text without

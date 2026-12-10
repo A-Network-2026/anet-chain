@@ -109,6 +109,8 @@ pub struct LedgerVerifier {
     creator_nfts: CreatorNftRegistry,
     /// Wallets with a sealed Layer 1 settlement in an earlier block.
     settled: HashSet<String>,
+    /// Last transfer nonce sealed for each sender.
+    transfer_nonces: HashMap<String, u64>,
     vesting: vesting::Ledger,
     report: LedgerReport,
 }
@@ -137,6 +139,7 @@ impl LedgerVerifier {
             identities: IdentityRegistry::default(),
             creator_nfts: CreatorNftRegistry::default(),
             settled: HashSet::new(),
+            transfer_nonces: HashMap::new(),
             report: LedgerReport {
                 max_supply_ants: MAX_SUPPLY_ANTS,
                 issuance_checkpoint: checkpoint.map(|c| c.position),
@@ -162,6 +165,7 @@ impl LedgerVerifier {
             identities: self.identities.clone(),
             creator_nfts: self.creator_nfts.clone(),
             settled: self.settled.clone(),
+            transfer_nonces: self.transfer_nonces.clone(),
             vesting: self.vesting.clone(),
             report: self.report.clone(),
         }
@@ -234,6 +238,7 @@ impl LedgerVerifier {
         };
 
         let activated = check_activation_receipts(block)?;
+        self.check_transfers(position, block, strict)?;
         crate::authority::check(&self.chain_id, position, block).with_context(|| {
             format!("block at position {position} breaks the block signing rule")
         })?;
@@ -345,6 +350,37 @@ impl LedgerVerifier {
     /// carry a valid, non-replayed signature and replay to exactly its sealed
     /// attributes. Eligibility is judged on the state before this block, as
     /// the producer judges it on its last sealed state.
+    /// Each signed transfer must carry its sender's next nonce, the producer's
+    /// own rule (`state::rebuild_account_nonces`), so no block can replay a
+    /// transfer. After the issuance checkpoint no treasury bridge credit is
+    /// valid: the bridge is one-way and the producer refuses them.
+    fn check_transfers(&mut self, position: u64, block: &Block, strict: bool) -> Result<()> {
+        for transaction in &block.transactions {
+            if strict && transaction.is_legacy_unsigned() && transaction.tx_type == "bridge_credit" {
+                bail!("block at position {position} contains a bridge credit, which the one-way bridge refuses");
+            }
+            if transaction.nonce == 0 {
+                continue;
+            }
+            let last = self
+                .transfer_nonces
+                .entry(transaction.from.clone())
+                .or_insert(0);
+            let expected = last
+                .checked_add(1)
+                .ok_or_else(|| anyhow!("transfer nonce overflowed"))?;
+            if transaction.nonce != expected {
+                bail!(
+                    "block at position {position}: transfer from {} has nonce {}, expected {expected}",
+                    transaction.from,
+                    transaction.nonce
+                );
+            }
+            *last = expected;
+        }
+        Ok(())
+    }
+
     fn check_domains(&mut self, position: u64, block: &Block) -> Result<()> {
         for event in &block.events {
             if event.event_type != domain::EVENT_TYPE {
@@ -1660,5 +1696,46 @@ mod tests {
             )),
             "{error:#}"
         );
+    }
+
+    #[test]
+    fn followers_refuse_replayed_transfers_and_bridge_credits() {
+        let b = wallet(KEY_B);
+        let with = |transactions| {
+            let mut block = block(1, 0, Vec::new(), Vec::new(), HashMap::new());
+            block.transactions = transactions;
+            block
+        };
+        let pay = |nonce| crate::transaction::sign_transfer_for_test(KEY_A, &b, 1_000, 1_000, nonce, CHAIN);
+        let mut ledger = LedgerVerifier::new(CHAIN);
+        ledger.check_transfers(0, &with(vec![pay(1), pay(2)]), true).unwrap();
+        // The same signed transfer again, a skipped nonce and an old one.
+        for nonce in [2, 4, 1] {
+            let error = ledger
+                .clone_for_test()
+                .check_transfers(1, &with(vec![pay(nonce)]), true)
+                .unwrap_err();
+            assert!(error.to_string().contains(&format!("has nonce {nonce}, expected 3")), "{error}");
+        }
+        ledger.check_transfers(1, &with(vec![pay(3)]), true).unwrap();
+
+        // The one-way bridge: an unsigned treasury credit is valid only in the legacy era.
+        let credit = crate::transaction::Transaction {
+            tx_type: "bridge_credit".to_owned(),
+            from: wallet(KEY_C),
+            to: b.clone(),
+            amount_ants: 5,
+            fee_ants: crate::transaction::MIN_FEE_ANTS,
+            nonce: 0,
+            memo: "bridge:evm:0xabc".to_owned(),
+            timestamp: Utc::now(),
+            chain_id: CHAIN.to_owned(),
+            payload: json!({}),
+            signature: String::new(),
+            tx_hash: String::new(),
+        };
+        ledger.check_transfers(2, &with(vec![credit.clone()]), false).unwrap();
+        let error = ledger.check_transfers(3, &with(vec![credit]), true).unwrap_err();
+        assert!(error.to_string().contains("one-way bridge"), "{error}");
     }
 }

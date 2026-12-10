@@ -4610,15 +4610,27 @@ fn retain_applicable_transactions(
 ) -> usize {
     let before = transactions.len();
     let mut balances: HashMap<String, Option<u64>> = HashMap::new();
+    // A sender's later transfers go with a dropped one, so its nonces stay
+    // contiguous: replay (`rebuild_account_nonces`) and followers require it.
+    let mut dropped: HashSet<String> = HashSet::new();
     transactions.retain(|transaction| {
-        let Ok(debit) = transaction.total_debit() else {
+        if dropped.contains(&transaction.from) {
             return false;
+        }
+        let mut drop = || {
+            if transaction.nonce > 0 {
+                dropped.insert(transaction.from.clone());
+            }
+            false
+        };
+        let Ok(debit) = transaction.total_debit() else {
+            return drop();
         };
         let sender = balances
             .entry(transaction.from.clone())
             .or_insert_with(|| accounts.get(&transaction.from).map(|a| a.ants_balance));
         let Some(remaining) = sender.and_then(|balance| balance.checked_sub(debit)) else {
-            return false;
+            return drop();
         };
         *sender = Some(remaining);
         let recipient = balances
@@ -6182,6 +6194,22 @@ mod tests {
         super::apply_block(&mut accounts, &block).expect("filtered block applies");
         assert_eq!(accounts[a].ants_balance, 1_000);
         assert_eq!(accounts[b].ants_balance, 0);
+
+        // When a's first transfer no longer fits, its smaller second one goes
+        // too: sealing nonce 2 without nonce 1 would break replay.
+        let mut funded = account(a, 0);
+        funded.ants_balance = 5_000;
+        let accounts = HashMap::from([(a.to_owned(), funded)]);
+        let mut big = tx(a, 1, 13, "h4");
+        big.amount_ants = 4_500;
+        let small = tx(a, 2, 14, "h5");
+        let mut later = vec![big, small];
+        assert_eq!(
+            super::retain_applicable_transactions(&accounts, &mut later),
+            2,
+            "the 1,001 ANTS transfer fits the 5,000 balance but follows a dropped nonce"
+        );
+        assert!(later.is_empty());
     }
 
     #[test]

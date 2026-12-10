@@ -76,6 +76,7 @@ dependencies = [
  "dotenvy",
  "getrandom 0.2.17",
  "hex",
+ "libc",
  "native-tls",
  "openssl",
  "postgres-native-tls",

@@ -34,6 +34,9 @@ bip39 = { version = "3", default-features = false }
 getrandom = "0.2"
 rpassword = "7"
 zeroize = "1"
+# Discards pasted input left after a hidden recovery phrase (tcflush).
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"
 # Android (Termux) has no system OpenSSL to link against: build it from source.
 [target.'cfg(target_os = "android")'.dependencies]
 openssl = { version = "0.10", features = ["vendored"] }

@@ -127,6 +127,8 @@ out="$(printf '%s\n' "$capital" | cli wallet restore capital --wallet-dir "$PC2"
     && pass "a phrase typed with a capital shows both addresses and asks which one" || fail "capital phrase: $out"; }
 [ "$(printf '%s\n' "$capital" | cli wallet restore capital --standard --wallet-dir "$PC2" 2>/dev/null | field Address)" = "$A" ] \
   && pass "--standard restores the standard form, which is A" || fail "--standard did not restore A"
+refused "single word" sh -c "printf 'legal\\n' | '$NODE' wallet restore one --wallet-dir '$PC2' --chain-id '$CHAIN'" \
+  && pass "a one-word secret (the first line of a pasted phrase) is refused" || fail "a one-word secret was restored"
 
 # Computer 2 sends from the restored copy; the follower verifies the settlement.
 a_before="$(balance_on "$F1" "$A")" b_before="$(balance_on "$F1" "$B")"
@@ -137,6 +139,8 @@ grep -q "Chain id:  $CHAIN" "$WORK/send.err" && grep -q "Fee:       0.00025000 A
   && grep -q "Nonce:     1" "$WORK/send.err" && grep -q "To:        $B" "$WORK/send.err" && [ ${#HASH} = 64 ] \
   && pass "send showed recipient, amount, fee, nonce and chain id, then the producer accepted $HASH" \
   || fail "send: $(cat "$WORK/send.out" "$WORK/send.err")"
+[ "$(json "d['tx_hash']" <"$PC2/sent/$HASH.json" 2>/dev/null)" = "$HASH" ] \
+  && pass "send saved the signed transfer before broadcasting it, for a safe resend" || fail "no saved copy of the sent transfer"
 confirmed_on "$F1" "$HASH" && pass "tx status on the follower: confirmed in a block it verified itself" || fail "transfer not confirmed on the follower"
 converged || fail "no convergence after the transfer"
 a_paid=$((a_before - $(balance_on "$F1" "$A"))) b_got=$(($(balance_on "$F1" "$B") - b_before))
