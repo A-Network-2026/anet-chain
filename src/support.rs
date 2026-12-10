@@ -471,18 +471,12 @@ fn show_status(dir: &Path, request: &Request, answer: &Value) -> Result<()> {
     let expected = answer["amount_sats"]
         .as_u64()
         .unwrap_or(request.amount_sats);
-    let received = answer["received_sats"].as_u64().unwrap_or_else(|| {
-        payments
-            .iter()
-            .filter_map(|payment| payment["amount_sats"].as_u64())
-            .sum()
-    });
-    let confirmations = answer["confirmations"].as_u64().or_else(|| {
-        payments
-            .iter()
-            .filter_map(|payment| payment["confirmations"].as_u64())
-            .min()
-    });
+    let received = answer["received_sats"].as_u64().unwrap_or_default();
+    let required = answer["confirmations_required"].as_u64().unwrap_or(3);
+    let confirmations = payments
+        .iter()
+        .filter_map(|payment| payment["confirmations"].as_u64())
+        .min();
     println!(
         "Request:       {} (created {})",
         request.id,
@@ -495,7 +489,7 @@ fn show_status(dir: &Path, request: &Request, answer: &Value) -> Result<()> {
         group_digits(expected)
     );
     if let Some(confirmations) = confirmations {
-        println!("Confirmations: {confirmations}");
+        println!("Confirmations: {confirmations} of {required}");
     }
     match answer
         .get("credential")
@@ -545,10 +539,9 @@ async fn claim(dir: &Path, id: &str, txid: &str, api: Option<&str>) -> Result<()
         )
         .await?;
     println!("Claimed:       {txid} for request {}", request.id);
-    println!(
-        "Status:        {}",
-        answer["status"].as_str().unwrap_or("submitted")
-    );
+    if let Some(note) = answer["note"].as_str() {
+        println!("Note:          {}", one_line(note));
+    }
     println!(
         "next: {} support status {}",
         wallet_cli::program(),
@@ -705,9 +698,9 @@ fn verify_with(credential: Value, trusted: &[&str]) -> Result<Map<String, Value>
     }
     let public_key = PublicKey::from_slice(&hex::decode(key)?)
         .map_err(|_| anyhow!("bad format: key is not a secp256k1 public key"))?;
-    let mut signature = Signature::from_compact(&hex::decode(sig)?)
+    // libsecp256k1 accepts only low-S signatures, as SPEC §4 requires.
+    let signature = Signature::from_compact(&hex::decode(sig)?)
         .map_err(|_| anyhow!("bad signature: sig is not an ECDSA signature"))?;
-    signature.normalize_s();
     Secp256k1::verification_only()
         .verify_ecdsa(&Message::from_digest(digest), &signature, &public_key)
         .map_err(|_| {
@@ -965,9 +958,19 @@ mod tests {
                             let answer = json!({
                                 "id": id,
                                 "status": "confirmed",
+                                "address": OFFICIAL_BTC_ADDRESS,
                                 "amount_sats": 1523,
+                                "amount_btc": "0.00001523",
                                 "received_sats": 1523,
-                                "confirmations": 3,
+                                "confirmed_sats": 1523,
+                                "confirmations_required": 3,
+                                "expires_at": "2026-12-11T03:51:12.000Z",
+                                "payments": [{
+                                    "txid": "ab".repeat(32),
+                                    "value_sats": 1523,
+                                    "confirmations": 4,
+                                    "match": "exact",
+                                }],
                                 "credential": credential,
                             });
                             (StatusCode::OK, Json(answer))
@@ -988,7 +991,8 @@ mod tests {
                                     Json(json!({ "error": "refused" })),
                                 );
                             }
-                            (StatusCode::OK, Json(json!({ "status": "pending" })))
+                            let note = "the status updates within a minute";
+                            (StatusCode::OK, Json(json!({ "claimed": 1, "note": note })))
                         },
                     ),
                 );
@@ -1036,6 +1040,20 @@ mod tests {
         let error = verify_supporter(fixtures["receipt"].clone()).unwrap_err();
         assert!(error.to_string().contains("receipt"), "{error}");
         let error = verify(fixtures["tampered"].clone()).unwrap_err();
+        assert!(error.to_string().starts_with("bad signature"), "{error}");
+
+        // The same signature with s replaced by n - s (high-S) is refused (SPEC §4).
+        let mut high = fixtures["supporter"].clone();
+        let mut compact = hex::decode(high["sig"].as_str().unwrap()).unwrap();
+        let order = secp256k1::constants::CURVE_ORDER;
+        let mut borrow = 0i16;
+        for i in (0..32).rev() {
+            let diff = i16::from(order[i]) - i16::from(compact[32 + i]) - borrow;
+            borrow = i16::from(diff < 0);
+            compact[32 + i] = diff.rem_euclid(256) as u8;
+        }
+        high["sig"] = json!(hex::encode(compact));
+        let error = verify(high).unwrap_err();
         assert!(error.to_string().starts_with("bad signature"), "{error}");
 
         // Signed correctly, but with a key this build does not trust.

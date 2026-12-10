@@ -98,9 +98,9 @@ A credential is a JSON object signed with the payment service's secp256k1 key.
 |---|---|
 | `GET /support/config` | `enabled`, `network`, `address`, `supporter_usd`, `btc_usd`, `fee_estimate`, `confirmations`, `credential_keys`, `quote_minutes` |
 | `POST /support/supporter` | body `{ name?, public? }` → `{ id, token, address, amount_sats, btc_usd, expires_at, bip21 }`; 5 per 10 minutes per IP |
-| `GET /support/supporter/:id` | header `x-support-token` → status, matched payments, `credential` once confirmed |
-| `POST /support/supporter/:id/claim` | header `x-support-token`, body `{ txid }` |
-| `GET /support/receipt/:txid` | signed donation receipt once the transaction has 3 confirmations |
+| `GET /support/supporter/:id` | header `x-support-token` → `{ id, status, address, amount_sats, amount_btc, received_sats, confirmed_sats, confirmations_required, expires_at, bip21, payments: [{ txid, value_sats, confirmations, match }] }`, plus `credential` and `code` once confirmed. `status`: `awaiting`, `pending`, `confirming`, `confirmed`, `underpaid` or `expired` |
+| `POST /support/supporter/:id/claim` | header `x-support-token`, body `{ txid }` → `{ claimed, note }` |
+| `GET /support/receipt/:txid` | `{ receipt, confirmations }` once the transaction has 3 confirmations; `409` with `confirmations` before |
 | `GET /support/transparency` | received, spent and balance of the address (both sources must agree), supporter and donation totals, public supporters |
 
 BIP 21 URI: `bitcoin:<address>?amount=<BTC, 8 decimals>&label=A%20Network`. Supporter requests use
@@ -118,7 +118,7 @@ the label `A%20Network%20supporter`.
 | `support restore FILE\|CODE` | no | verifies a credential offline and saves it on this device |
 
 - Data lives in `<wallet-dir>/support/`.
-- After the first `wallet create` or `wallet restore` on a terminal, ANET Core prints the support
+- After the first `wallet new` or `wallet restore` on a terminal, ANET Core prints the support
   options once and never again. It never waits for an answer.
 - If the payment service is unreachable, only `become`, `status` and `claim` fail, with a clear
   message. Nothing else depends on it.
