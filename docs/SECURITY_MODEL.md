@@ -84,6 +84,7 @@ them. A dishonest or compromised producer could misuse them within those caps.
 | Activation clawbacks | the coins leave supply | that the wallet really lost eligibility |
 | NFT Identity records | one per wallet, owner-signed claim | that the off-chain payment happened |
 | Fee recipients (`miners`) | amounts and split | that the list is the real validator set (proposal H4) |
+| Per-account balances (`account_state_changes`) | every signed payment is authorized for its exact amount, no signed transfer overdraws, escrow is backed, supply is conserved | that every other balance change comes from an operation (proposal H5) |
 | Migration sweeps (`migration_sweep`, unsigned, admin-gated) | balance and supply | that the legacy and new wallets belong to the same person. Retired in 0.7.1 (H3): refused from height 48,000 |
 | Pi settlement markers (`pi_settlement`, 1 ANTS + fee, unsigned) | balance and supply | that a Pi payment happened. Retired in 0.7.1 (H3): refused from height 48,000 |
 | Bridge credits | rejected after the issuance checkpoint (H2): the bridge is one-way | — |
@@ -98,7 +99,8 @@ its only unsigned transfers are before the issuance checkpoint (block position 4
 | H1 | Followers require sequential transfer nonces (the producer's own rule) | in 0.7.0 (deployed 10 Dec 2026); every mainnet block passes |
 | H2 | Followers reject bridge credits after the issuance checkpoint (one-way bridge) | in 0.7.0 (deployed 10 Dec 2026); no mainnet block affected |
 | H3 | Migration sweeps and Pi settlement markers: retire them | in 0.7.1: the producer no longer creates them (both routes answer 410); followers refuse them from height 48,000. History: 4 sweeps (heights 4,768 to 4,770), no Pi settlement |
-| H4 | Followers derive the validator set from on-chain session counts and check `miners` against it | proposal, owner decision |
+| H4 | Followers derive the validator set from on-chain session counts and check `miners` against it | proposal, owner decision (draft: [docs/aips/aip-3.md](aips/aip-3.md)) |
+| H5 | Followers attribute every balance change in `account_state_changes` to an operation (transfer, fee share, activation, DEX, escrow) and reject any other | proposal (see `docs/aips/aip-3.md` §8, question 5) |
 | T1 | AIP-2 blocks dated more than 2 hours ahead of a follower's clock wait until the clock catches up | implemented, inactive with AIP-2 |
 
 ## 8. For exchanges
