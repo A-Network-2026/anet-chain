@@ -150,8 +150,9 @@ jobs:
               failed=1
               continue
             fi
-            # Compare one block: the newest position that both nodes have.
-            position=$(( (count < ref_count ? count : ref_count) - 1 ))
+            # Compare one block, one behind the newest position that both nodes have: a node can
+            # count a block in /sync/head a moment before it serves it.
+            position=$(( (count < ref_count ? count : ref_count) - 2 ))
             ours=$(hash_at "$ref" "$position") || ours=""
             theirs=$(hash_at "$node" "$position") || theirs=""
             if [ -z "$ours" ] || [ -z "$theirs" ]; then

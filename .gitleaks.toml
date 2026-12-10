@@ -72,3 +72,14 @@ targetRules = ["generic-api-key"]
 regexes = [
   '''^ANETED62BE26BFE1EA104F57CBC2D0CAF5E647C7$''',
 ]
+
+# Support A Network credential test vectors (test-fixtures/support/credentials.json): the
+# public key of the TEST signing key derived from the published seed
+# "anet-support-TEST-ONLY-seed-never-trusted-in-production". It is a public key, never
+# trusted outside tests (docs/support/SPEC.md §4).
+[[allowlists]]
+description = "Public key of the support credential TEST key (public test vector)"
+targetRules = ["generic-api-key"]
+regexes = [
+  '''^032d049b28183a868f3b52be997b8b7f39848eb6d4dd842c5641b3026ed2a0d3ad$''',
+]
