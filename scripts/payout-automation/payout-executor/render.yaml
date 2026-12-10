@@ -7,6 +7,11 @@ services:
     buildCommand: npm install
     startCommand: npm start
     healthCheckPath: /health
+    # Paid request ids must survive deploys (see EXECUTOR_STATE_PATH below).
+    disk:
+      name: executor-state
+      mountPath: /var/data
+      sizeGB: 1
     envVars:
       - key: PORT
         value: 10000
@@ -24,5 +29,7 @@ services:
         value: m/44'/60'/0'/0/0
       - key: USDC_DECIMALS
         value: 6
+      - key: EXECUTOR_STATE_PATH
+        value: /var/data/executor-state.json
       - key: ALLOW_DRY_RUN
         value: true

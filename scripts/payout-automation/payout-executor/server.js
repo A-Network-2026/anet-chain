@@ -32,7 +32,9 @@ if (!ALLOW_DRY_RUN) {
 const app = express();
 app.use(express.json({ limit: "256kb" }));
 
-const statePath = path.join(__dirname, "executor-state.json");
+// Paid request ids must survive restarts and deploys, or a retried request is
+// paid twice: point this at a persistent disk in production.
+const statePath = process.env.EXECUTOR_STATE_PATH || path.join(__dirname, "executor-state.json");
 
 function loadState() {
   if (!fs.existsSync(statePath)) {
@@ -42,6 +44,7 @@ function loadState() {
 }
 
 function saveState(state) {
+  fs.mkdirSync(path.dirname(statePath), { recursive: true });
   fs.writeFileSync(statePath, JSON.stringify(state, null, 2), "utf8");
 }
 
@@ -282,5 +285,5 @@ app.post("/execute", ensureAuth, async (req, res) => {
 });
 
 app.listen(PORT, () => {
-  console.log(`payout executor listening on :${PORT}`);
+  console.log(`payout executor listening on :${PORT} (state file ${statePath})`);
 });
