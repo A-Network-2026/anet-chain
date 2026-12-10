@@ -96,7 +96,7 @@ A credential is a JSON object signed with the payment service's secp256k1 key.
 
 | Method and path | Purpose |
 |---|---|
-| `GET /support/config` | `enabled`, `network`, `address`, `supporter_usd`, `btc_usd`, `fee_estimate`, `confirmations`, `credential_keys`, `quote_minutes` |
+| `GET /support/config` | `enabled`, `network`, `address` (`null` while the service is switched off), `supporter_usd`, `btc_usd`, `fee_estimate`, `confirmations`, `credential_keys`, `quote_minutes`, `last_cycle` |
 | `POST /support/supporter` | body `{ name?, public? }` → `{ id, token, address, amount_sats, btc_usd, expires_at, bip21 }`; 5 per 10 minutes per IP |
 | `GET /support/supporter/:id` | header `x-support-token` → `{ id, status, address, amount_sats, amount_btc, received_sats, confirmed_sats, confirmations_required, expires_at, bip21, payments: [{ txid, value_sats, confirmations, match }] }`, plus `credential` and `code` once confirmed. `status`: `awaiting`, `pending`, `confirming`, `confirmed`, `underpaid` or `expired` |
 | `POST /support/supporter/:id/claim` | header `x-support-token`, body `{ txid }` → `{ claimed, note }` |

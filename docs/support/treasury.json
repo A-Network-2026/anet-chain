@@ -1,0 +1,15 @@
+{
+  "address": "bc1qyzdee7vhlcu87calyc4e00ez8l5gh2778tjvn7",
+  "network": "bitcoin",
+  "statement": "A Network official Bitcoin donation address: bc1qyzdee7vhlcu87calyc4e00ez8l5gh2778tjvn7 (2026-12-11)",
+  "signature": "AkgwRQIhAO3KzBZRuJh1cCZtjiz1huQKI48Uofx39cmntLmZJAUFAiAIhjpkxZTpDJirUsb5ZnMJfBwr16nBNWcWvgfNZxp8KgEhA4E+SSjnwGogjqifRFNcSYrpISP+v9aqy+B7kjuOF047",
+  "signature_format": "BIP-322 simple (base64 witness)",
+  "public_key": "03813e4928e7c06a208ea89f44535c498ae92123febfd6aacbe07b923b8e174e3b",
+  "signed_on": "2026-12-11",
+  "signed_by": "the owner of A Network LLC, with the wallet that controls the address",
+  "verify": {
+    "check": "The signature is valid for exactly this address and statement, and hash160(public_key) equals the address's witness program.",
+    "sparrow_wallet": "Tools > Sign/Verify Message: paste the address, the statement and the signature, then Verify (BIP-322).",
+    "bip322_js": "npm install bip322-js; node -e \"console.log(require('bip322-js').Verifier.verifySignature(ADDRESS, STATEMENT, SIGNATURE))\""
+  }
+}
