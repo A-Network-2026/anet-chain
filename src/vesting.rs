@@ -48,9 +48,13 @@ struct Activation {
     height: u64,
 }
 
-/// Published activation heights. Changing an entry is a consensus change;
-/// none is published while AIP-2 is a draft.
-const ACTIVATIONS: &[Activation] = &[];
+/// Published activation heights. Changing an entry is a consensus change.
+/// Mainnet: 48,000, published in release 0.7.1 with the owner's approval
+/// (10 December 2026); see `docs/aips/aip-2-activation.md`.
+const ACTIVATIONS: &[Activation] = &[Activation {
+    chain_id: activation::CHAIN_ID,
+    height: 48_000,
+}];
 
 #[cfg(test)]
 pub const TEST_CHAIN: &str = "anet-aip2-test";

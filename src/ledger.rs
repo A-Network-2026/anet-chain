@@ -361,12 +361,30 @@ impl LedgerVerifier {
     /// Each signed transfer must carry its sender's next nonce, the producer's
     /// own rule (`state::rebuild_account_nonces`), so no block can replay a
     /// transfer. After the issuance checkpoint no treasury bridge credit is
-    /// valid: the bridge is one-way and the producer refuses them.
+    /// valid: the bridge is one-way and the producer refuses them. From the
+    /// AIP-2 activation height no Pi settlement marker or migration re-sweep
+    /// is valid either (H3): unsigned, they could only be taken on trust, and
+    /// release 0.7.1 retired both.
     fn check_transfers(&mut self, position: u64, block: &Block, strict: bool) -> Result<()> {
+        let retired = self
+            .vesting
+            .activation_height()
+            .is_some_and(|height| block.block_height >= height);
         for transaction in &block.transactions {
             if strict && transaction.is_legacy_unsigned() && transaction.tx_type == "bridge_credit"
             {
                 bail!("block at position {position} contains a bridge credit, which the one-way bridge refuses");
+            }
+            if retired
+                && matches!(
+                    transaction.tx_type.as_str(),
+                    "pi_settlement" | "migration_sweep"
+                )
+            {
+                bail!(
+                    "block at position {position} contains a {} transaction, retired from the AIP-2 activation height",
+                    transaction.tx_type
+                );
             }
             if transaction.nonce == 0 {
                 continue;
@@ -1922,5 +1940,51 @@ mod tests {
             .check_transfers(3, &with(vec![credit]), true)
             .unwrap_err();
         assert!(error.to_string().contains("one-way bridge"), "{error}");
+    }
+
+    #[test]
+    fn followers_refuse_retired_system_transactions_from_the_aip2_height() {
+        use crate::vesting::{TEST_CHAIN, TEST_HEIGHT};
+        let system = |tx_type: &str, memo: &str| crate::transaction::Transaction {
+            tx_type: tx_type.to_owned(),
+            from: wallet(KEY_A),
+            to: wallet(KEY_B),
+            amount_ants: 1,
+            fee_ants: crate::transaction::MIN_FEE_ANTS,
+            nonce: 0,
+            memo: memo.to_owned(),
+            timestamp: Utc::now(),
+            chain_id: TEST_CHAIN.to_owned(),
+            payload: json!({}),
+            signature: String::new(),
+            tx_hash: String::new(),
+        };
+        let mut ledger = LedgerVerifier::new(TEST_CHAIN);
+        for transaction in [
+            system(
+                "pi_settlement",
+                "Pi Payment Settlement: paymentId=p1, txid=t1, amount=1",
+            ),
+            system("migration_sweep", "migration-sweep"),
+        ] {
+            let at = |height| {
+                let mut block = block(height, 0, Vec::new(), Vec::new(), HashMap::new());
+                block.transactions = vec![transaction.clone()];
+                block
+            };
+            ledger
+                .check_transfers(5, &at(TEST_HEIGHT - 1), true)
+                .unwrap();
+            let error = ledger
+                .check_transfers(6, &at(TEST_HEIGHT), true)
+                .unwrap_err();
+            assert!(
+                error.to_string().contains(&format!(
+                    "contains a {} transaction, retired",
+                    transaction.tx_type
+                )),
+                "{error}"
+            );
+        }
     }
 }

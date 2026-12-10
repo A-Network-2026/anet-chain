@@ -3,7 +3,7 @@
 | Field | Value |
 |---|---|
 | Kind | Consensus (vesting enforcement) and producer admission rules |
-| Status | Draft for owner and community review, 2026-12-08. Implemented behind an unpublished activation height (§8); not active |
+| Status | Approved by the owner on 2026-12-10. Activation height 48,000 published in release 0.7.1 (§8 decisions as implemented); active from that block, projected around 2026-12-14 |
 | Activation | A block height set by the implementing release, after approval and a sealed whitepaper amendment; before bridge export is enabled and before any native exchange integration |
 | Changes to supply, issuance or the vesting schedule | None |
 

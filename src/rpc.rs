@@ -588,24 +588,6 @@ struct DexUnwrapResponse {
 }
 
 #[derive(Debug, Deserialize)]
-struct PiSettlementRequest {
-    pi_payment_id: String,
-    pi_txid: String,
-    pi_amount: String,
-    from_address: String,
-    to_address: String,
-}
-
-#[derive(Debug, Serialize)]
-struct PiSettlementResponse {
-    ok: bool,
-    pi_payment_id: String,
-    pi_txid: String,
-    transaction_recorded: bool,
-    block_event: String,
-}
-
-#[derive(Debug, Deserialize)]
 struct Anrc20CreateRequest {
     auth: SignedActionAuthorization,
     symbol: String,
@@ -1067,7 +1049,7 @@ pub async fn run_server(state: SharedState, bind_addr: SocketAddr) -> Result<()>
         )
         .route(
             "/admin/wallet/migrate-legacy/resweep",
-            post(post_admin_wallet_migrate_resweep),
+            post(retired_system_transaction),
         )
         .route("/dex/wrap", post(post_dex_wrap))
         .route("/dex/unwrap", post(post_dex_unwrap))
@@ -1140,7 +1122,7 @@ pub async fn run_server(state: SharedState, bind_addr: SocketAddr) -> Result<()>
             "/ui/activity",
             post(post_app_activity).layer(DefaultBodyLimit::max(APP_ACTIVITY_BODY_LIMIT)),
         )
-        .route("/pi/settlement", post(post_pi_settlement))
+        .route("/pi/settlement", post(retired_system_transaction))
         .route("/web2/account/:address", get(get_web2_account))
         .route("/account/full/:address", get(get_full_account))
         .route("/stats/investor", get(get_investor_metrics))
@@ -4210,82 +4192,6 @@ async fn get_stranded_migrations(
 }
 
 #[derive(Debug, Deserialize)]
-struct AdminWalletMigrateResweepRequest {
-    legacy_address: String,
-    admin_key: String,
-}
-
-#[derive(Debug, Serialize)]
-struct AdminWalletMigrateResweepResponse {
-    legacy_address: String,
-    secp_address: String,
-    swept_ants: u64,
-    swept_anet: String,
-    status: &'static str,
-}
-
-/// Admin-only recovery for funds credited to a legacy address *after* it was
-/// already migrated (which the one-shot reveal flow cannot move). Moves the
-/// legacy's current balance to the secp recorded in the proven `revealed`
-/// migration row — the destination comes from that row, never from the
-/// request, so funds can only reach the wallet that already proved ownership of
-/// this legacy address. Durable: emits a real block transaction reproduced on
-/// replay, and marks the secp bridge-funded so the recovered ANET is spendable.
-async fn post_admin_wallet_migrate_resweep(
-    headers: HeaderMap,
-    AxumState(context): AxumState<RpcContext>,
-    Json(request): Json<AdminWalletMigrateResweepRequest>,
-) -> Result<(StatusCode, Json<AdminWalletMigrateResweepResponse>), (StatusCode, Json<ApiError>)> {
-    migration_enabled()?;
-    if request_prefers_html(&headers) {
-        return Err(bad_request(
-            "HTML requests are not supported for this endpoint",
-        ));
-    }
-    let expected_key = migration_admin_key_required()?;
-    if !constant_time_key_eq(request.admin_key.trim(), &expected_key) {
-        return Err(unauthorized("invalid admin key".to_owned()));
-    }
-
-    let legacy = normalize_anet_addr(&request.legacy_address);
-    let chain_db = {
-        let state = context.state.read().await;
-        state.chain_db.clone()
-    };
-    let row = db::get_wallet_migration(chain_db.as_ref(), &legacy)
-        .await
-        .map_err(service_unavailable)?
-        .ok_or_else(|| bad_request("no migration row for this legacy_address".to_owned()))?;
-    if row.status != "revealed" {
-        return Err(bad_request(format!(
-            "legacy migration is not in 'revealed' status (status={})",
-            row.status
-        )));
-    }
-    let secp = normalize_anet_addr(&row.secp_address);
-
-    let swept_ants = {
-        let mut state = context.state.write().await;
-        state
-            .sweep_legacy_balance_to_secp(&legacy, &secp)
-            .map_err(bad_request)?
-    };
-
-    tracing::info!(legacy = %legacy, secp = %secp, swept_ants, "wallet migration re-sweep queued");
-
-    Ok((
-        StatusCode::OK,
-        Json(AdminWalletMigrateResweepResponse {
-            swept_anet: state::format_anet_fixed(swept_ants),
-            legacy_address: legacy,
-            secp_address: secp,
-            swept_ants,
-            status: "swept",
-        }),
-    ))
-}
-
-#[derive(Debug, Deserialize)]
 struct AdminWalletMigrateCancelRequest {
     legacy_address: String,
     admin_key: String,
@@ -5273,143 +5179,6 @@ async fn get_creator_nft_listings(
     Ok(Json(creator_nft::page_json(
         None, "listings", total, page, listings,
     )))
-}
-
-async fn post_pi_settlement(
-    headers: HeaderMap,
-    AxumState(context): AxumState<RpcContext>,
-    Json(request): Json<PiSettlementRequest>,
-) -> Result<impl IntoResponse, (StatusCode, Json<ApiError>)> {
-    if request_prefers_html(&headers) {
-        return Err(bad_request(anyhow::anyhow!(
-            "HTML requests are not supported for this endpoint"
-        )));
-    }
-
-    let settlement_key = std::env::var("PI_SETTLEMENT_KEY").unwrap_or_default();
-    if settlement_key.trim().is_empty() {
-        return Err(service_unavailable(
-            "PI_SETTLEMENT_KEY is not configured".to_owned(),
-        ));
-    }
-    let provided = headers
-        .get("x-pi-settlement-key")
-        .and_then(|v| v.to_str().ok())
-        .unwrap_or("");
-    if !constant_time_key_eq(provided.trim(), settlement_key.trim()) {
-        return Err(unauthorized("invalid settlement key".to_owned()));
-    }
-
-    // Validate request fields
-    let pi_payment_id = request.pi_payment_id.trim();
-    let pi_txid = request.pi_txid.trim();
-    let pi_amount = request.pi_amount.trim();
-    let from_address = request.from_address.trim().to_uppercase();
-    let to_address = request.to_address.trim().to_uppercase();
-
-    if pi_payment_id.is_empty() {
-        return Err(bad_request(anyhow::anyhow!("pi_payment_id is required")));
-    }
-    if pi_payment_id.len() > 32
-        || !pi_payment_id
-            .chars()
-            .all(|ch| ch.is_ascii_alphanumeric() || matches!(ch, '-' | '_' | '.'))
-    {
-        return Err(bad_request(anyhow::anyhow!(
-            "pi_payment_id must be at most 32 characters using A-Z, a-z, 0-9, -, _ or ."
-        )));
-    }
-    if pi_txid.is_empty() {
-        return Err(bad_request(anyhow::anyhow!("pi_txid is required")));
-    }
-    if pi_txid.len() > 32
-        || !pi_txid
-            .chars()
-            .all(|ch| ch.is_ascii_alphanumeric() || matches!(ch, '-' | '_' | '.'))
-    {
-        return Err(bad_request(anyhow::anyhow!(
-            "pi_txid must be at most 32 characters using A-Z, a-z, 0-9, -, _ or ."
-        )));
-    }
-    if pi_amount.is_empty() {
-        return Err(bad_request(anyhow::anyhow!("pi_amount is required")));
-    }
-    if pi_amount.len() > 32 {
-        return Err(bad_request(anyhow::anyhow!(
-            "pi_amount must be 32 characters or fewer"
-        )));
-    }
-    // Validate pi_amount is a finite positive number to prevent injection of
-    // non-numeric strings (e.g. "999999999999999999999" overflow, NaN, Inf).
-    let pi_amount_val: f64 = pi_amount
-        .parse()
-        .map_err(|_| bad_request(anyhow::anyhow!("pi_amount must be a valid number")))?;
-    if !pi_amount_val.is_finite() || pi_amount_val <= 0.0 {
-        return Err(bad_request(anyhow::anyhow!(
-            "pi_amount must be a positive finite number"
-        )));
-    }
-    if from_address.is_empty() {
-        return Err(bad_request(anyhow::anyhow!("from_address is required")));
-    }
-    if to_address.is_empty() {
-        return Err(bad_request(anyhow::anyhow!("to_address is required")));
-    }
-
-    let mut state = context.state.write().await;
-    state
-        .record_pi_settlement(
-            pi_payment_id,
-            pi_txid,
-            pi_amount,
-            &from_address,
-            &to_address,
-        )
-        .map_err(bad_request)?;
-
-    // Get current block height (will increment when block is created)
-    let current_block_height = state.blocks.last().map(|b| b.block_height).unwrap_or(0);
-
-    drop(state); // Release lock before making external call
-
-    // Notify Pi backend asynchronously (fire-and-forget to not block response)
-    let pi_backend_url = std::env::var("PI_BACKEND_URL")
-        .unwrap_or_else(|_| "https://pi-backend-q2ye.onrender.com".to_owned());
-    let pi_payment_id_clone = pi_payment_id.to_string();
-    let pi_txid_clone = pi_txid.to_string();
-    let pi_amount_clone = pi_amount.to_string();
-    let from_address_clone = from_address.clone();
-    let to_address_clone = to_address.clone();
-
-    tokio::spawn(async move {
-        let settlement_payload = serde_json::json!({
-            "pi_payment_id": pi_payment_id_clone,
-            "pi_txid": pi_txid_clone,
-            "pi_amount": pi_amount_clone,
-            "from_address": from_address_clone,
-            "to_address": to_address_clone,
-            "l1_block_height": current_block_height,
-            "l1_block_event": "Pi: Payment Settlement"
-        });
-
-        let client = reqwest::Client::new();
-        let _ = client
-            .post(format!("{pi_backend_url}/api/pi/settlement/record"))
-            .json(&settlement_payload)
-            .send()
-            .await;
-    });
-
-    Ok((
-        StatusCode::OK,
-        Json(PiSettlementResponse {
-            ok: true,
-            pi_payment_id: pi_payment_id.to_owned(),
-            pi_txid: pi_txid.to_owned(),
-            transaction_recorded: true,
-            block_event: "Pi: Payment Settlement".to_owned(),
-        }),
-    ))
 }
 
 async fn get_web2_account(
@@ -8416,6 +8185,20 @@ fn service_unavailable(error: impl ToString) -> (StatusCode, Json<ApiError>) {
         StatusCode::SERVICE_UNAVAILABLE,
         Json(ApiError {
             error: error.to_string(),
+        }),
+    )
+}
+
+/// Pi settlement markers and migration re-sweeps were unsigned transactions
+/// that followers could only take on trust (`docs/SECURITY_MODEL.md`, H3).
+/// Release 0.7.1 retired them, and followers refuse both from the AIP-2
+/// activation height.
+async fn retired_system_transaction() -> (StatusCode, Json<ApiError>) {
+    (
+        StatusCode::GONE,
+        Json(ApiError {
+            error: "retired in 0.7.1: the chain no longer records Pi settlement markers or migration re-sweeps"
+                .to_owned(),
         }),
     )
 }

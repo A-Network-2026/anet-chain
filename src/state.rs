@@ -2209,84 +2209,6 @@ impl NodeState {
         }
     }
 
-    /// Durably sweep the *current* ANTS balance of an already-migrated legacy
-    /// address to its bound secp address.
-    ///
-    /// Unlike [`NodeState::migrate_legacy_to_secp`] — which mutates account
-    /// state in memory only and is therefore lost on replay — this records a
-    /// real block transaction, exactly like [`NodeState::queue_bridge_credit`],
-    /// so the move is reproduced deterministically on every restart. It exists
-    /// to recover funds credited to a legacy address *after* it was migrated
-    /// (e.g. a wANET bridge credit), which the one-shot reveal flow cannot move.
-    ///
-    /// The destination is the secp recorded in the proven (revealed) migration
-    /// row, so funds can only ever land on the wallet that already proved
-    /// ownership of this legacy address. The secp is marked bridge-funded so the
-    /// recovered (paid-for) ANET stays spendable without the session gate. The
-    /// `fee_ants` minimum is paid from the swept balance to block producers, as
-    /// with any transaction. Returns the ANTS amount credited to the secp.
-    pub fn sweep_legacy_balance_to_secp(&mut self, legacy: &str, secp: &str) -> Result<u64> {
-        let legacy_norm = legacy.trim().to_uppercase();
-        let secp_norm = secp.trim().to_uppercase();
-        if legacy_norm == secp_norm {
-            return Err(anyhow!("legacy and secp addresses must differ"));
-        }
-        if !crate::transaction::is_valid_anet_wallet(&legacy_norm)
-            || !crate::transaction::is_valid_anet_wallet(&secp_norm)
-        {
-            return Err(anyhow!(
-                "legacy and secp addresses must be valid ANET wallets"
-            ));
-        }
-
-        let balance = self
-            .accounts
-            .get(&legacy_norm)
-            .map(|account| account.ants_balance)
-            .unwrap_or(0);
-        let fee_ants = crate::transaction::MIN_FEE_ANTS;
-        if balance <= fee_ants {
-            return Err(anyhow!(
-                "legacy balance ({balance} ANTS) is not greater than the minimum fee ({fee_ants}); nothing to sweep"
-            ));
-        }
-        let amount_ants = balance - fee_ants;
-
-        // A legacy (unsigned) transaction, identical in shape to a bridge
-        // credit: `Transaction::validate` accepts it on `validate_basic` alone
-        // and `rebuild_account_nonces` skips `nonce == 0`. On replay the
-        // earlier bridge-credit transaction re-funds the legacy first, then
-        // this debits it, so live and replay state stay byte-identical.
-        let memo = format!("{MIGRATION_SWEEP_MEMO_PREFIX}{legacy_norm}");
-        let sweep_tx = Transaction {
-            tx_type: "migration_sweep".to_owned(),
-            from: legacy_norm.clone(),
-            to: secp_norm.clone(),
-            amount_ants,
-            fee_ants,
-            nonce: 0,
-            memo,
-            timestamp: Utc::now(),
-            chain_id: self.chain_id.clone(),
-            payload: serde_json::Value::Object(serde_json::Map::new()),
-            signature: String::new(),
-            tx_hash: String::new(),
-        };
-        self.mempool.push(sweep_tx);
-
-        // The recovered balance is paid-for value (it originated from a bridge
-        // credit), so keep it spendable on the secp side without the session
-        // gate. Durable across restarts via `collect_bridge_funded_accounts`.
-        self.bridge_funded_accounts.insert(secp_norm.clone());
-
-        self.pending_block_event = Some(format!(
-            "WalletMigrationResweep: {legacy_norm} -> {secp_norm} ants={amount_ants}"
-        ));
-        self.pending_state_commit = true;
-
-        Ok(amount_ants)
-    }
-
     pub fn dex_create_pool(
         &mut self,
         provider: &str,
@@ -2812,106 +2734,6 @@ impl NodeState {
             amount_out: amount_out.to_string(),
             fee_paid: fee_paid.to_string(),
         })
-    }
-
-    pub fn record_pi_settlement(
-        &mut self,
-        pi_payment_id: &str,
-        pi_txid: &str,
-        pi_amount: &str,
-        from_address: &str,
-        to_address: &str,
-    ) -> Result<()> {
-        // Validate addresses
-        if !crate::transaction::is_valid_anet_wallet(from_address) {
-            return Err(anyhow!(
-                "invalid from address for Pi settlement transaction"
-            ));
-        }
-        if !crate::transaction::is_valid_anet_wallet(to_address) {
-            return Err(anyhow!("invalid to address for Pi settlement transaction"));
-        }
-
-        let payment_marker = format!("Pi Payment Settlement: paymentId={pi_payment_id},");
-        let txid_marker = format!(", txid={pi_txid},");
-        let already_recorded = self
-            .mempool
-            .iter()
-            .chain(
-                self.blocks
-                    .iter()
-                    .flat_map(|block| block.transactions.iter()),
-            )
-            .any(|transaction| {
-                transaction.memo.starts_with(&payment_marker)
-                    || transaction.memo.contains(&txid_marker)
-            });
-        if already_recorded {
-            return Err(anyhow!("Pi payment has already been recorded"));
-        }
-
-        // Create a settlement transaction recording Pi payment details
-        let memo = format!(
-            "Pi Payment Settlement: paymentId={pi_payment_id}, txid={pi_txid}, amount={pi_amount}"
-        );
-
-        let tx = crate::transaction::Transaction {
-            tx_type: "pi_settlement".to_owned(),
-            from: from_address.to_uppercase(),
-            to: to_address.to_uppercase(),
-            amount_ants: 1, // Minimal transfer to keep the settlement ledger-visible as a transaction
-            fee_ants: 1_000, // Preserve minimum fee policy
-            nonce: 0,
-            memo,
-            timestamp: Utc::now(),
-            chain_id: self.chain_id.clone(),
-            payload: serde_json::Value::Object(serde_json::Map::new()),
-            signature: String::new(),
-            tx_hash: String::new(),
-        };
-        tx.validate()?;
-
-        // Ensure the sender can cover settlement debit by topping up from system fee reserve when needed.
-        let total_debit = tx.total_debit()?;
-        let mut next_accounts = self.accounts.clone();
-        let sender_balance = next_accounts
-            .get(&tx.from)
-            .ok_or_else(|| anyhow!("sender account not found for Pi settlement transaction"))?
-            .ants_balance;
-        if sender_balance < total_debit {
-            let deficit = total_debit - sender_balance;
-            // AIP-2: locked fee coins in the reserve unlock only with time.
-            let reserve_locked = self.locked_now(SYSTEM_FEE_RESERVE_ADDRESS);
-            let reserve = next_accounts
-                .get_mut(SYSTEM_FEE_RESERVE_ADDRESS)
-                .ok_or_else(|| anyhow!("system fee reserve account not found"))?;
-            if reserve.ants_balance.saturating_sub(reserve_locked) < deficit {
-                return Err(anyhow!(
-                    "insufficient fee reserve to backfill Pi settlement sender balance"
-                ));
-            }
-            reserve.ants_balance = reserve
-                .ants_balance
-                .checked_sub(deficit)
-                .ok_or_else(|| anyhow!("fee reserve underflow while funding Pi settlement"))?;
-
-            let sender = next_accounts
-                .get_mut(&tx.from)
-                .ok_or_else(|| anyhow!("sender account not found for Pi settlement transaction"))?;
-            sender.ants_balance = sender
-                .ants_balance
-                .checked_add(deficit)
-                .ok_or_else(|| anyhow!("sender balance overflow while funding Pi settlement"))?;
-            sender.activated_ants = sender.activated_ants.saturating_add(deficit);
-            sender.total_activated_ants = sender.total_activated_ants.saturating_add(deficit);
-        }
-
-        self.accounts = next_accounts;
-        self.mempool.push(tx);
-        self.pending_block_event = Some("Pi: Payment Settlement".to_string());
-        self.pending_state_commit = true;
-
-        Ok(())
     }
 
     pub fn anrc20_list_tokens(&self) -> Vec<Anrc20TokenView> {
@@ -3779,10 +3601,11 @@ fn resolve_forwarded_recipient(
     migrated_secp.get(requested).cloned()
 }
 
-/// True when `transaction` is a durable legacy -> secp migration re-sweep (see
-/// [`NodeState::sweep_legacy_balance_to_secp`]). The destination (`to`) of such
-/// a transaction holds recovered paid-for ANET and inherits the bridge-funded
-/// spend exemption, just like a direct bridge credit.
+/// True when `transaction` is a durable legacy -> secp migration re-sweep, the
+/// admin recovery retired in 0.7.1 (mainnet has four, at heights 4,768 to
+/// 4,770). The destination (`to`) of such a transaction holds recovered
+/// paid-for ANET and inherits the bridge-funded spend exemption, just like a
+/// direct bridge credit.
 fn is_migration_sweep_tx(transaction: &Transaction) -> bool {
     transaction.tx_type == "migration_sweep"
         && transaction.nonce == 0

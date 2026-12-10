@@ -3,8 +3,8 @@
 | Field | Value |
 |---|---|
 | Proposal for | [AIP-2](aip-2.md): vesting follows the coins; unlocked ANET moves freely |
-| Status | Draft for the owner, 2026-12-08. No height is published; this document proposes how to choose one |
-| Needs before a height is published | The owner's approval of AIP-2 and its §8 decisions, the sealed whitepaper amendment, an independent review |
+| Status | **Height published: *H* = 48,000** (release 0.7.1, owner approval 2026-12-10). Projected around 2026-12-14 04:30 UTC at the 7-day rate of 308 blocks a day; between 13 and 16 December if the rate changes by 40%. Drafted 2026-12-08 |
+| Needs before a height is published | The owner's approval of AIP-2 and its §8 decisions (given 2026-12-10), the sealed whitepaper amendment (drafted; awaiting the owner), an independent review (the owner chose to activate without it) |
 | Kind of change | Soft fork for followers; producer admission changes (§3) |
 
 ## 1. Facts this proposal relies on (2026-12-08)

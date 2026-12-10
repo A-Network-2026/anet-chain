@@ -1,8 +1,9 @@
 # Security model: double spending, replay, cloning and finality
 
 What protects ANET balances today, who is trusted for what, and what an exchange or node operator
-should rely on. Status: release 0.7.0, which adds the follower hardening H1 and H2 (below); not
-yet published or deployed. Rules that are implemented but not active on mainnet are marked.
+should rely on. Status: release 0.7.1. Release 0.7.0 added the follower hardening H1 and H2 (deployed
+10 December 2026); 0.7.1 retires the unsigned system transactions of H3 and publishes the AIP-2
+activation height (48,000). Rules that are implemented but not yet active on mainnet are marked.
 
 ## 1. Who does what
 
@@ -83,8 +84,8 @@ them. A dishonest or compromised producer could misuse them within those caps.
 | Activation clawbacks | the coins leave supply | that the wallet really lost eligibility |
 | NFT Identity records | one per wallet, owner-signed claim | that the off-chain payment happened |
 | Fee recipients (`miners`) | amounts and split | that the list is the real validator set (proposal H4) |
-| Migration sweeps (`migration_sweep`, unsigned, admin-gated) | balance and supply | that the legacy and new wallets belong to the same person (proposal H3) |
-| Pi settlement markers (`pi_settlement`, 1 ANTS + fee, unsigned) | balance and supply | that a Pi payment happened (proposal H3) |
+| Migration sweeps (`migration_sweep`, unsigned, admin-gated) | balance and supply | that the legacy and new wallets belong to the same person. Retired in 0.7.1 (H3): refused from height 48,000 |
+| Pi settlement markers (`pi_settlement`, 1 ANTS + fee, unsigned) | balance and supply | that a Pi payment happened. Retired in 0.7.1 (H3): refused from height 48,000 |
 | Bridge credits | rejected after the issuance checkpoint (H2): the bridge is one-way | — |
 
 Mainnet history (46,046 blocks on 8 December 2026) contains no bridge credit or Pi settlement, and
@@ -94,9 +95,9 @@ its only unsigned transfers are before the issuance checkpoint (block position 4
 
 | Id | Rule | Status |
 |---|---|---|
-| H1 | Followers require sequential transfer nonces (the producer's own rule) | in 0.7.0; every mainnet block passes |
-| H2 | Followers reject bridge credits after the issuance checkpoint (one-way bridge) | in 0.7.0; no mainnet block affected |
-| H3 | Migration sweeps and Pi settlement markers: require the owner's signature, or reject them after a height | proposal, owner decision |
+| H1 | Followers require sequential transfer nonces (the producer's own rule) | in 0.7.0 (deployed 10 Dec 2026); every mainnet block passes |
+| H2 | Followers reject bridge credits after the issuance checkpoint (one-way bridge) | in 0.7.0 (deployed 10 Dec 2026); no mainnet block affected |
+| H3 | Migration sweeps and Pi settlement markers: retire them | in 0.7.1: the producer no longer creates them (both routes answer 410); followers refuse them from height 48,000. History: 4 sweeps (heights 4,768 to 4,770), no Pi settlement |
 | H4 | Followers derive the validator set from on-chain session counts and check `miners` against it | proposal, owner decision |
 | T1 | AIP-2 blocks dated more than 2 hours ahead of a follower's clock wait until the clock catches up | implemented, inactive with AIP-2 |
 
