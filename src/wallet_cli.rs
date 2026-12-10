@@ -83,6 +83,8 @@ pub enum Command {
         #[command(flatten)]
         opts: Options,
     },
+    /// Support A Network (optional): every feature works without paying
+    Support(crate::support::Support),
 }
 
 #[derive(Debug, Args)]
@@ -206,6 +208,7 @@ pub async fn run(command: Command) -> Result<()> {
                 status(&hash, from.as_deref(), blocks, &opts).await
             }
         },
+        Command::Support(support) => crate::support::run(support).await,
     }
 }
 
@@ -221,6 +224,7 @@ fn wallet_command(action: WalletAction, opts: &Options) -> Result<()> {
                  website wallet (the A Network app opens only its own account's wallet). Show it once with:\n  {} wallet export {name} --show-secret",
                 program()
             );
+            crate::support::welcome(wallets.path());
         }
         WalletAction::Restore {
             name,
@@ -231,6 +235,7 @@ fn wallet_command(action: WalletAction, opts: &Options) -> Result<()> {
             let input = read_secret()?;
             save_keystore(&wallets, &name, &chosen_form(&input, as_typed, standard)?)?;
             eprintln!("Check that this is the address you expect before you rely on it.");
+            crate::support::welcome(wallets.path());
         }
         WalletAction::Address { name } => println!("{}", wallets.load(&name)?.address()),
         WalletAction::List => list(&wallets, false)?,
@@ -943,14 +948,19 @@ fn show(tx: &SignedTransactionRequest, from_name: Option<&str>, node: Option<&st
 
 impl Options {
     fn wallets(&self) -> Result<WalletDir> {
-        let from_env = env::var_os("ANET_WALLET_DIR").filter(|dir| !dir.is_empty());
-        let path = match (&self.wallet_dir, from_env) {
-            (Some(dir), _) => dir.clone(),
-            (None, Some(dir)) => PathBuf::from(dir),
-            (None, None) => WalletDir::default_path()?,
-        };
-        Ok(WalletDir::new(path))
+        wallet_dir(self.wallet_dir.as_deref())
     }
+}
+
+/// `--wallet-dir`, else `ANET_WALLET_DIR`, else the default directory.
+pub fn wallet_dir(flag: Option<&Path>) -> Result<WalletDir> {
+    let from_env = env::var_os("ANET_WALLET_DIR").filter(|dir| !dir.is_empty());
+    let path = match (flag, from_env) {
+        (Some(dir), _) => dir.to_owned(),
+        (None, Some(dir)) => PathBuf::from(dir),
+        (None, None) => WalletDir::default_path()?,
+    };
+    Ok(WalletDir::new(path))
 }
 
 impl Transfer {
@@ -1049,7 +1059,7 @@ fn hidden_line(prompt: &str) -> Result<Zeroizing<String>> {
 }
 
 /// The name this binary was started with, for hints.
-fn program() -> String {
+pub fn program() -> String {
     env::args_os()
         .next()
         .and_then(|program| {

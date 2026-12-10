@@ -18,6 +18,7 @@ mod restore;
 mod rpc;
 mod session_commit;
 mod state;
+mod support;
 mod sync;
 mod token;
 mod transaction;
@@ -759,5 +760,35 @@ mod tests {
             .unwrap()
             .wallet
             .is_some());
+    }
+
+    #[test]
+    fn support_commands_parse_like_wallet_commands() {
+        for line in [
+            "anet-node support",
+            "anet-node support donate --btc 0.0005",
+            "anet-node support become --name Ana --public --api http://127.0.0.1:9",
+            "anet-node support status --wallet-dir w",
+            "anet-node support --wallet-dir w claim req-1 f2739c523a74",
+            "anet-node support restore anet-supporter:e30",
+        ] {
+            let cli = Cli::try_parse_from(line.split_whitespace())
+                .unwrap_or_else(|error| panic!("{line}: {error}"));
+            assert!(
+                matches!(cli.wallet, Some(super::wallet_cli::Command::Support(_))),
+                "{line}"
+            );
+        }
+        for bad in [
+            "anet-node --start-node support",
+            "anet-node support donate --sats 1 --btc 1",
+            "anet-node support claim req-1",
+            "anet-node support restore",
+        ] {
+            assert!(
+                Cli::try_parse_from(bad.split_whitespace()).is_err(),
+                "{bad}"
+            );
+        }
     }
 }

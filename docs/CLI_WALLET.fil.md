@@ -318,3 +318,36 @@ Pinapatakbo ng devnet test na `scripts/devnet/cli-wallet-test.sh` ang buong flow
 producer at follower: gumawa, mag-fund, mag-restore sa ibang wallet directory, magpadala,
 i-verify ng follower ang settlement, mag-sign offline at mag-broadcast mula sa ibang
 directory, at tanggihan ang duplicate, maling chain id at overdraft.
+
+## 14. Suportahan ang A Network (optional)
+
+Libre at open source ang ANET Core, at gumagana ang bawat feature nang walang bayad. Kung gusto
+mong suportahan ang development nito, may dalawang optional na paraan, parehong sa Bitcoin:
+
+| Gagawin | Command | Network |
+|---|---|---|
+| Ang mga option, at ang supporter status ng device na ito | `anet-cli support` | hindi |
+| Mag-donate: official address, payment URI at QR code | `anet-cli support donate [--sats N \| --btc X]` | hindi |
+| Maging lifetime supporter ($1, isang beses lang) | `anet-cli support become [--name PANGALAN] [--public]` | oo |
+| Payment history ng device na ito; sine-save ang credential kapag na-issue na | `anet-cli support status [ID]` | oo |
+| I-claim ang bayad na iba ang halaga | `anet-cli support claim ID TXID` | oo |
+| I-restore ang supporter status sa ibang device | `anet-cli support restore FILE\|CODE` | hindi |
+
+- Ang official donation address ay `bc1qyzdee7vhlcu87calyc4e00ez8l5gh2778tjvn7` (Bitcoin
+  mainnet lang). Naka-compile ito sa ANET Core: ikumpara ito sa release notes at sa
+  <https://a-network.net/fund/>. Tinatanggihan ng `become` ang payment request para sa ibang
+  address.
+- Pagkilala lang ang supporter status: walang advantage sa mining, validator, governance o
+  ekonomiya. Boluntaryo ang donasyon, hindi ito nire-refund, at hindi ito bumibili ng ANET o ng
+  anumang pribilehiyo. Ang nagpapadala ang nagbabayad ng Bitcoin network fee.
+- Ang `become`, `status` at `claim` lang ang gumagamit ng payment service (`--api URL`,
+  `ANET_SUPPORT_API`, default `https://api.a-network.net`); walang ibang bahagi ng node o
+  wallet na umaasa rito.
+- Offline vine-verify ang supporter credential gamit ang mga signing key na naka-compile sa ANET
+  Core; tinatanggap ng `restore` ang credential file o ang `anet-supporter:...` code nito. Wala
+  pa sa release na ito ang key ng payment service, kaya mave-verify lang ang credential kapag
+  idinagdag na ito sa susunod na release.
+- Nasa `<wallet-dir>/support/` ang data (mga request kasama ang access token nila,
+  `supporter.json`), at ikaw lang ang makakabasa nito. Pagkatapos ng unang `wallet new` o
+  `wallet restore` sa terminal, isang beses ipinapakita ang mga option na ito; walang itatanong.
+- Transparency: <https://a-network.net/transparency/>. Specification: `docs/support/SPEC.md`.

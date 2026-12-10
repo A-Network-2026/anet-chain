@@ -70,6 +70,7 @@ dependencies = [
  "anyhow",
  "argon2",
  "axum",
+ "base64",
  "bip39",
  "chrono",
  "clap",
@@ -80,6 +81,7 @@ dependencies = [
  "native-tls",
  "openssl",
  "postgres-native-tls",
+ "qrcode",
  "reqwest",
  "ripemd",
  "rpassword",
@@ -1613,6 +1615,12 @@ checksum = "8fd00f0bb2e90d81d1044c2b32617f68fcb9fa3bb7640c23e9c748e53fb30934"
 dependencies = [
  "unicode-ident",
 ]
+
+[[package]]
+name = "qrcode"
+version = "0.15.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "ace1a365f55004297f2cf24acfd96d02966246ca423385273b58a7dc873ee14d"
 
 [[package]]
 name = "quote"

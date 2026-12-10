@@ -34,6 +34,10 @@ bip39 = { version = "3", default-features = false }
 getrandom = "0.2"
 rpassword = "7"
 zeroize = "1"
+# Support A Network (docs/support/SPEC.md): supporter credential codes and
+# terminal QR codes of Bitcoin payment URIs.
+base64 = "0.22"
+qrcode = { version = "0.15", default-features = false }
 # Discards pasted input left after a hidden recovery phrase (tcflush).
 [target.'cfg(unix)'.dependencies]
 libc = "0.2"

@@ -333,3 +333,34 @@ The devnet test `scripts/devnet/cli-wallet-test.sh` runs the whole flow against 
 producer and follower: create, fund, restore in another wallet directory, send, settlement
 verified by the follower, offline signing and broadcast from another directory, and refusal
 of a duplicate, a wrong chain id and an overdraft.
+
+## 14. Support A Network (optional)
+
+ANET Core is free and open source, and every feature works without paying. If you want to
+support its development, there are two optional ways, both in Bitcoin:
+
+| Task | Command | Network |
+|---|---|---|
+| The options, and the supporter status of this device | `anet-cli support` | no |
+| Donate: official address, payment URI and QR code | `anet-cli support donate [--sats N \| --btc X]` | no |
+| Become a lifetime supporter ($1, once) | `anet-cli support become [--name NAME] [--public]` | yes |
+| Payment history of this device; saves the credential when issued | `anet-cli support status [ID]` | yes |
+| Claim a payment of a different amount | `anet-cli support claim ID TXID` | yes |
+| Restore supporter status on another device | `anet-cli support restore FILE\|CODE` | no |
+
+- The official donation address is `bc1qyzdee7vhlcu87calyc4e00ez8l5gh2778tjvn7` (Bitcoin
+  mainnet only). It is compiled into ANET Core: check it against the release notes and
+  <https://a-network.net/fund/>. `become` refuses a payment request for any other address.
+- Supporter status is recognition only: no mining, validator, governance or economic
+  advantage. Donations are voluntary, not refundable, and buy no ANET and no privileges. The
+  sender pays the Bitcoin network fee.
+- Only `become`, `status` and `claim` use the payment service (`--api URL`, `ANET_SUPPORT_API`,
+  default `https://api.a-network.net`); nothing else in the node or the wallet depends on it.
+- The supporter credential is verified offline against signing keys compiled into ANET Core;
+  `restore` takes the credential file or its `anet-supporter:...` code. This release does not
+  include the payment service's key yet, so credentials verify only once a later release adds
+  it.
+- Data lives in `<wallet-dir>/support/` (requests with their access tokens, `supporter.json`),
+  readable only by you. After the first `wallet new` or `wallet restore` in a terminal, these
+  options are shown once; nothing is asked.
+- Transparency: <https://a-network.net/transparency/>. Specification: `docs/support/SPEC.md`.
