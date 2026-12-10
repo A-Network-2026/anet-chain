@@ -25,7 +25,7 @@ Every payment goes to one official Bitcoin address. Received and spent amounts a
 ```
  payer's wallet ── Bitcoin mainnet ──> official address (owner's wallet; keys never on a server)
                          │
-          mempool.space + Blockstream (both must agree)
+  mempool.space + Blockstream + mempool.emzy.de (two must agree)
                          │
  payment service  api.a-network.net/support   (watch-only; signs credentials, holds no Bitcoin keys)
         │                                   │
@@ -37,7 +37,7 @@ Every payment goes to one official Bitcoin address. Received and spent amounts a
   compiled-in address. Supporter requests, claims and receipts use the payment service. The
   transparency page reads the address's totals directly from two block explorers in the browser.
 - **Payment service** (A Network backend, `/support` routes): quotes unique amounts, watches the
-  address through two explorers, credits payments at 3 confirmations and signs credentials. It never
+  address through three block explorers (any two must agree), credits payments at 3 confirmations and signs credentials. It never
   receives, holds or moves bitcoin.
 - **ANET Core** (`anet-node support`): shows the address and a terminal QR code offline, creates and
   tracks supporter requests, and verifies and restores credentials offline.

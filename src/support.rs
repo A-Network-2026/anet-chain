@@ -28,10 +28,11 @@ use crate::{wallet::group_digits, wallet_cli};
 pub const OFFICIAL_BTC_ADDRESS: &str = "bc1qyzdee7vhlcu87calyc4e00ez8l5gh2778tjvn7";
 
 /// Signing keys of the payment service whose credentials this build accepts
-/// (compressed, 66 lowercase hex). Empty on purpose: the production key will
-/// be added here in a later release, and until then no credential verifies.
+/// (compressed, 66 lowercase hex): the production key published at
+/// `GET https://api.a-network.net/support/config` (`credential_keys`).
 #[cfg(not(test))]
-const TRUSTED_CREDENTIAL_KEYS: &[&str] = &[];
+const TRUSTED_CREDENTIAL_KEYS: &[&str] =
+    &["030b2e14fa72c4eb2655d24a8b8c8463f6857150c504e811867523a635b1797a3b"];
 /// Tests trust only the TEST key of test-fixtures/support/credentials.json.
 #[cfg(test)]
 const TRUSTED_CREDENTIAL_KEYS: &[&str] =

@@ -13,8 +13,9 @@ The official address belongs to a single-signature wallet controlled by the owne
 - **Backups.** The recovery phrase is kept offline by the owner in encrypted or physically secured
   copies in more than one location. Recovery and succession procedures are kept privately.
 - **Spending.** Only the owner can sign a spend. Every spend is listed with its purpose in the
-  website's `data/treasury-ledger.json` (public Git history). The transparency page shows in red any
-  spending on the blockchain that the ledger does not explain.
+  website's `data/treasury-ledger.json` (public Git history), with `sats` (amount sent plus fee) and
+  `change_sats` (change returned to the address). The transparency page shows in red any spending on
+  the blockchain that the ledger does not explain.
 - **Ownership proof.** The owner signs the statement in [SPEC.md](SPEC.md) §1 with the address. The
   statement and signature are published in [treasury.json](treasury.json).
 
@@ -51,8 +52,9 @@ changes the address (§3).
 | Website files changed (account or hosting compromise) | Check the address in ANET Core (releases have checksums and signed build provenance) and the signed statement. The main branch is protected |
 | Treasury key stolen | Keys never leave the owner's wallet. Hardware wallet or multisig recommended (§1) |
 | Forged credential or receipt | ECDSA secp256k1 over SHA-256 of canonical JSON, low-S only, checked offline against compiled-in keys |
-| Forged payment notification, screenshot or txid | No webhooks. Only on-chain data counts: both explorers must report the output in the same block, with 3 confirmations |
-| One explorer lies or is compromised | Both must agree on block hash and value. If either fails, the cycle is skipped. A single source can stall crediting, never cause it |
+| Forged payment notification, screenshot or txid | No webhooks. Only on-chain data counts: at least two of three independent explorers must report the output in the same block, with 3 confirmations |
+| One explorer lies, fails or is compromised | Two of three must agree on block hash and value; if fewer than two answer, the cycle is skipped. One source can neither cause crediting nor, while the other two answer, stall it |
+| Old or change outputs claimed by someone else | Outputs in blocks older than a request, and change from treasury spends, are never matched or claimable |
 | Reorganization or double spend | Credit at 3 confirmations; payments are watched to 6. An output that disappears loses its match and is never counted twice (database key `network, txid, vout`) |
 | Two requests with the same amount | Amounts are unique among requests whose windows overlap (advisory lock). When all 199 tags are taken, new requests wait |
 | Request token stolen | 32 random bytes, stored only as SHA-256. It reads one request's status and claims for that request; it never reveals other requests |
@@ -70,6 +72,12 @@ Internal review of the implementation (11 December 2026). Issues found and fixed
 | ANET Core read status fields the service does not send | It reads the exact fields; SPEC §5 now lists every response field |
 | The service published the address before the ownership proof | The address is published only while the service is switched on |
 | Website requests had no timeout; one slow explorer blocked the transparency page | 10–15 second timeouts; each part of the page loads on its own |
+| A receipt for an unconfirmed donation answered "does not pay the address" | It answers 409 with the confirmations so far |
+| 50 newer unconfirmed transactions could push a claimed payment off the explorer's list, erasing the claim | While the list is full, a missing output only loses its confirmations |
+| Treasury change returned to the address could be claimed or counted as a donation | Change (outputs of transactions spending from the address) is never matched, claimed or receipted; the ledger records it for the transparency page |
+| The pre-launch payment of June 2026 was claimable once the service first saw it | Outputs in blocks older than a request are never matched or claimed |
+| mempool.space outages (89% of hourly checks answered in the last 30 days) paused crediting | A third explorer, mempool.emzy.de; any two that agree decide |
+| Rate limits trusted client-controlled forwarding headers and device ids | Limits use the visitor's real IP: Cloudflare's header only for requests that came through Cloudflare |
 
 Residual risks, accepted for now:
 
@@ -83,4 +91,7 @@ Residual risks, accepted for now:
 - **One operator runs the service.** A compromise can stop crediting or issue false credentials; it
   cannot redirect payments made through ANET Core or the website.
 - **Reorganizations deeper than 3 blocks** could leave a credential for a payment that disappeared.
+- **Multi-address treasury wallets.** The change rule recognizes spends from the official address
+  only. A wallet that sends change from another of its addresses back to the official one would make
+  that change look like a payment. The current wallet uses the official address alone.
 - **No external audit yet.** Recommended before the treasury holds significant funds.

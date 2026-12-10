@@ -53,14 +53,19 @@ confirmations), `underpaid`, `confirmed` (credential issued), `expired` (window 
 
 ## 3. Payment verification
 
-- Two independent Esplora APIs: `https://mempool.space/api` and `https://blockstream.info/api`
-  (test networks: their `/testnet` paths).
-- An output counts as confirmed only when both report it in a block with the same hash.
-  Confirmations = the smaller of `tip - height + 1` over both sources.
+- Three independent Esplora APIs: `https://mempool.space/api`, `https://blockstream.info/api` and
+  `https://mempool.emzy.de/api` (test networks: the first two's `/testnet` paths).
+- An output counts as confirmed only when at least two sources report it in a block with the same
+  hash and value. Confirmations = the smaller of `tip - height + 1` over those sources.
 - **3 confirmations** issue a credential or a receipt. Payments are watched until 6.
-- If either source fails, the cycle is skipped: no decision is made on one source.
-- An output that both sources stop reporting (reorganization, replacement, double spend) loses its
-  confirmations and its match. It is never counted twice.
+- If fewer than two sources answer, the cycle is skipped: no decision is made on one source.
+- An output that the sources stop reporting (reorganization, replacement, double spend) loses its
+  confirmations and its match. It is never counted twice. Exception: while a source lists a full
+  page of 50 unconfirmed transactions, a missing unconfirmed output only loses its confirmations.
+- **Treasury change:** an output of a transaction that spends from the address is change, not a
+  payment. It is never matched, claimed or receipted.
+- An output in a block more than 2 hours older than a request is never matched to it or claimed
+  for it, even if the service first sees it later.
 - Nothing is credited from a txid, a screenshot or a notification alone. There is no inbound
   webhook.
 
