@@ -45,7 +45,7 @@ If the producer key is lost or stolen:
    the signer list: from position P, the position after the last valid producer block, blocks must
    be signed by the successor.
 2. Node operators review that one-line change and upgrade. The successor rebuilds the producer
-   from the public archive (`DEPLOY.md`, "Recovery") and continues the chain from P. Its first
+   from the public archive (`docs/DEPLOY.md`, "Recovery") and continues the chain from P. Its first
    block carries a `ProtocolUpdate` record of the release.
 
 This is the procedure Satoshi Nakamoto described for a broken hash function: "come to some
@@ -69,7 +69,7 @@ one transaction. It refuses a database that already holds a chain. The genesis c
 taken from `ANET_GENESIS_PATH` or, when none is there, from the archive: since 0.6.1 the producer
 publishes it at `/genesis/producer-config.json` and the daily archive includes it, so the signing
 key is the only part of a rebuild that is not public. Steps:
-`DEPLOY.md`, "Recovery". Mining activation also needs the A Network backend database; transfers,
+`docs/DEPLOY.md`, "Recovery". Mining activation also needs the A Network backend database; transfers,
 the DEX, names and NFTs need only the producer.
 
 ## 5. Compatibility and checks

@@ -22,7 +22,7 @@ param(
 $ErrorActionPreference = "Stop"
 
 if (-not $BootstrapTestOnly) {
-    throw "This generator creates unbacked test-token payloads. It is disabled for production; see LIQUIDITY_LAUNCH.md."
+    throw "This generator creates unbacked test-token payloads. It is disabled for production; see docs/archive/LIQUIDITY_LAUNCH.md."
 }
 
 function New-Timestamp {

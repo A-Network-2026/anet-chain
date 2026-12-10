@@ -7,7 +7,7 @@ param(
 $ErrorActionPreference = "Stop"
 
 if (-not $BootstrapTestOnly) {
-    throw "This script mints an unbacked test asset and is disabled by default. Use scripts/liquidity-audit.mjs and LIQUIDITY_LAUNCH.md for production liquidity."
+    throw "This script mints an unbacked test asset and is disabled by default. Use scripts/liquidity-audit.mjs and docs/archive/LIQUIDITY_LAUNCH.md for production liquidity."
 }
 
 $baseUri = [System.Uri]$BaseUrl

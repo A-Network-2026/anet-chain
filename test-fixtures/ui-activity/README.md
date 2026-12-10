@@ -43,4 +43,4 @@ When adding new UI activities to the application:
 
 ## Contract Reference
 
-See [../../../UI_ACTIVITY_CONTRACT_2026-05-10.md](../../../UI_ACTIVITY_CONTRACT_2026-05-10.md) for the full UI/backend activity contract and payload examples.
+See [docs/archive/UI_ACTIVITY_CONTRACT_2026-05-10.md](../../docs/archive/UI_ACTIVITY_CONTRACT_2026-05-10.md) for the full UI/backend activity contract and payload examples.
