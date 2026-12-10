@@ -124,24 +124,35 @@ A problem found after *H* is handled by a new AIP with its own activation height
 
 ## 6. Readiness checklist
 
-- [ ] Owner approval of AIP-2, including §8 decisions 8 (fees keep their unlock times) and 9 (RPC)
-- [ ] Whitepaper amendment sealed on-chain
-- [ ] Independent review of `src/vesting.rs` and its wiring in `src/state.rs` and `src/ledger.rs`
-- [ ] `cargo build --release --locked && cargo test --release --locked`; CI green on Linux, macOS and
-      Windows; release binaries and `SHA256SUMS` published
-- [ ] Full mainnet history replay with the release (`verify_downloaded_history`)
-- [ ] Devnet suites with the release: `aip2-test.sh`, `exchange-sim-test.sh` and
+Status on 2026-12-10, 17:55 UTC (*H* = 48,000; tip 46,946):
+
+- [x] Owner approval of AIP-2, including §8 decisions 8 (fees keep their unlock times) and 9 (RPC):
+      2026-12-10
+- [ ] Whitepaper amendment sealed on-chain: drafted, awaiting the owner
+- [ ] Independent review of `src/vesting.rs` and its wiring in `src/state.rs` and `src/ledger.rs`:
+      not done; the owner chose to activate without it (AI reviews only)
+- [x] `cargo build --release --locked && cargo test --release --locked`; CI green on Linux, macOS and
+      Windows; release binaries and `SHA256SUMS` published (v0.7.1, with SBOM and build provenance)
+- [x] Full mainnet history replay with the release (`verify_downloaded_history`): 46,946 blocks,
+      supply unchanged, `aip2_height` 48,000. Rehearsal: the same code with the height set to 5,000
+      verified every mainnet block and a new live block, with every balance unchanged
+- [x] Devnet suites with the release: `aip2-test.sh`, `exchange-sim-test.sh` and
       `exchange-sim-test.sh aip2`, `multinode-test.sh`, `unlock-boundary-test.sh`
-- [ ] Producer and standby on the release at least one day before *H*
+      (`scripts/devnet/security-suite.sh`: all passed)
+- [x] Producer and standby on the release at least one day before *H*: live 2026-12-10 17:47 UTC
+      (standby 17:40); *H* is projected for 13 to 16 December
 - [ ] The founder's followers (Mac, Windows, phone) and at least one follower outside the founder's
-      control report `ledger.aip2_height` = *H*
-- [ ] Network time on the producer, the standby and the followers
-- [ ] Bridge export disabled until after *H*
+      control report `ledger.aip2_height` = *H*: Mac and Windows (the public seed) do; phone and
+      outside followers not yet confirmed
+- [x] Network time on the producer, the standby and the followers (Mac offset 0.01 s, Windows
+      0.02 s; the producer's blocks carry the current time)
+- [x] Bridge export disabled until after *H*
 - [ ] Wallet apps, web wallet and extension show locked and unlocked balances, or a notice is
-      published
+      published: notice drafted, awaiting the owner
 - [ ] Announcement with height, projected UTC time, and what changes for users, exchanges and node
-      operators
-- [ ] Monitoring of section 7 in place
+      operators: drafted, awaiting the owner
+- [x] Monitoring of section 7 in place: `chain-monitor.yml` (hourly cross-node comparison, full
+      verification every 6 hours) plus the checks of section 7 around *H*
 
 ## 7. Monitoring
 
