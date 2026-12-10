@@ -1,8 +1,8 @@
 # Security model: double spending, replay, cloning and finality
 
 What protects ANET balances today, who is trusted for what, and what an exchange or node operator
-should rely on. Status: release 0.6.9 plus the follower hardening of 8 December 2026 (H1, H2
-below), not yet released. Rules that are implemented but not active on mainnet are marked.
+should rely on. Status: release 0.7.0, which adds the follower hardening H1 and H2 (below); not
+yet published or deployed. Rules that are implemented but not active on mainnet are marked.
 
 ## 1. Who does what
 
@@ -94,8 +94,8 @@ its only unsigned transfers are before the issuance checkpoint (block position 4
 
 | Id | Rule | Status |
 |---|---|---|
-| H1 | Followers require sequential transfer nonces (the producer's own rule) | implemented 8 Dec 2026; every mainnet block passes; ships in the next release |
-| H2 | Followers reject bridge credits after the issuance checkpoint (one-way bridge) | implemented 8 Dec 2026; no mainnet block affected; ships in the next release |
+| H1 | Followers require sequential transfer nonces (the producer's own rule) | in 0.7.0; every mainnet block passes |
+| H2 | Followers reject bridge credits after the issuance checkpoint (one-way bridge) | in 0.7.0; no mainnet block affected |
 | H3 | Migration sweeps and Pi settlement markers: require the owner's signature, or reject them after a height | proposal, owner decision |
 | H4 | Followers derive the validator set from on-chain session counts and check `miners` against it | proposal, owner decision |
 | T1 | AIP-2 blocks dated more than 2 hours ahead of a follower's clock wait until the clock catches up | implemented, inactive with AIP-2 |

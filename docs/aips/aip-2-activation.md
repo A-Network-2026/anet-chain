@@ -11,7 +11,7 @@
 
 - **Code.** AIP-2 is in `main` behind `vesting::ACTIVATIONS`, which is empty, so it is inactive on
   `anet-private-mainnet-1`. Version 0.6.9 (the first with AIP-2) was committed with `[skip render]`
-  and never tagged. On 2026-12-08 the producer and standby run 0.6.7 (the explorer's asset version)
+  and never tagged; release 0.7.0 is the first to ship it. On 2026-12-08 the producer and standby run 0.6.7 (the explorer's asset version)
   and the founder's Mac follower 0.6.6: every deployed node predates AIP-2.
 - **Block rate.** Mainnet seals a block only when there is work, at most one per 2-second epoch.
   Over the 14 days to 2026-12-08 it sealed 270 blocks a day (255–294 per day; 293 in the last 24

@@ -29,7 +29,7 @@ English version: `docs/CLI_WALLET.md`.
 
 ## 1. Pag-install
 
-Kasama ang wallet commands sa mga ANET Core release pagkatapos ng 0.6.9. Patakbuhin ang
+Kasama ang wallet commands sa ANET Core 0.7.0 pataas. Patakbuhin ang
 `anet-node wallet --help` para malaman kung meron na ang sa iyo.
 
 1. I-download ang `anet-core-<tag>-<platform>.tar.gz` at `SHA256SUMS` mula lang sa

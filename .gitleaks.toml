@@ -63,3 +63,12 @@ targetRules = ["generic-api-key"]
 regexes = [
   '''^SCHEDULE_INTERVAL_MINUTES=5$''',
 ]
+
+# Test vector in src/wallet.rs: the public address of the BIP-39 test phrase "legal winner
+# thank year wave sausage worth useful legal winner thank yellow" (an address, not a key).
+[[allowlists]]
+description = "Public ANET address of the BIP-39 wallet test vector"
+targetRules = ["generic-api-key"]
+regexes = [
+  '''^ANETED62BE26BFE1EA104F57CBC2D0CAF5E647C7$''',
+]

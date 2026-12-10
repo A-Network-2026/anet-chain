@@ -26,7 +26,7 @@ but settlement still does (section 11).
 
 ## 1. Install
 
-The wallet commands ship in ANET Core releases after 0.6.9; `anet-node wallet --help` shows
+The wallet commands ship in ANET Core 0.7.0 and later; `anet-node wallet --help` shows
 whether yours has them.
 
 1. Download `anet-core-<tag>-<platform>.tar.gz` and `SHA256SUMS` from
