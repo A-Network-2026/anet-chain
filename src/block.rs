@@ -7,7 +7,10 @@ use std::collections::{HashMap, HashSet};
 use crate::{
     dex::DexPool,
     events::ChainEvent,
-    state::{AccountState, BRIDGE_CREDIT_MEMO_PREFIX, BRIDGE_TREASURY_ADDRESS, MIGRATION_SWEEP_MEMO_PREFIX},
+    state::{
+        AccountState, BRIDGE_CREDIT_MEMO_PREFIX, BRIDGE_TREASURY_ADDRESS,
+        MIGRATION_SWEEP_MEMO_PREFIX,
+    },
     token::Anrc20Token,
     transaction::{
         canonical_json_string, derive_address_from_public_key, recover_address_from_signature,
@@ -190,13 +193,14 @@ impl Block {
             transaction.validate()?;
         }
 
-        let total_fees_ants = transactions
-            .iter()
-            .try_fold(crate::fee::sealed_total(&events)?, |total, transaction| {
+        let total_fees_ants = transactions.iter().try_fold(
+            crate::fee::sealed_total(&events)?,
+            |total, transaction| {
                 total
                     .checked_add(transaction.fee_ants)
                     .ok_or_else(|| anyhow::anyhow!("block transaction fees overflowed"))
-            })?;
+            },
+        )?;
         let fee_per_miner = if miners.is_empty() {
             0
         } else {

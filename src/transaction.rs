@@ -1186,10 +1186,15 @@ mod tests {
         let timestamp = chrono::DateTime::parse_from_rfc3339("2026-11-13T00:00:00.000Z")
             .unwrap()
             .with_timezone(&Utc);
-        let payload = json!({"route": "anrc20_transfer", "to": to, "symbol": "TKN", "amount": "400"});
-        let auth = super::sign_action_for_test(key, "anrc20_transfer", 7, timestamp, chain, payload);
+        let payload =
+            json!({"route": "anrc20_transfer", "to": to, "symbol": "TKN", "amount": "400"});
+        let auth =
+            super::sign_action_for_test(key, "anrc20_transfer", 7, timestamp, chain, payload);
         assert_eq!(auth.wallet, "ANET7BD9723DB3CE4D6BFF7E02F4DEE5B0DCE36C");
-        assert_eq!(auth.action_hash, "1fee74658248d60195dc0727ee015290038fb1c29dc9d494f7fcb285c728e931");
+        assert_eq!(
+            auth.action_hash,
+            "1fee74658248d60195dc0727ee015290038fb1c29dc9d494f7fcb285c728e931"
+        );
         assert_eq!(auth.signature, "1af9b8bca5a10ffd3f6c4ad70cd9ffe5aaa0579605f30fd83dbaca0659b81398007b14ae530fc9e3b18db7b7c02ddb4ffe586ca4510f922732137e581f7578be00");
 
         let request: SignedTransactionRequest = serde_json::from_value(json!({
@@ -1206,7 +1211,9 @@ mod tests {
             "tx_hash": "6d67a01224553f1c57e4eb04ddafe4ec6537ef97d6b24ec5f48524772e485ebe"
         }))
         .unwrap();
-        request.into_transaction().expect("SDK-signed transfer verifies on the node");
+        request
+            .into_transaction()
+            .expect("SDK-signed transfer verifies on the node");
     }
 
     #[test]

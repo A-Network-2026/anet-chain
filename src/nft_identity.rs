@@ -18,7 +18,9 @@ use sha2::{Digest, Sha256};
 
 use crate::{
     events::ChainEvent,
-    transaction::{canonical_json_string, verify_signed_action_authorization, SignedActionAuthorization},
+    transaction::{
+        canonical_json_string, verify_signed_action_authorization, SignedActionAuthorization,
+    },
 };
 
 pub const EVENT_TYPE: &str = "NftIdentity";
@@ -106,7 +108,12 @@ impl IdentityRegistry {
         Ok(())
     }
 
-    pub fn insert(&mut self, event: &ChainEvent, block_height: Option<u64>, block_hash: Option<&str>) {
+    pub fn insert(
+        &mut self,
+        event: &ChainEvent,
+        block_height: Option<u64>,
+        block_hash: Option<&str>,
+    ) {
         let attr = |key: &str| event.attributes.get(key).cloned().unwrap_or_default();
         let record = IdentityRecord {
             identity_id: attr("identity_id"),
@@ -138,7 +145,10 @@ impl IdentityRegistry {
     }
 }
 
-fn claim_attributes(claim: &SignedActionAuthorization, chain_id: &str) -> Result<BTreeMap<String, String>> {
+fn claim_attributes(
+    claim: &SignedActionAuthorization,
+    chain_id: &str,
+) -> Result<BTreeMap<String, String>> {
     let wallet = verify_signed_action_authorization(CLAIM_ACTION, claim, chain_id)?;
     let payload = claim
         .payload
@@ -209,7 +219,14 @@ mod tests {
     }
 
     fn claim(key: &str, owner: &str, identity_id: &str, nonce: u64) -> SignedActionAuthorization {
-        sign_action_for_test(key, CLAIM_ACTION, nonce, Utc::now(), CHAIN, claim_payload(owner, identity_id))
+        sign_action_for_test(
+            key,
+            CLAIM_ACTION,
+            nonce,
+            Utc::now(),
+            CHAIN,
+            claim_payload(owner, identity_id),
+        )
     }
 
     #[test]
@@ -230,30 +247,63 @@ mod tests {
         assert_eq!(event.attributes["owner"], a);
         assert_eq!(event.attributes["standard"], STANDARD);
 
-        assert!(registry.prepare(&claim(KEY_B, &a, &identity_id_for(&a), 1), CHAIN).is_err(), "signed by someone else");
-        assert!(registry.prepare(&claim(KEY_A, &a, &identity_id_for(&b), 1), CHAIN).is_err(), "someone else's id");
-        assert!(registry.prepare(&good, "another-chain").is_err(), "other chain");
+        assert!(
+            registry
+                .prepare(&claim(KEY_B, &a, &identity_id_for(&a), 1), CHAIN)
+                .is_err(),
+            "signed by someone else"
+        );
+        assert!(
+            registry
+                .prepare(&claim(KEY_A, &a, &identity_id_for(&b), 1), CHAIN)
+                .is_err(),
+            "someone else's id"
+        );
+        assert!(
+            registry.prepare(&good, "another-chain").is_err(),
+            "other chain"
+        );
         let mut extra = claim_payload(&a, &identity_id_for(&a));
         extra["network_fee_ants"] = json!(25_000);
         let extra = sign_action_for_test(KEY_A, CLAIM_ACTION, 2, Utc::now(), CHAIN, extra);
-        assert!(registry.prepare(&extra, CHAIN).is_err(), "issuance pays no network fee");
+        assert!(
+            registry.prepare(&extra, CHAIN).is_err(),
+            "issuance pays no network fee"
+        );
     }
 
     #[test]
     fn sealed_records_are_unique_and_tamper_evident() {
         let mut registry = IdentityRegistry::default();
         let a = wallet(KEY_A);
-        let event = registry.prepare(&claim(KEY_A, &a, &identity_id_for(&a), 1), CHAIN).unwrap();
+        let event = registry
+            .prepare(&claim(KEY_A, &a, &identity_id_for(&a), 1), CHAIN)
+            .unwrap();
 
         let mut tampered = event.clone();
-        tampered.attributes.insert("artwork_hash".to_owned(), "ef".repeat(32));
-        assert!(registry.clone().apply_sealed(&tampered, CHAIN, Some(1), Some("h1")).is_err());
+        tampered
+            .attributes
+            .insert("artwork_hash".to_owned(), "ef".repeat(32));
+        assert!(registry
+            .clone()
+            .apply_sealed(&tampered, CHAIN, Some(1), Some("h1"))
+            .is_err());
 
-        registry.apply_sealed(&event, CHAIN, Some(1), Some("h1")).unwrap();
+        registry
+            .apply_sealed(&event, CHAIN, Some(1), Some("h1"))
+            .unwrap();
         assert_eq!(registry.by_owner(&a).unwrap().block_height, Some(1));
         assert_eq!(registry.by_id(&identity_id_for(&a)).unwrap().owner, a);
-        assert!(registry.clone().apply_sealed(&event, CHAIN, Some(2), Some("h2")).is_err(), "one per wallet");
-        assert!(registry.prepare(&claim(KEY_A, &a, &identity_id_for(&a), 3), CHAIN).is_err());
+        assert!(
+            registry
+                .clone()
+                .apply_sealed(&event, CHAIN, Some(2), Some("h2"))
+                .is_err(),
+            "one per wallet"
+        );
+        assert!(registry
+            .prepare(&claim(KEY_A, &a, &identity_id_for(&a), 3), CHAIN)
+            .is_err());
         assert_eq!(registry.count(), 1);
     }
 }

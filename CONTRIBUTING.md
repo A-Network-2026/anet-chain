@@ -27,9 +27,8 @@ cargo test --release --locked
 python3 -m unittest discover -s sdk/python
 ```
 
-Run `rustfmt` and `cargo clippy --all-targets` on what you change and add no new warnings. The
-tree is not fully formatted yet: do not reformat unrelated code in the same change, because it
-hides the real diff.
+Before you push, run `cargo fmt` and `cargo clippy --release --locked --all-targets -- -D warnings`:
+CI's lint job fails on any formatting difference or clippy warning.
 
 The devnet tests in `scripts/devnet/` run a producer on a throwaway PostgreSQL and follower
 nodes on localhost. They need cargo, Node.js 22.18+, python3, `psql`, and the PostgreSQL

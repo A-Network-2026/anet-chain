@@ -245,8 +245,9 @@ impl LedgerVerifier {
         let destroyed = recorded_destruction(block)?;
         let touched = touched_accounts(block);
         let before = self.native_total(&touched)?;
-        state::validate_amendment_rules(&self.chain_id, block)
-            .with_context(|| format!("block at position {position} breaks the protocol amendment rules"))?;
+        state::validate_amendment_rules(&self.chain_id, block).with_context(|| {
+            format!("block at position {position} breaks the protocol amendment rules")
+        })?;
         self.check_domains(position, block)?;
         // Before this block's NFT Identity records: a creator's identity must
         // be sealed in an earlier block, as the producer judges it.
@@ -254,8 +255,15 @@ impl LedgerVerifier {
         for event in &block.events {
             if event.event_type == nft_identity::EVENT_TYPE {
                 self.identities
-                    .apply_sealed(event, &self.chain_id, Some(block.block_height), Some(&block.hash))
-                    .with_context(|| format!("block at position {position}: invalid NFT Identity record"))?;
+                    .apply_sealed(
+                        event,
+                        &self.chain_id,
+                        Some(block.block_height),
+                        Some(&block.hash),
+                    )
+                    .with_context(|| {
+                        format!("block at position {position}: invalid NFT Identity record")
+                    })?;
             }
         }
         self.report.network_fees_ants = self
@@ -356,7 +364,8 @@ impl LedgerVerifier {
     /// valid: the bridge is one-way and the producer refuses them.
     fn check_transfers(&mut self, position: u64, block: &Block, strict: bool) -> Result<()> {
         for transaction in &block.transactions {
-            if strict && transaction.is_legacy_unsigned() && transaction.tx_type == "bridge_credit" {
+            if strict && transaction.is_legacy_unsigned() && transaction.tx_type == "bridge_credit"
+            {
                 bail!("block at position {position} contains a bridge credit, which the one-way bridge refuses");
             }
             if transaction.nonce == 0 {
@@ -427,8 +436,7 @@ impl LedgerVerifier {
             let accounts = &self.accounts;
             let settled = &self.settled;
             let identities = &self.identities;
-            let identity =
-                |creator: &str| creator_nft::check_identity(identities, creator, height);
+            let identity = |creator: &str| creator_nft::check_identity(identities, creator, height);
             let eligible = |buyer: &str| {
                 domain::check_eligible(
                     buyer,
@@ -444,7 +452,9 @@ impl LedgerVerifier {
                 &identity,
                 &eligible,
             )
-            .with_context(|| format!("block at position {position}: invalid Creator NFT operation"))?;
+            .with_context(|| {
+                format!("block at position {position}: invalid Creator NFT operation")
+            })?;
             let last = self
                 .action_nonces
                 .entry((op.wallet, op.action))
@@ -1292,10 +1302,7 @@ mod tests {
             t,
         );
         ledger
-            .apply(
-                2,
-                &block(2, 0, vec![resolver], Vec::new(), HashMap::new()),
-            )
+            .apply(2, &block(2, 0, vec![resolver], Vec::new(), HashMap::new()))
             .unwrap();
         // Valid by the rules (points the name back to A) but reuses nonce 2.
         let replayed_nonce = ant(
@@ -1364,7 +1371,16 @@ mod tests {
         let credit = 1_000 * LAUNCH_REWARD_ANTS;
         let mut ledger = LedgerVerifier::new(TEST_CHAIN);
         ledger
-            .apply(0, &block(0, credit, vec![activation(&a, 1_000, credit, credit)], vec![account(&a, credit, 1_000)], HashMap::new()))
+            .apply(
+                0,
+                &block(
+                    0,
+                    credit,
+                    vec![activation(&a, 1_000, credit, credit)],
+                    vec![account(&a, credit, 1_000)],
+                    HashMap::new(),
+                ),
+            )
             .unwrap();
 
         // A zero-session wallet's NFT Identity: not before the amendment height.
@@ -1379,8 +1395,16 @@ mod tests {
                 "artwork_hash": "cd".repeat(32),
             }),
         );
-        let record = IdentityRegistry::default().prepare(&claim, TEST_CHAIN).unwrap();
-        let early = block(TEST_HEIGHT - 1, 0, vec![record.clone()], vec![], HashMap::new());
+        let record = IdentityRegistry::default()
+            .prepare(&claim, TEST_CHAIN)
+            .unwrap();
+        let early = block(
+            TEST_HEIGHT - 1,
+            0,
+            vec![record.clone()],
+            vec![],
+            HashMap::new(),
+        );
         assert!(ledger.clone_for_test().apply(1, &early).is_err());
 
         // From the amendment height an ANRC-20 create pays the fixed fee.
@@ -1398,24 +1422,59 @@ mod tests {
         let mut reserve = account(SYSTEM_FEE_RESERVE_ADDRESS, FIXED_NETWORK_FEE_ANTS, 0);
         (reserve.activated_ants, reserve.total_activated_ants) = (0, 0);
 
-        let unpaid = block(TEST_HEIGHT, 0, vec![op.clone()], vec![payer.clone()], tokens.clone());
-        assert!(ledger.clone_for_test().apply(1, &unpaid).is_err(), "fee cannot be bypassed");
+        let unpaid = block(
+            TEST_HEIGHT,
+            0,
+            vec![op.clone()],
+            vec![payer.clone()],
+            tokens.clone(),
+        );
+        assert!(
+            ledger.clone_for_test().apply(1, &unpaid).is_err(),
+            "fee cannot be bypassed"
+        );
         let mut not_debited = payer.clone();
         not_debited.ants_balance = credit;
-        let minted = block(TEST_HEIGHT, 0, vec![op.clone(), fee_event.clone()], vec![not_debited, reserve.clone()], tokens.clone());
-        assert!(ledger.clone_for_test().apply(1, &minted).is_err(), "a fee cannot create ANET");
+        let minted = block(
+            TEST_HEIGHT,
+            0,
+            vec![op.clone(), fee_event.clone()],
+            vec![not_debited, reserve.clone()],
+            tokens.clone(),
+        );
+        assert!(
+            ledger.clone_for_test().apply(1, &minted).is_err(),
+            "a fee cannot create ANET"
+        );
 
-        let paid = block(TEST_HEIGHT, 0, vec![op, fee_event, record.clone()], vec![payer, reserve], tokens);
+        let paid = block(
+            TEST_HEIGHT,
+            0,
+            vec![op, fee_event, record.clone()],
+            vec![payer, reserve],
+            tokens,
+        );
         assert_eq!(paid.total_fees_ants, FIXED_NETWORK_FEE_ANTS);
-        ledger.apply(1, &paid).expect("paid fee and NFT Identity are accepted");
+        ledger
+            .apply(1, &paid)
+            .expect("paid fee and NFT Identity are accepted");
         let report = ledger.report();
-        assert_eq!(report.native_supply_ants, credit, "fees move ANET, never create it");
+        assert_eq!(
+            report.native_supply_ants, credit,
+            "fees move ANET, never create it"
+        );
         assert_eq!(report.network_fees_ants, FIXED_NETWORK_FEE_ANTS);
         assert_eq!(report.nft_identities, 1);
-        assert_eq!(ledger.identities().by_owner(&b).unwrap().block_height, Some(TEST_HEIGHT));
+        assert_eq!(
+            ledger.identities().by_owner(&b).unwrap().block_height,
+            Some(TEST_HEIGHT)
+        );
 
         let duplicate = block(TEST_HEIGHT + 1, 0, vec![record], vec![], HashMap::new());
-        assert!(ledger.apply(2, &duplicate).is_err(), "one NFT Identity per wallet");
+        assert!(
+            ledger.apply(2, &duplicate).is_err(),
+            "one NFT Identity per wallet"
+        );
     }
 
     /// Seal one Creator NFT action as the producer does: the rule engine, the
@@ -1481,7 +1540,9 @@ mod tests {
                     "artwork_hash": "cd".repeat(32),
                 }),
             );
-            IdentityRegistry::default().prepare(&claim, TEST_CHAIN).unwrap()
+            IdentityRegistry::default()
+                .prepare(&claim, TEST_CHAIN)
+                .unwrap()
         };
 
         // A (creator) and C (buyer) are activated; B has 999 sessions and no settlement.
@@ -1489,8 +1550,15 @@ mod tests {
         let genesis = block(
             0,
             2 * credit,
-            vec![activation(&a, 1_000, credit, credit), activation(&c, 1_000, credit, credit)],
-            vec![account(&a, credit, 1_000), account(&c, credit, 1_000), account(&b, 0, 999)],
+            vec![
+                activation(&a, 1_000, credit, credit),
+                activation(&c, 1_000, credit, credit),
+            ],
+            vec![
+                account(&a, credit, 1_000),
+                account(&c, credit, 1_000),
+                account(&b, 0, 999),
+            ],
             HashMap::new(),
         );
         ledger.apply(0, &genesis).unwrap();
@@ -1503,32 +1571,82 @@ mod tests {
         let id = minted[0].attributes["token_id"].clone();
         let paid = |ants: u64| vec![account(&a, ants, 1_000), reserve(FEE)];
         let rejected = |ledger: &LedgerVerifier, block: Block| {
-            format!("{:#}", ledger.clone_for_test().apply(2, &block).unwrap_err())
+            format!(
+                "{:#}",
+                ledger.clone_for_test().apply(2, &block).unwrap_err()
+            )
         };
 
-        let early = block(ACT - 1, 0, minted.clone(), paid(credit - FEE), HashMap::new());
+        let early = block(
+            ACT - 1,
+            0,
+            minted.clone(),
+            paid(credit - FEE),
+            HashMap::new(),
+        );
         assert!(rejected(&ledger, early).contains("before Creator NFTs activate"));
         let unpaid = block(ACT, 0, minted[..1].to_vec(), vec![], HashMap::new());
         assert!(rejected(&ledger, unpaid).contains("without its network fee"));
         let mut tampered = minted.clone();
-        tampered[0].attributes.insert("royalty_bps".into(), "1000".into());
+        tampered[0]
+            .attributes
+            .insert("royalty_bps".into(), "1000".into());
         let tampered = block(ACT, 0, tampered, paid(credit - FEE), HashMap::new());
         assert!(rejected(&ledger, tampered).contains("does not match the rules"));
         let no_identity = cnft(&mut producer.clone(), KEY_B, 1, "mint", art(2), ACT);
-        let no_identity = block(ACT, 0, no_identity, vec![account(&b, 0, 999), reserve(FEE)], HashMap::new());
+        let no_identity = block(
+            ACT,
+            0,
+            no_identity,
+            vec![account(&b, 0, 999), reserve(FEE)],
+            HashMap::new(),
+        );
         assert!(rejected(&ledger, no_identity).contains("must own a sealed NFT Identity"));
         let mut same_block = vec![identity(KEY_C, &c)];
         same_block.extend(cnft(&mut producer.clone(), KEY_C, 1, "mint", art(3), ACT));
-        let same_block = block(ACT, 0, same_block, vec![account(&c, credit - FEE, 1_000), reserve(FEE)], HashMap::new());
+        let same_block = block(
+            ACT,
+            0,
+            same_block,
+            vec![account(&c, credit - FEE, 1_000), reserve(FEE)],
+            HashMap::new(),
+        );
         let same_block = rejected(&ledger, same_block);
-        assert!(same_block.contains("must own a sealed NFT Identity"), "{same_block}");
+        assert!(
+            same_block.contains("must own a sealed NFT Identity"),
+            "{same_block}"
+        );
 
-        ledger.apply(2, &block(ACT, 0, minted, paid(credit - FEE), HashMap::new())).unwrap();
+        ledger
+            .apply(
+                2,
+                &block(ACT, 0, minted, paid(credit - FEE), HashMap::new()),
+            )
+            .unwrap();
         let replayed = cnft(&mut producer.clone(), KEY_A, 1, "mint", art(4), ACT + 1);
-        let replayed = block(ACT + 1, 0, replayed, vec![account(&a, credit - 2 * FEE, 1_000), reserve(2 * FEE)], HashMap::new());
+        let replayed = block(
+            ACT + 1,
+            0,
+            replayed,
+            vec![account(&a, credit - 2 * FEE, 1_000), reserve(2 * FEE)],
+            HashMap::new(),
+        );
         assert!(rejected(&ledger, replayed).contains("already used"));
-        let listed = cnft(&mut producer, KEY_A, 2, "list", json!({"token_id": id, "price_ants": 1_000_001}), ACT + 1);
-        let listed = block(ACT + 1, 0, listed, vec![account(&a, credit - 2 * FEE, 1_000), reserve(2 * FEE)], HashMap::new());
+        let listed = cnft(
+            &mut producer,
+            KEY_A,
+            2,
+            "list",
+            json!({"token_id": id, "price_ants": 1_000_001}),
+            ACT + 1,
+        );
+        let listed = block(
+            ACT + 1,
+            0,
+            listed,
+            vec![account(&a, credit - 2 * FEE, 1_000), reserve(2 * FEE)],
+            HashMap::new(),
+        );
         ledger.apply(3, &listed).unwrap();
 
         // B is not eligible to buy; C is, and pays 1,000,001 ANTS plus the fee. A is creator
@@ -1539,27 +1657,65 @@ mod tests {
         assert!(rejected(&ledger, ineligible).contains("completed mining sessions"));
         let sale = cnft(&mut producer, KEY_C, 1, "buy", buy, ACT + 2);
         assert_eq!(
-            (&sale[0].attributes["royalty_ants"][..], &sale[0].attributes["seller_ants"][..]),
+            (
+                &sale[0].attributes["royalty_ants"][..],
+                &sale[0].attributes["seller_ants"][..]
+            ),
             ("25000", "975001")
         );
         let seller = account(&a, credit - 2 * FEE + 1_000_001, 1_000);
-        let minting = block(ACT + 2, 0, sale.clone(), vec![seller.clone(), reserve(3 * FEE)], HashMap::new());
-        assert!(rejected(&ledger, minting).contains("outside sealed mining activation"), "the buyer must pay");
+        let minting = block(
+            ACT + 2,
+            0,
+            sale.clone(),
+            vec![seller.clone(), reserve(3 * FEE)],
+            HashMap::new(),
+        );
+        assert!(
+            rejected(&ledger, minting).contains("outside sealed mining activation"),
+            "the buyer must pay"
+        );
         let buyer = account(&c, credit - 1_000_001 - FEE, 1_000);
         ledger
-            .apply(4, &block(ACT + 2, 0, sale, vec![buyer, seller, reserve(3 * FEE)], HashMap::new()))
+            .apply(
+                4,
+                &block(
+                    ACT + 2,
+                    0,
+                    sale,
+                    vec![buyer, seller, reserve(3 * FEE)],
+                    HashMap::new(),
+                ),
+            )
             .expect("a paid, eligible purchase verifies");
 
         let report = ledger.report();
-        assert_eq!((report.creator_nfts, report.creator_nft_ops_verified), (1, 3));
+        assert_eq!(
+            (report.creator_nfts, report.creator_nft_ops_verified),
+            (1, 3)
+        );
         assert_eq!(report.creator_nft_activation_height, ACT);
         assert_eq!(report.network_fees_ants, 3 * FEE);
-        assert_eq!(report.native_supply_ants, 2 * credit, "sales and fees move ANET, never create it");
+        assert_eq!(
+            report.native_supply_ants,
+            2 * credit,
+            "sales and fees move ANET, never create it"
+        );
         let token = ledger.creator_nfts().view(&id).unwrap();
-        assert_eq!((token.owner.as_str(), token.creator.as_str()), (c.as_str(), a.as_str()));
-        assert_eq!((token.last_sale_ants, token.sales_count), (Some(1_000_001), 1));
+        assert_eq!(
+            (token.owner.as_str(), token.creator.as_str()),
+            (c.as_str(), a.as_str())
+        );
+        assert_eq!(
+            (token.last_sale_ants, token.sales_count),
+            (Some(1_000_001), 1)
+        );
         assert!(token.listing.is_none());
-        assert_eq!(producer.view(&id), Some(token), "the follower holds the producer's registry");
+        assert_eq!(
+            producer.view(&id),
+            Some(token),
+            "the follower holds the producer's registry"
+        );
         assert_eq!(creator_nft::activation_height(TEST_CHAIN), ACT);
     }
 
@@ -1574,12 +1730,23 @@ mod tests {
         let mut ledger = LedgerVerifier::new(TEST_CHAIN);
         let changes = vec![account(&a, credit, 1_000), account(&c, 0, 1_200)];
         ledger
-            .apply(0, &block(0, credit, vec![activation(&a, 1_000, credit, credit)], changes, HashMap::new()))
+            .apply(
+                0,
+                &block(
+                    0,
+                    credit,
+                    vec![activation(&a, 1_000, credit, credit)],
+                    changes,
+                    HashMap::new(),
+                ),
+            )
             .unwrap();
         assert_eq!(ledger.report().aip2_height, Some(TEST_HEIGHT));
         // The miner's coins are all still vesting at the activation height.
         let transfer = |to: &str| {
-            let start = Utc.timestamp_opt(1_700_000_000 + TEST_HEIGHT as i64 * 10, 0).unwrap();
+            let start = Utc
+                .timestamp_opt(1_700_000_000 + TEST_HEIGHT as i64 * 10, 0)
+                .unwrap();
             let pay = sign_transfer_for_test(KEY_A, to, 1_000_000, 1_000, 1, TEST_CHAIN);
             Block::new(
                 TEST_HEIGHT,
@@ -1601,7 +1768,10 @@ mod tests {
             )
             .unwrap()
         };
-        let error = ledger.clone_for_test().apply(1, &transfer(&fresh)).unwrap_err();
+        let error = ledger
+            .clone_for_test()
+            .apply(1, &transfer(&fresh))
+            .unwrap_err();
         assert!(
             format!("{error:#}").contains(&format!("breaks the AIP-2 vesting rules: block {TEST_HEIGHT}: a transfer from {a} moves 1000000 locked ANTS to {fresh}")),
             "{error:#}"
@@ -1706,18 +1876,29 @@ mod tests {
             block.transactions = transactions;
             block
         };
-        let pay = |nonce| crate::transaction::sign_transfer_for_test(KEY_A, &b, 1_000, 1_000, nonce, CHAIN);
+        let pay = |nonce| {
+            crate::transaction::sign_transfer_for_test(KEY_A, &b, 1_000, 1_000, nonce, CHAIN)
+        };
         let mut ledger = LedgerVerifier::new(CHAIN);
-        ledger.check_transfers(0, &with(vec![pay(1), pay(2)]), true).unwrap();
+        ledger
+            .check_transfers(0, &with(vec![pay(1), pay(2)]), true)
+            .unwrap();
         // The same signed transfer again, a skipped nonce and an old one.
         for nonce in [2, 4, 1] {
             let error = ledger
                 .clone_for_test()
                 .check_transfers(1, &with(vec![pay(nonce)]), true)
                 .unwrap_err();
-            assert!(error.to_string().contains(&format!("has nonce {nonce}, expected 3")), "{error}");
+            assert!(
+                error
+                    .to_string()
+                    .contains(&format!("has nonce {nonce}, expected 3")),
+                "{error}"
+            );
         }
-        ledger.check_transfers(1, &with(vec![pay(3)]), true).unwrap();
+        ledger
+            .check_transfers(1, &with(vec![pay(3)]), true)
+            .unwrap();
 
         // The one-way bridge: an unsigned treasury credit is valid only in the legacy era.
         let credit = crate::transaction::Transaction {
@@ -1734,8 +1915,12 @@ mod tests {
             signature: String::new(),
             tx_hash: String::new(),
         };
-        ledger.check_transfers(2, &with(vec![credit.clone()]), false).unwrap();
-        let error = ledger.check_transfers(3, &with(vec![credit]), true).unwrap_err();
+        ledger
+            .check_transfers(2, &with(vec![credit.clone()]), false)
+            .unwrap();
+        let error = ledger
+            .check_transfers(3, &with(vec![credit]), true)
+            .unwrap_err();
         assert!(error.to_string().contains("one-way bridge"), "{error}");
     }
 }

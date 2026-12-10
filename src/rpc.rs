@@ -1016,7 +1016,10 @@ pub async fn run_server(state: SharedState, bind_addr: SocketAddr) -> Result<()>
         .route("/transaction", post(post_transaction))
         .route("/network/fee", get(get_network_fee))
         .route("/identity/nft/id/:identity_id", get(get_nft_identity_by_id))
-        .route("/identity/nft/owner/:wallet", get(get_nft_identity_by_owner))
+        .route(
+            "/identity/nft/owner/:wallet",
+            get(get_nft_identity_by_owner),
+        )
         .route("/dex/pools", get(get_dex_pools))
         .route("/dex/pools/:symbol", get(get_dex_pool))
         .route("/dex/pools/:symbol/audit", get(get_dex_pool_audit))
@@ -1057,10 +1060,7 @@ pub async fn run_server(state: SharedState, bind_addr: SocketAddr) -> Result<()>
             "/wallet/migrate-legacy/:legacy_address",
             get(get_wallet_migrate_status),
         )
-        .route(
-            "/wallet/migrations/stranded",
-            get(get_stranded_migrations),
-        )
+        .route("/wallet/migrations/stranded", get(get_stranded_migrations))
         .route(
             "/admin/wallet/migrate-legacy/cancel",
             post(post_admin_wallet_migrate_cancel),
@@ -1072,14 +1072,26 @@ pub async fn run_server(state: SharedState, bind_addr: SocketAddr) -> Result<()>
         .route("/dex/wrap", post(post_dex_wrap))
         .route("/dex/unwrap", post(post_dex_unwrap))
         .route("/bridge/x/lock", post(post_bridge_portal_lock))
-        .route("/bridge/x/pending-locks", get(get_bridge_portal_pending_locks))
+        .route(
+            "/bridge/x/pending-locks",
+            get(get_bridge_portal_pending_locks),
+        )
         .route(
             "/bridge/x/locks/:id/attestations",
             get(get_bridge_portal_lock_attestations).post(post_bridge_portal_lock_attestation),
         )
-        .route("/bridge/x/locks/:id/minted", post(post_bridge_portal_lock_minted))
-        .route("/bridge/x/mint-credit", post(post_bridge_portal_mint_credit))
-        .route("/bridge/x/reconciliation", get(get_bridge_portal_reconciliation))
+        .route(
+            "/bridge/x/locks/:id/minted",
+            post(post_bridge_portal_lock_minted),
+        )
+        .route(
+            "/bridge/x/mint-credit",
+            post(post_bridge_portal_mint_credit),
+        )
+        .route(
+            "/bridge/x/reconciliation",
+            get(get_bridge_portal_reconciliation),
+        )
         .route("/dex/pools/create", post(post_dex_create_pool))
         .route("/dex/pools/add-liquidity", post(post_dex_add_liquidity))
         .route(
@@ -1110,7 +1122,10 @@ pub async fn run_server(state: SharedState, bind_addr: SocketAddr) -> Result<()>
         .route("/creator-nft/config", get(get_creator_nft_config))
         .route("/creator-nft/token/:token_id", get(get_creator_nft_token))
         .route("/creator-nft/owner/:wallet", get(get_creator_nfts_by_owner))
-        .route("/creator-nft/creator/:wallet", get(get_creator_nfts_by_creator))
+        .route(
+            "/creator-nft/creator/:wallet",
+            get(get_creator_nfts_by_creator),
+        )
         .route("/creator-nft/listings", get(get_creator_nft_listings))
         .route("/creator-nft/mint", creator_nft_route("cnft_mint"))
         .route("/creator-nft/transfer", creator_nft_route("cnft_transfer"))
@@ -1563,12 +1578,18 @@ async fn get_network_fee(AxumState(context): AxumState<RpcContext>) -> impl Into
             "next_block_height".to_owned(),
             serde_json::json!(state.next_block_height()),
         );
-        object.insert("active".to_owned(), serde_json::json!(state.amendment_active()));
+        object.insert(
+            "active".to_owned(),
+            serde_json::json!(state.amendment_active()),
+        );
     }
     Json(rules)
 }
 
-fn nft_identity_response(state: &state::NodeState, identity_id: &str) -> ApiResult<Json<serde_json::Value>> {
+fn nft_identity_response(
+    state: &state::NodeState,
+    identity_id: &str,
+) -> ApiResult<Json<serde_json::Value>> {
     if let Some(record) = state.nft_identities.by_id(identity_id) {
         return Ok(Json(record.view()));
     }
@@ -2336,7 +2357,11 @@ fn describe_chain_event(event: &ChainEvent, address: &str) -> (String, String, S
             String::new(),
         ),
         "PoolCreated" => (
-            format!("Created new {} pool ({})", get("pair_id"), get("token_symbol")),
+            format!(
+                "Created new {} pool ({})",
+                get("pair_id"),
+                get("token_symbol")
+            ),
             "activity".to_owned(),
             get("provider"),
             String::new(),
@@ -2583,7 +2608,11 @@ async fn get_account_activity(
     }
 
     let total = activity.len();
-    let history = activity.into_iter().skip(offset).take(limit).collect::<Vec<_>>();
+    let history = activity
+        .into_iter()
+        .skip(offset)
+        .take(limit)
+        .collect::<Vec<_>>();
     Ok(Json(AccountActivityResponse {
         address,
         source: "anet_l1_blocks_and_mempool",
@@ -2869,7 +2898,7 @@ async fn post_admin_bridge_evm_credit(
             "evm_tx_hash must be 0x + 64 hex characters"
         )));
     }
-    let tx_id = format!("bridge:evm:{}", evm_tx_hash_normalized);
+    let tx_id = format!("bridge:evm:{evm_tx_hash_normalized}");
 
     let mut state = context.state.write().await;
 
@@ -2978,7 +3007,7 @@ async fn get_bridge_evm_credit_lookup(
 
     let state = context.state.read().await;
     let processed = state.processed_evm_bridge_hashes.contains(&normalized);
-    let tx_id = format!("bridge:evm:{}", normalized);
+    let tx_id = format!("bridge:evm:{normalized}");
 
     Ok((
         StatusCode::OK,
@@ -3140,8 +3169,8 @@ async fn post_admin_protocol_update(
         return Err(bad_request(anyhow::anyhow!("title is required")));
     }
     let document_sha256 = request.document_sha256.trim().to_lowercase();
-    let hash_valid = document_sha256.len() == 64
-        && document_sha256.chars().all(|c| c.is_ascii_hexdigit());
+    let hash_valid =
+        document_sha256.len() == 64 && document_sha256.chars().all(|c| c.is_ascii_hexdigit());
     if !hash_valid {
         return Err(bad_request(anyhow::anyhow!(
             "document_sha256 must be a 64-character hex SHA-256 digest"
@@ -4169,7 +4198,8 @@ async fn get_stranded_migrations(
     }
     drop(state);
 
-    let total_anet = state::format_anet_fixed(u64::try_from(total_stranded_ants).unwrap_or(u64::MAX));
+    let total_anet =
+        state::format_anet_fixed(u64::try_from(total_stranded_ants).unwrap_or(u64::MAX));
     Ok(Json(serde_json::json!({
         "revealed_migrations": rows.len(),
         "stranded_wallets": wallets.len(),
@@ -4656,9 +4686,12 @@ async fn post_dex_remove_liquidity(
 
     let mut state = context.state.write().await;
     let result = state
-        .with_network_fee(&auth_wallet, "dex_remove_liquidity", &request.auth, |state| {
-            state.dex_remove_liquidity(&request.provider, &token_symbol, lp_units)
-        })
+        .with_network_fee(
+            &auth_wallet,
+            "dex_remove_liquidity",
+            &request.auth,
+            |state| state.dex_remove_liquidity(&request.provider, &token_symbol, lp_units),
+        )
         .map_err(bad_request)?;
 
     Ok((StatusCode::OK, Json(result)).into_response())
@@ -5150,7 +5183,8 @@ async fn creator_nft_post(
         .sealed_action_nonces
         .record(&wallet, action, request.auth.nonce);
     // Accepted: a committed operation always has a token view.
-    let view = view.ok_or_else(|| service_unavailable("accepted, but the token view is unavailable"))?;
+    let view =
+        view.ok_or_else(|| service_unavailable("accepted, but the token view is unavailable"))?;
     let status = if action == "cnft_mint" {
         StatusCode::CREATED
     } else {
@@ -5360,7 +5394,7 @@ async fn post_pi_settlement(
 
         let client = reqwest::Client::new();
         let _ = client
-            .post(format!("{}/api/pi/settlement/record", pi_backend_url))
+            .post(format!("{pi_backend_url}/api/pi/settlement/record"))
             .json(&settlement_payload)
             .send()
             .await;
@@ -5544,7 +5578,9 @@ async fn post_bridge_portal_lock(
 ) -> Result<impl IntoResponse, (StatusCode, Json<ApiError>)> {
     bridge_burn_enabled()?;
     if request_prefers_html(&headers) {
-        return Err(bad_request("HTML requests are not supported for this endpoint"));
+        return Err(bad_request(
+            "HTML requests are not supported for this endpoint",
+        ));
     }
 
     let sender = request.sender.trim().to_uppercase();
@@ -5755,9 +5791,7 @@ async fn post_bridge_portal_mint_credit(
     Json(request): Json<PortalMintCreditRequest>,
 ) -> Result<impl IntoResponse, (StatusCode, Json<ApiError>)> {
     if !portal_credit_enabled() {
-        return Err(service_unavailable(
-            "ANET_PORTAL_CREDIT_ENABLED is not set",
-        ));
+        return Err(service_unavailable("ANET_PORTAL_CREDIT_ENABLED is not set"));
     }
     if request.amount_ants == 0 {
         return Err(bad_request("amount_ants must be greater than zero"));
@@ -5802,7 +5836,9 @@ async fn post_bridge_portal_mint_credit(
         .await
         .map_err(service_unavailable)?
     {
-        return Ok(Json(serde_json::json!({ "status": "credited", "already": true })));
+        return Ok(Json(
+            serde_json::json!({ "status": "credited", "already": true }),
+        ));
     }
 
     let count = db::record_portal_credit_signature(
@@ -5841,7 +5877,9 @@ async fn post_bridge_portal_mint_credit(
     .await
     .map_err(service_unavailable)?;
     if !inserted {
-        return Ok(Json(serde_json::json!({ "status": "credited", "already": true })));
+        return Ok(Json(
+            serde_json::json!({ "status": "credited", "already": true }),
+        ));
     }
 
     let ants_balance = {
@@ -7156,7 +7194,7 @@ async fn explorer_colony(
         room_profiles_html = room_profiles_html,
     );
 
-    Ok(Html(layout(&format!("Colony {}", selected_label), &body)))
+    Ok(Html(layout(&format!("Colony {selected_label}"), &body)))
 }
 
 async fn explorer_room(
@@ -8125,7 +8163,7 @@ async fn explorer_account(
     );
 
     Ok(Html(layout(
-        &format!("Account {}", address),
+        &format!("Account {address}"),
         &format!(
             r#"
 <section class="hero compact-hero">
@@ -8945,7 +8983,9 @@ fn explorer_network_stats_soft_timeout() -> Duration {
         .filter(|value| *value > 0)
         .map(Duration::from_millis)
         .unwrap_or_else(|| Duration::from_millis(EXPLORER_SNAPSHOT_SOFT_TIMEOUT_FLOOR_MS))
-        .max(Duration::from_millis(EXPLORER_SNAPSHOT_SOFT_TIMEOUT_FLOOR_MS))
+        .max(Duration::from_millis(
+            EXPLORER_SNAPSHOT_SOFT_TIMEOUT_FLOOR_MS,
+        ))
 }
 
 fn explorer_community_soft_timeout() -> Duration {
@@ -8955,7 +8995,9 @@ fn explorer_community_soft_timeout() -> Duration {
         .filter(|value| *value > 0)
         .map(Duration::from_millis)
         .unwrap_or_else(explorer_db_timeout)
-        .max(Duration::from_millis(EXPLORER_SNAPSHOT_SOFT_TIMEOUT_FLOOR_MS))
+        .max(Duration::from_millis(
+            EXPLORER_SNAPSHOT_SOFT_TIMEOUT_FLOOR_MS,
+        ))
 }
 
 async fn try_load_network_stats_snapshot_fast() -> Option<db::NetworkStatsSnapshot> {
@@ -9249,10 +9291,7 @@ fn escape_html(input: &str) -> String {
 }
 
 fn block_link(height: u64) -> String {
-    format!(
-        "<a class=\"address-link mono\" href=\"/explorer/blocks/{height}\">Block #{height}</a>",
-        height = height,
-    )
+    format!("<a class=\"address-link mono\" href=\"/explorer/blocks/{height}\">Block #{height}</a>",)
 }
 
 fn render_transfer_row(
@@ -9329,17 +9368,13 @@ fn render_transfer_history(
     empty_message: &str,
 ) -> String {
     let content = if rows.is_empty() {
-        format!("<p class=\"muted\">{}</p>", empty_message)
+        format!("<p class=\"muted\">{empty_message}</p>")
     } else {
         format!("<div class=\"list\">{}</div>", rows.join(""))
     };
 
     format!(
         "<section id=\"{section_id}\" class=\"card section-surface\"><div class=\"section-head\"><div><p class=\"eyebrow\">Transfer History</p><h2>{title}</h2></div></div><p class=\"muted section-note\">{note}</p>{content}</section>",
-        section_id = section_id,
-        title = title,
-        note = note,
-        content = content,
     )
 }
 
@@ -9428,14 +9463,12 @@ fn render_vesting_section(account: Option<&state::AccountView>) -> String {
 fn wallet_link(address: &str) -> String {
     format!(
         "<a class=\"address-link mono break-anywhere\" href=\"/explorer/accounts/{address}\">{address}</a>",
-        address = address,
     )
 }
 
 fn wallet_pill(address: &str) -> String {
     format!(
         "<a class=\"wallet-pill mono break-anywhere\" href=\"/explorer/accounts/{address}\">{address}</a>",
-        address = address,
     )
 }
 
@@ -9845,9 +9878,6 @@ PY</pre>
 </div>
 </body>
 </html>"##,
-        sha256 = sha256,
-        pubkey = pubkey,
-        signature = signature,
     );
     Html(body)
 }
@@ -9966,7 +9996,10 @@ mod account_activity_tests {
 
     #[test]
     fn swap_executed_matches_only_the_trader() {
-        let e = event("SwapExecuted", &[("trader", "ANETAAAA"), ("pair_id", "ANET/USDT")]);
+        let e = event(
+            "SwapExecuted",
+            &[("trader", "ANETAAAA"), ("pair_id", "ANET/USDT")],
+        );
         assert!(chain_event_wallet_match(&e, "ANETAAAA"));
         assert!(!chain_event_wallet_match(&e, "ANETBBBB"));
     }
@@ -9974,22 +10007,42 @@ mod account_activity_tests {
     #[test]
     fn liquidity_and_pool_events_match_provider() {
         for kind in ["LiquidityAdded", "LiquidityRemoved", "PoolCreated"] {
-            let e = event(kind, &[("provider", "ANETPROVIDER"), ("pair_id", "ANET/USDC")]);
-            assert!(chain_event_wallet_match(&e, "ANETPROVIDER"), "{kind} should match provider");
-            assert!(!chain_event_wallet_match(&e, "ANETOTHER"), "{kind} should not match unrelated wallet");
+            let e = event(
+                kind,
+                &[("provider", "ANETPROVIDER"), ("pair_id", "ANET/USDC")],
+            );
+            assert!(
+                chain_event_wallet_match(&e, "ANETPROVIDER"),
+                "{kind} should match provider"
+            );
+            assert!(
+                !chain_event_wallet_match(&e, "ANETOTHER"),
+                "{kind} should not match unrelated wallet"
+            );
         }
     }
 
     #[test]
     fn app_activity_matches_wallet_attribute() {
-        let e = event("AppActivity", &[("action", "web_dex_swap"), ("wallet", "ANETUSER")]);
+        let e = event(
+            "AppActivity",
+            &[("action", "web_dex_swap"), ("wallet", "ANETUSER")],
+        );
         assert!(chain_event_wallet_match(&e, "ANETUSER"));
         assert!(!chain_event_wallet_match(&e, "ANETSOMEONEELSE"));
     }
 
     #[test]
     fn token_transferred_matches_either_side() {
-        let e = event("TokenTransferred", &[("symbol", "USDT"), ("from", "ANETSENDER"), ("to", "ANETRECEIVER"), ("amount", "500")]);
+        let e = event(
+            "TokenTransferred",
+            &[
+                ("symbol", "USDT"),
+                ("from", "ANETSENDER"),
+                ("to", "ANETRECEIVER"),
+                ("amount", "500"),
+            ],
+        );
         assert!(chain_event_wallet_match(&e, "ANETSENDER"));
         assert!(chain_event_wallet_match(&e, "ANETRECEIVER"));
         assert!(!chain_event_wallet_match(&e, "ANETBYSTANDER"));
@@ -10025,7 +10078,12 @@ mod account_activity_tests {
     fn describe_token_transferred_sets_outgoing_incoming_by_perspective() {
         let e = event(
             "TokenTransferred",
-            &[("symbol", "USDC"), ("from", "ANETSENDER"), ("to", "ANETRECEIVER"), ("amount", "42")],
+            &[
+                ("symbol", "USDC"),
+                ("from", "ANETSENDER"),
+                ("to", "ANETRECEIVER"),
+                ("amount", "42"),
+            ],
         );
         let (_desc, direction_as_sender, from, to) = describe_chain_event(&e, "ANETSENDER");
         assert_eq!(direction_as_sender, "outgoing");
@@ -10085,7 +10143,11 @@ mod explorer_sign_in_tests {
         assert!(html.contains("class=\"site-round\" href=\"https://a-network.net/portal.html\""));
         assert!(html.contains("<a class=\"active\" href=\"/explorer\">Overview</a>"));
         // Same app links as the website, in the bar and the phone menu, and the website's footer.
-        assert_eq!(html.matches("href=\"https://a-network.net/marketplace/\">Marketplace</a>").count(), 3);
+        assert_eq!(
+            html.matches("href=\"https://a-network.net/marketplace/\">Marketplace</a>")
+                .count(),
+            3
+        );
         assert!(html.contains("<details class=\"site-menu\">"));
         assert!(html.contains("<p class=\"footer-page-note\">The explorer is read-only"));
         assert!(!html.contains("{app_links}") && !html.contains("{site_footer}"));

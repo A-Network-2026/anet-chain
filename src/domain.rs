@@ -783,7 +783,9 @@ fn check_payload_shape(payload: &Value, action: &str, fields: &[&str]) -> Result
     // The network fee (v4.9 amendment) is the only optional key; whether it is
     // required at a given height is checked by `fee::check_payload`.
     let fee_key = usize::from(object.contains_key(crate::fee::PAYLOAD_KEY));
-    if object.len() != fields.len() + 1 + fee_key || !fields.iter().all(|key| object.contains_key(*key)) {
+    if object.len() != fields.len() + 1 + fee_key
+        || !fields.iter().all(|key| object.contains_key(*key))
+    {
         bail!(
             "signed payload for {action} must contain exactly route, {}",
             fields.join(", ")

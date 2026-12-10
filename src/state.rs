@@ -507,9 +507,9 @@ impl SealedActionNonces {
             let action = match event.event_type.as_str() {
                 "TokenTransferred" => format!("anrc20_{op}"),
                 domain::EVENT_TYPE => domain::action_for_op(op).unwrap_or_default().to_owned(),
-                creator_nft::EVENT_TYPE => {
-                    creator_nft::action_for_op(op).unwrap_or_default().to_owned()
-                }
+                creator_nft::EVENT_TYPE => creator_nft::action_for_op(op)
+                    .unwrap_or_default()
+                    .to_owned(),
                 _ => continue,
             };
             let Some(auth) = event
@@ -541,8 +541,7 @@ impl SealedActionNonces {
     }
 
     pub fn record(&mut self, wallet: &str, action: &str, nonce: u64) {
-        self.0
-            .insert((wallet.to_owned(), action.to_owned()), nonce);
+        self.0.insert((wallet.to_owned(), action.to_owned()), nonce);
     }
 }
 
@@ -825,11 +824,7 @@ impl NodeState {
         let (mut milestones, milestones_truncated) = if unchanged {
             (Vec::new(), false)
         } else {
-            detect_session_milestones(
-                self.session_commitment.as_ref(),
-                &tree,
-                MILESTONE_EVENT_CAP,
-            )
+            detect_session_milestones(self.session_commitment.as_ref(), &tree, MILESTONE_EVENT_CAP)
         };
 
         // Refresh the in-memory tree so proofs reflect the latest data, even
@@ -1121,10 +1116,9 @@ impl NodeState {
         // on-chain as accounts are credited below. The chain validates issuance
         // independently of Web2: even a buggy or compromised Web2 feed can never
         // mint ANET past `MAX_SUPPLY_ANTS` (21,000,000 ANET).
-        let mut current_supply_ants = self
-            .accounts
-            .values()
-            .fold(0_u64, |total, account| total.saturating_add(account.ants_balance));
+        let mut current_supply_ants = self.accounts.values().fold(0_u64, |total, account| {
+            total.saturating_add(account.ants_balance)
+        });
         let mut supply_cap_logged = false;
         let mut over_bound_accounts = 0_usize;
         let mut withheld_ants = 0_u64;
@@ -1180,8 +1174,7 @@ impl NodeState {
                 // reached the node refuses to mint further activation, no matter
                 // what Web2 reports — this is the chain validating its own
                 // monetary policy.
-                let room =
-                    crate::activation::MAX_SUPPLY_ANTS.saturating_sub(current_supply_ants);
+                let room = crate::activation::MAX_SUPPLY_ANTS.saturating_sub(current_supply_ants);
                 let delta = requested.min(room);
                 if delta == 0 {
                     if room == 0 && !supply_cap_logged {
@@ -1586,8 +1579,7 @@ impl NodeState {
             .unwrap_or(0);
         if transaction.nonce <= committed_nonce {
             return Err(anyhow!(
-                "stale nonce: expected nonce greater than {}",
-                committed_nonce
+                "stale nonce: expected nonce greater than {committed_nonce}"
             ));
         }
 
@@ -1599,10 +1591,7 @@ impl NodeState {
             .collect::<Vec<_>>();
         pending_nonces.sort_unstable();
 
-        if pending_nonces
-            .iter()
-            .any(|nonce| *nonce == transaction.nonce)
-        {
+        if pending_nonces.contains(&transaction.nonce) {
             return Err(anyhow!("duplicate nonce already queued for sender"));
         }
 
@@ -1778,7 +1767,10 @@ impl NodeState {
     /// claim that fails is recorded as rejected so the backend can resolve it.
     pub fn queue_nft_identity_claims(
         &mut self,
-        claims: Vec<(String, std::result::Result<SignedActionAuthorization, String>)>,
+        claims: Vec<(
+            String,
+            std::result::Result<SignedActionAuthorization, String>,
+        )>,
     ) -> usize {
         if !self.amendment_active() {
             return 0;
@@ -1795,7 +1787,9 @@ impl NodeState {
                     if event.attributes.get("identity_id") == Some(&identity_id) {
                         Ok(event)
                     } else {
-                        Err(anyhow!("queued identity id does not match the signed claim"))
+                        Err(anyhow!(
+                            "queued identity id does not match the signed claim"
+                        ))
                     }
                 });
             match prepared {
@@ -1855,8 +1849,12 @@ impl NodeState {
     }
 
     fn is_l1_price_discovery_pool(&self, pool: &DexPool) -> bool {
-        build_dex_pool_audit(pool, self.token_registry.get(&pool.token_symbol), &self.blocks)
-            .suitable_for_l1_price_discovery
+        build_dex_pool_audit(
+            pool,
+            self.token_registry.get(&pool.token_symbol),
+            &self.blocks,
+        )
+        .suitable_for_l1_price_discovery
     }
 
     fn require_l1_price_discovery_pool(&self, token_symbol: &str) -> Result<DexPool> {
@@ -1942,17 +1940,18 @@ impl NodeState {
         // owner can actually spend from, instead of stranding on a legacy
         // address that can never sign. Durable: the resulting bridge_credit
         // transaction records the secp as its recipient.
-        let recipient_norm = match resolve_forwarded_recipient(&self.migrated_secp, &requested_recipient) {
-            Some(secp) => {
-                tracing::info!(
-                    legacy = %requested_recipient,
-                    secp = %secp,
-                    "bridge credit forwarded from migrated legacy to secp wallet"
-                );
-                secp
-            }
-            None => requested_recipient,
-        };
+        let recipient_norm =
+            match resolve_forwarded_recipient(&self.migrated_secp, &requested_recipient) {
+                Some(secp) => {
+                    tracing::info!(
+                        legacy = %requested_recipient,
+                        secp = %secp,
+                        "bridge credit forwarded from migrated legacy to secp wallet"
+                    );
+                    secp
+                }
+                None => requested_recipient,
+            };
         if recipient_norm == BRIDGE_TREASURY_ADDRESS {
             return Err(anyhow!("bridge credit recipient must not be the treasury"));
         }
@@ -2432,8 +2431,7 @@ impl NodeState {
         let drift = required_token.abs_diff(provided_token);
         if drift > 1 {
             return Err(anyhow!(
-                "liquidity ratio mismatch: expected roughly {required_token} {}, got {provided_token}",
-                pool_token_symbol
+                "liquidity ratio mismatch: expected roughly {required_token} {pool_token_symbol}, got {provided_token}"
             ));
         }
 
@@ -2521,7 +2519,11 @@ impl NodeState {
 
         let market_pool = self.require_l1_price_discovery_pool(token_symbol)?;
         let pair_id = market_pool.pair_id.clone();
-        let provider_lp = market_pool.lp_positions.get(&provider).copied().unwrap_or(0);
+        let provider_lp = market_pool
+            .lp_positions
+            .get(&provider)
+            .copied()
+            .unwrap_or(0);
         if provider_lp < lp_units {
             return Err(anyhow!("insufficient LP balance"));
         }
@@ -2673,9 +2675,7 @@ impl NodeState {
                 .ok_or_else(|| anyhow!("block height overflowed"))?;
             if settlement_height > deadline_block {
                 return Err(anyhow!(
-                    "swap deadline expired: settlement block {} exceeds deadline {}",
-                    settlement_height,
-                    deadline_block
+                    "swap deadline expired: settlement block {settlement_height} exceeds deadline {deadline_block}"
                 ));
             }
         }
@@ -2720,9 +2720,7 @@ impl NodeState {
         let min_expected = u128::from(min_amount_out.unwrap_or(0));
         if amount_out < min_expected {
             return Err(anyhow!(
-                "slippage exceeded: amount_out {} is below min_amount_out {}",
-                amount_out,
-                min_expected
+                "slippage exceeded: amount_out {amount_out} is below min_amount_out {min_expected}"
             ));
         }
 
@@ -2854,8 +2852,7 @@ impl NodeState {
 
         // Create a settlement transaction recording Pi payment details
         let memo = format!(
-            "Pi Payment Settlement: paymentId={}, txid={}, amount={}",
-            pi_payment_id, pi_txid, pi_amount
+            "Pi Payment Settlement: paymentId={pi_payment_id}, txid={pi_txid}, amount={pi_amount}"
         );
 
         let tx = crate::transaction::Transaction {
@@ -3245,8 +3242,7 @@ impl NodeState {
         let persisted = &self.persisted_accounts;
         let settled = &self.domain_settled;
         let bootstrap = &self.bootstrap_validators;
-        let identity =
-            |creator: &str| creator_nft::check_identity(identities, creator, height);
+        let identity = |creator: &str| creator_nft::check_identity(identities, creator, height);
         let eligible = |buyer: &str| -> Result<()> {
             if bootstrap.iter().any(|seat| seat == buyer) {
                 return Err(anyhow!("operator bootstrap seats cannot buy Creator NFTs"));
@@ -4504,7 +4500,10 @@ pub(crate) fn validate_amendment_rules(chain_id: &str, block: &Block) -> Result<
     Ok(())
 }
 
-fn rebuild_nft_identities_from_blocks(blocks: &[Block], chain_id: &str) -> Result<IdentityRegistry> {
+fn rebuild_nft_identities_from_blocks(
+    blocks: &[Block],
+    chain_id: &str,
+) -> Result<IdentityRegistry> {
     let mut registry = IdentityRegistry::default();
     for block in blocks {
         for event in &block.events {
@@ -4514,7 +4513,10 @@ fn rebuild_nft_identities_from_blocks(blocks: &[Block], chain_id: &str) -> Resul
             registry
                 .apply_sealed(event, chain_id, Some(block.block_height), Some(&block.hash))
                 .with_context(|| {
-                    format!("block {} has an invalid NFT Identity record", block.block_height)
+                    format!(
+                        "block {} has an invalid NFT Identity record",
+                        block.block_height
+                    )
                 })?;
         }
     }
@@ -4568,7 +4570,8 @@ pub(crate) fn validate_block_commitment_roots(block: &Block) -> Result<()> {
     // never a current block trying to skip validation. Validate each root only
     // when it was actually populated.
     if !block.state_root.is_empty() {
-        let expected_state_root = bitcoin_merkle_root_for_serializable(&block.account_state_changes)?;
+        let expected_state_root =
+            bitcoin_merkle_root_for_serializable(&block.account_state_changes)?;
         if block.state_root != expected_state_root {
             return Err(anyhow!(
                 "stored block {} has invalid state_root",
@@ -4871,7 +4874,9 @@ fn move_token_registry_balance(
     let next_to = to_balance
         .checked_add(amount)
         .ok_or_else(|| anyhow!("registered token balance overflowed"))?;
-    token.balances.insert(from.to_owned(), from_balance - amount);
+    token
+        .balances
+        .insert(from.to_owned(), from_balance - amount);
     token.balances.insert(to.to_owned(), next_to);
     Ok(())
 }
@@ -4932,7 +4937,9 @@ fn debit_wanet_registry_balance(
         .checked_sub(amount)
         .ok_or_else(|| anyhow!("WANET total supply underflowed"))?;
     token.total_supply = next_total_supply;
-    token.balances.insert(from.to_owned(), current_balance - amount);
+    token
+        .balances
+        .insert(from.to_owned(), current_balance - amount);
     Ok(())
 }
 
@@ -5068,14 +5075,16 @@ fn execute_bridge_burn(
         let remainder = fee_ants % n;
         if per > 0 {
             for v in validators {
-                let acc = next_accounts.entry(v.clone()).or_insert_with(|| AccountState {
-                    address: v.clone(),
-                    ants_balance: 0,
-                    activated_ants: 0,
-                    total_activated_ants: 0,
-                    sessions: 0,
-                    asset_balances: HashMap::new(),
-                });
+                let acc = next_accounts
+                    .entry(v.clone())
+                    .or_insert_with(|| AccountState {
+                        address: v.clone(),
+                        ants_balance: 0,
+                        activated_ants: 0,
+                        total_activated_ants: 0,
+                        sessions: 0,
+                        asset_balances: HashMap::new(),
+                    });
                 acc.ants_balance = acc
                     .ants_balance
                     .checked_add(per)
@@ -5108,9 +5117,10 @@ mod tests {
         build_dex_pool_audit, collect_bridge_funded_accounts, collect_processed_bridge_hashes,
         credit_wanet_registry_balance, debit_wanet_registry_balance, detect_session_milestones,
         dex_pool_escrow_account, ensure_anrc20_creator_eligible, move_token_registry_balance,
-        rebuild_account_nonces, replay_blocks, session_activation_event, sort_transactions_for_block,
-        validate_block_sequence, AccountState, SealedActionNonces, BRIDGE_CREDIT_MEMO_PREFIX,
-        BRIDGE_TREASURY_ADDRESS, SYSTEM_FEE_RESERVE_ADDRESS, WANET_SYMBOL,
+        rebuild_account_nonces, replay_blocks, session_activation_event,
+        sort_transactions_for_block, validate_block_sequence, AccountState, SealedActionNonces,
+        BRIDGE_CREDIT_MEMO_PREFIX, BRIDGE_TREASURY_ADDRESS, SYSTEM_FEE_RESERVE_ADDRESS,
+        WANET_SYMBOL,
     };
     use crate::block::Block;
     use crate::dex::DexPool;
@@ -5238,7 +5248,10 @@ mod tests {
             fee_ants: crate::transaction::MIN_FEE_ANTS,
             nonce: 0,
             memo: format!("{}{}", super::MIGRATION_SWEEP_MEMO_PREFIX, legacy),
-            timestamp: Utc.timestamp_opt(1_000, 0).single().expect("valid timestamp"),
+            timestamp: Utc
+                .timestamp_opt(1_000, 0)
+                .single()
+                .expect("valid timestamp"),
             chain_id: "anet-mainnet".to_owned(),
             payload: Value::Object(serde_json::Map::new()),
             signature: String::new(),
@@ -5304,7 +5317,10 @@ mod tests {
         let mut signed = sweep_tx(legacy, secp, 10_000);
         signed.signature = "deadbeef".to_owned();
         signed.tx_hash = "abc".to_owned();
-        assert!(!super::is_migration_sweep_tx(&signed), "signed tx must be rejected");
+        assert!(
+            !super::is_migration_sweep_tx(&signed),
+            "signed tx must be rejected"
+        );
 
         let mut wrong_type = sweep_tx(legacy, secp, 10_000);
         wrong_type.tx_type = "transfer".to_owned();
@@ -5327,7 +5343,10 @@ mod tests {
         map.insert(legacy.clone(), secp.clone());
 
         // A migrated legacy address forwards to its secp wallet.
-        assert_eq!(super::resolve_forwarded_recipient(&map, &legacy), Some(secp));
+        assert_eq!(
+            super::resolve_forwarded_recipient(&map, &legacy),
+            Some(secp)
+        );
         // A non-migrated address is left unchanged (None => caller keeps it).
         assert_eq!(
             super::resolve_forwarded_recipient(&map, "ANET1111111111111111111111111111111111AA"),
@@ -5434,7 +5453,10 @@ mod tests {
         let total_after: u64 = accounts.values().map(|a| a.ants_balance).sum();
         assert_eq!(total_before - amount, total_after);
         assert_eq!(
-            accounts.get(SYSTEM_FEE_RESERVE_ADDRESS).unwrap().ants_balance,
+            accounts
+                .get(SYSTEM_FEE_RESERVE_ADDRESS)
+                .unwrap()
+                .ants_balance,
             fee
         );
     }
@@ -5554,8 +5576,8 @@ mod tests {
         // Next commit: C is brand-new (joined), B crosses 1,000 (eligible),
         // and an unchanged miner (A) produces nothing.
         let next = SessionTree::build(&[
-            (w_a.clone(), 5),     // unchanged -> no event
-            (w_b.clone(), 1_000), // 999 -> 1000 = eligible
+            (w_a.clone(), 5),                                           // unchanged -> no event
+            (w_b.clone(), 1_000),                                       // 999 -> 1000 = eligible
             ("ANETCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCC".to_owned(), 3), // new = joined
         ]);
         let (events, truncated) = detect_session_milestones(Some(&baseline), &next, 5_000);
@@ -5565,14 +5587,8 @@ mod tests {
             .iter()
             .map(|e| {
                 (
-                    e.attributes
-                        .get("address")
-                        .cloned()
-                        .unwrap_or_default(),
-                    e.attributes
-                        .get("milestone")
-                        .cloned()
-                        .unwrap_or_default(),
+                    e.attributes.get("address").cloned().unwrap_or_default(),
+                    e.attributes.get("milestone").cloned().unwrap_or_default(),
                 )
             })
             .collect();
@@ -5590,9 +5606,7 @@ mod tests {
     #[test]
     fn session_milestones_respect_the_per_commit_cap() {
         let baseline = SessionTree::build(&[]);
-        let many: Vec<(String, u64)> = (0..50)
-            .map(|i| (format!("ANET{:036X}", i), 1_u64))
-            .collect();
+        let many: Vec<(String, u64)> = (0..50).map(|i| (format!("ANET{i:036X}"), 1_u64)).collect();
         let next = SessionTree::build(&many);
         let (events, truncated) = detect_session_milestones(Some(&baseline), &next, 10);
         assert_eq!(events.len(), 10);
@@ -5725,8 +5739,7 @@ mod tests {
 
         let block = historical_block(0, "GENESIS", vec![spoofed]);
 
-        assert!(!collect_processed_bridge_hashes(std::slice::from_ref(&block))
-            .contains(&evm_hash));
+        assert!(!collect_processed_bridge_hashes(std::slice::from_ref(&block)).contains(&evm_hash));
         assert!(!collect_bridge_funded_accounts(&[block]).contains(recipient));
     }
 
@@ -5750,9 +5763,7 @@ mod tests {
         };
         let block = historical_block(0, "GENESIS", vec![bridge_credit]);
 
-        assert!(
-            collect_processed_bridge_hashes(std::slice::from_ref(&block)).contains(&evm_hash)
-        );
+        assert!(collect_processed_bridge_hashes(std::slice::from_ref(&block)).contains(&evm_hash));
         assert!(collect_bridge_funded_accounts(&[block]).contains(recipient));
     }
 
@@ -5994,7 +6005,9 @@ mod tests {
             .insert(token.symbol.clone(), token.clone());
         let mut later = historical_block(1, "block-hash-0", Vec::new());
         later.dex_pools.insert(pool.pair_id.clone(), pool.clone());
-        later.token_registry.insert(token.symbol.clone(), token.clone());
+        later
+            .token_registry
+            .insert(token.symbol.clone(), token.clone());
 
         let audit = build_dex_pool_audit(&pool, Some(&token), &[created, later]);
 
@@ -6244,7 +6257,7 @@ mod tests {
         // Insert MAX_VALIDATORS + 50 eligible accounts.
         let total = crate::activation::MAX_VALIDATORS + 50;
         for i in 0..total {
-            let addr = format!("ANET{:040}", i);
+            let addr = format!("ANET{i:040}");
             accounts.insert(addr.clone(), account(&addr, 1_000 + i as u64));
         }
         let validators = super::compute_validators_from_accounts(&accounts);
@@ -6298,7 +6311,7 @@ mod tests {
         // seat must drop out of the active set automatically.
         let mut accounts = std::collections::HashMap::new();
         for i in 0..super::BOOTSTRAP_SUNSET_ORGANIC_QUORUM {
-            let addr = format!("ORG{:040}", i);
+            let addr = format!("ORG{i:040}");
             accounts.insert(addr.clone(), account(&addr, 2_000));
         }
         accounts.insert("BOOT1".to_owned(), account("BOOT1", 1_000));
@@ -6339,16 +6352,27 @@ mod tests {
         };
         let mut reg = CreatorNftRegistry::default();
         let mut run = |op: &str, payload: Value, signer: &str| {
-            let prepared = reg.prepare(op, &cnft_payload(op, payload), signer, &cx).unwrap();
+            let prepared = reg
+                .prepare(op, &cnft_payload(op, payload), signer, &cx)
+                .unwrap();
             reg.commit(prepared.clone());
             prepared
         };
         let mint = json!({"content_hash": "ab".repeat(32), "metadata_hash": "cd".repeat(32), "royalty_bps": 1_000});
         let id = run("mint", mint, CNFT_A).token_id;
         run("transfer", json!({"token_id": id, "to": CNFT_S}), CNFT_A);
-        run("list", json!({"token_id": id, "price_ants": 100_000}), CNFT_S);
+        run(
+            "list",
+            json!({"token_id": id, "price_ants": 100_000}),
+            CNFT_S,
+        );
         let buy = reg
-            .prepare("buy", &cnft_payload("buy", json!({"token_id": id, "price_ants": 100_000})), CNFT_B, &cx)
+            .prepare(
+                "buy",
+                &cnft_payload("buy", json!({"token_id": id, "price_ants": 100_000})),
+                CNFT_B,
+                &cx,
+            )
             .unwrap();
 
         // The buyer's network fee is already debited when the purchase runs.
@@ -6363,32 +6387,61 @@ mod tests {
         let queued_one = |wallet: &str| -> anyhow::Result<u64> { Ok(u64::from(wallet == CNFT_B)) };
         let unlocked = |_: &str| 0;
 
-        let short = super::stage_creator_nft_payments(&accounts(99_999), &buy, &none, &unlocked, fee).unwrap_err();
+        let short =
+            super::stage_creator_nft_payments(&accounts(99_999), &buy, &none, &unlocked, fee)
+                .unwrap_err();
         assert_eq!(
             short.to_string(),
             format!("insufficient ANET balance: buying {id} needs 100000 ANTS plus the 25000 ANTS network fee beyond your queued transfers")
         );
         assert!(
-            super::stage_creator_nft_payments(&accounts(100_000), &buy, &queued_one, &unlocked, fee).is_err(),
+            super::stage_creator_nft_payments(
+                &accounts(100_000),
+                &buy,
+                &queued_one,
+                &unlocked,
+                fee
+            )
+            .is_err(),
             "ANET committed to queued transfers cannot pay"
         );
 
-        let touched = super::stage_creator_nft_payments(&accounts(100_000), &buy, &none, &unlocked, fee).unwrap();
+        let touched =
+            super::stage_creator_nft_payments(&accounts(100_000), &buy, &none, &unlocked, fee)
+                .unwrap();
         assert_eq!(touched[CNFT_B].ants_balance, 0);
         assert_eq!(touched[CNFT_B].activated_ants, 0);
-        assert_eq!(touched[CNFT_S].ants_balance, 90_000, "the seller gets price - royalty");
-        assert_eq!(touched[CNFT_A].ants_balance, 7 + 10_000, "the creator gets the 10% royalty");
+        assert_eq!(
+            touched[CNFT_S].ants_balance, 90_000,
+            "the seller gets price - royalty"
+        );
+        assert_eq!(
+            touched[CNFT_A].ants_balance,
+            7 + 10_000,
+            "the creator gets the 10% royalty"
+        );
         let total: u64 = touched.values().map(|account| account.ants_balance).sum();
         assert_eq!(total, 100_000 + 7, "a sale moves ANET, never creates it");
 
         // Exactly the `.ant` mechanics: the same staging rejects the same shortfall.
-        let ant_sale = [crate::domain::Payment { from: CNFT_B.into(), to: CNFT_S.into(), amount_ants: 100_000 }];
-        let err = super::stage_payments(&accounts(99_999), &ant_sale, &none, &unlocked).unwrap_err();
-        assert!(err.to_string().contains("needs 100000 ANTS beyond your queued transfers"));
+        let ant_sale = [crate::domain::Payment {
+            from: CNFT_B.into(),
+            to: CNFT_S.into(),
+            amount_ants: 100_000,
+        }];
+        let err =
+            super::stage_payments(&accounts(99_999), &ant_sale, &none, &unlocked).unwrap_err();
+        assert!(err
+            .to_string()
+            .contains("needs 100000 ANTS beyond your queued transfers"));
         // AIP-2: coins still vesting cannot pay.
         let vesting = |_: &str| 1;
-        let err = super::stage_payments(&accounts(100_000), &ant_sale, &none, &vesting).unwrap_err();
-        assert!(err.to_string().contains("only unlocked ANET can pay"), "{err}");
+        let err =
+            super::stage_payments(&accounts(100_000), &ant_sale, &none, &vesting).unwrap_err();
+        assert!(
+            err.to_string().contains("only unlocked ANET can pay"),
+            "{err}"
+        );
     }
 
     fn account_with_balance(address: &str, ants: u64) -> AccountState {
@@ -6413,7 +6466,10 @@ mod tests {
         };
         use serde_json::json;
 
-        let at = |height: u64| Utc.timestamp_millis_opt(1_800_000_000_000 + height as i64 * 1_000).unwrap();
+        let at = |height: u64| {
+            Utc.timestamp_millis_opt(1_800_000_000_000 + height as i64 * 1_000)
+                .unwrap()
+        };
         let claim = sign_action_for_test(
             CNFT_KEY_A,
             nft_identity::CLAIM_ACTION,
@@ -6428,16 +6484,24 @@ mod tests {
                 "artwork_hash": "cd".repeat(32),
             }),
         );
-        let identity_record = IdentityRegistry::default().prepare(&claim, TEST_CHAIN).unwrap();
+        let identity_record = IdentityRegistry::default()
+            .prepare(&claim, TEST_CHAIN)
+            .unwrap();
         // What the producer holds once the identity block (height 11) is sealed.
         let mut identities = IdentityRegistry::default();
         identities.insert(&identity_record, Some(11), Some("sealed"));
 
         let mut live = CreatorNftRegistry::default();
-        let mut seal = |key: &str, nonce: u64, op: &str, payload: Value, height: u64| -> Vec<ChainEvent> {
+        let mut seal = |key: &str,
+                        nonce: u64,
+                        op: &str,
+                        payload: Value,
+                        height: u64|
+         -> Vec<ChainEvent> {
             let action = creator_nft::action_for_op(op).unwrap();
             let payload = cnft_payload(op, payload);
-            let auth = sign_action_for_test(key, action, nonce, at(height), TEST_CHAIN, payload.clone());
+            let auth =
+                sign_action_for_test(key, action, nonce, at(height), TEST_CHAIN, payload.clone());
             let identity = |wallet: &str| creator_nft::check_identity(&identities, wallet, height);
             let anyone = |_: &str| -> anyhow::Result<()> { Ok(()) };
             let cx = creator_nft::Context {
@@ -6457,20 +6521,56 @@ mod tests {
         let second = creator_nft::token_id_for(CNFT_A, &"02".repeat(32));
         let mut sealed_events = vec![(0, Vec::new()), (11, vec![identity_record.clone()])];
         sealed_events.push((ACT, seal(CNFT_KEY_A, 1, "mint", art(1), ACT)));
-        let mut listed = seal(CNFT_KEY_A, 1, "list", json!({"token_id": first, "price_ants": 50_000}), ACT + 1);
+        let mut listed = seal(
+            CNFT_KEY_A,
+            1,
+            "list",
+            json!({"token_id": first, "price_ants": 50_000}),
+            ACT + 1,
+        );
         listed.extend(seal(CNFT_KEY_A, 2, "mint", art(2), ACT + 1));
         sealed_events.push((ACT + 1, listed));
-        let mut sold = seal(CNFT_KEY_B, 1, "buy", json!({"token_id": first, "price_ants": 50_000}), ACT + 2);
-        sold.extend(seal(CNFT_KEY_A, 1, "transfer", json!({"token_id": second, "to": CNFT_B}), ACT + 2));
+        let mut sold = seal(
+            CNFT_KEY_B,
+            1,
+            "buy",
+            json!({"token_id": first, "price_ants": 50_000}),
+            ACT + 2,
+        );
+        sold.extend(seal(
+            CNFT_KEY_A,
+            1,
+            "transfer",
+            json!({"token_id": second, "to": CNFT_B}),
+            ACT + 2,
+        ));
         sealed_events.push((ACT + 2, sold));
 
         let mut blocks: Vec<Block> = Vec::new();
         for (height, events) in sealed_events {
-            let previous = blocks.last().map_or("GENESIS".to_owned(), |block| block.hash.clone());
+            let previous = blocks
+                .last()
+                .map_or("GENESIS".to_owned(), |block| block.hash.clone());
             let start = at(height);
             blocks.push(
-                Block::new(height, start, start + chrono::Duration::milliseconds(500), previous, Vec::new(), 0, Vec::new(), None, events,
-                    HashMap::new(), HashMap::new(), HashMap::new(), Vec::new(), Vec::new(), String::new(), String::new())
+                Block::new(
+                    height,
+                    start,
+                    start + chrono::Duration::milliseconds(500),
+                    previous,
+                    Vec::new(),
+                    0,
+                    Vec::new(),
+                    None,
+                    events,
+                    HashMap::new(),
+                    HashMap::new(),
+                    HashMap::new(),
+                    Vec::new(),
+                    Vec::new(),
+                    String::new(),
+                    String::new(),
+                )
                 .unwrap(),
             );
         }
@@ -6479,10 +6579,12 @@ mod tests {
             .iter()
             .map(|block| serde_json::from_value(serde_json::to_value(block).unwrap()).unwrap())
             .collect();
-        validate_block_sequence(&stored, TEST_CHAIN).expect("startup validation of the stored chain");
+        validate_block_sequence(&stored, TEST_CHAIN)
+            .expect("startup validation of the stored chain");
 
         let identities = super::rebuild_nft_identities_from_blocks(&stored, TEST_CHAIN).unwrap();
-        let rebuilt = super::rebuild_creator_nfts_from_blocks(&stored, TEST_CHAIN, &identities).unwrap();
+        let rebuilt =
+            super::rebuild_creator_nfts_from_blocks(&stored, TEST_CHAIN, &identities).unwrap();
         assert_eq!(rebuilt, live);
         assert_eq!(rebuilt.view(&first).unwrap().owner, CNFT_B);
         assert_eq!(rebuilt.view(&first).unwrap().last_sale_ants, Some(50_000));
@@ -6494,23 +6596,60 @@ mod tests {
 
         // No Creator NFT operation below the activation height, on any node.
         let mint = &blocks[2].events;
-        let early = Block::new(ACT - 1, at(ACT - 1), at(ACT), "x".to_owned(), Vec::new(), 0, Vec::new(), None, mint.clone(),
-            HashMap::new(), HashMap::new(), HashMap::new(), Vec::new(), Vec::new(), String::new(), String::new())
+        let early = Block::new(
+            ACT - 1,
+            at(ACT - 1),
+            at(ACT),
+            "x".to_owned(),
+            Vec::new(),
+            0,
+            Vec::new(),
+            None,
+            mint.clone(),
+            HashMap::new(),
+            HashMap::new(),
+            HashMap::new(),
+            Vec::new(),
+            Vec::new(),
+            String::new(),
+            String::new(),
+        )
         .unwrap();
         let err = super::validate_amendment_rules(TEST_CHAIN, &early).unwrap_err();
-        assert!(err.to_string().contains("before Creator NFTs activate"), "{err}");
+        assert!(
+            err.to_string().contains("before Creator NFTs activate"),
+            "{err}"
+        );
 
         // A creator whose identity is sealed in the mint's own block is refused on rebuild.
         let mut same_block = stored[..1].to_vec();
         let mut events = vec![identity_record];
         events.extend(mint.iter().cloned());
         same_block.push(
-            Block::new(ACT, at(ACT), at(ACT + 1), stored[0].hash.clone(), Vec::new(), 0, Vec::new(), None, events,
-                HashMap::new(), HashMap::new(), HashMap::new(), Vec::new(), Vec::new(), String::new(), String::new())
+            Block::new(
+                ACT,
+                at(ACT),
+                at(ACT + 1),
+                stored[0].hash.clone(),
+                Vec::new(),
+                0,
+                Vec::new(),
+                None,
+                events,
+                HashMap::new(),
+                HashMap::new(),
+                HashMap::new(),
+                Vec::new(),
+                Vec::new(),
+                String::new(),
+                String::new(),
+            )
             .unwrap(),
         );
-        let identities = super::rebuild_nft_identities_from_blocks(&same_block, TEST_CHAIN).unwrap();
-        let err = super::rebuild_creator_nfts_from_blocks(&same_block, TEST_CHAIN, &identities).unwrap_err();
+        let identities =
+            super::rebuild_nft_identities_from_blocks(&same_block, TEST_CHAIN).unwrap();
+        let err = super::rebuild_creator_nfts_from_blocks(&same_block, TEST_CHAIN, &identities)
+            .unwrap_err();
         assert!(format!("{err:#}").contains("not sealed yet"), "{err:#}");
     }
 }

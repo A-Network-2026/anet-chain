@@ -565,11 +565,17 @@ fn rpc_router(shared: Shared) -> Router {
         .route("/domains/owner/:address", get(rpc_domains_by_owner))
         .route("/domains/market", get(rpc_domain_market))
         .route("/identity/nft/id/:identity_id", get(rpc_nft_identity_by_id))
-        .route("/identity/nft/owner/:wallet", get(rpc_nft_identity_by_owner))
+        .route(
+            "/identity/nft/owner/:wallet",
+            get(rpc_nft_identity_by_owner),
+        )
         .route("/creator-nft/config", get(rpc_creator_nft_config))
         .route("/creator-nft/token/:token_id", get(rpc_creator_nft_token))
         .route("/creator-nft/owner/:wallet", get(rpc_creator_nfts_by_owner))
-        .route("/creator-nft/creator/:wallet", get(rpc_creator_nfts_by_creator))
+        .route(
+            "/creator-nft/creator/:wallet",
+            get(rpc_creator_nfts_by_creator),
+        )
         .route("/creator-nft/listings", get(rpc_creator_nft_listings))
         .route("/network/seeds", get(rpc_seeds))
         .with_state(shared)
@@ -872,9 +878,10 @@ struct PageQuery {
 }
 
 impl PageQuery {
+    // The error is the HTTP response itself, built once per request.
+    #[allow(clippy::result_large_err)]
     fn page(&self) -> Result<creator_nft::Page, Response> {
-        creator_nft::Page::parse(self.limit.as_deref(), self.offset.as_deref())
-            .map_err(bad_request)
+        creator_nft::Page::parse(self.limit.as_deref(), self.offset.as_deref()).map_err(bad_request)
     }
 }
 

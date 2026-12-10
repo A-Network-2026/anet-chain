@@ -665,7 +665,9 @@ mod asset_unlock_status_tests {
         assert!(!status.available_actions.contains(&"p2p_transfer"));
         assert!(status.unavailable_actions.contains(&"p2p_transfer"));
         assert!(status.unavailable_actions.contains(&"native_dex_swap"));
-        assert!(status.unavailable_actions.contains(&"bridge_to_external_network"));
+        assert!(status
+            .unavailable_actions
+            .contains(&"bridge_to_external_network"));
     }
 
     #[test]
@@ -680,7 +682,9 @@ mod asset_unlock_status_tests {
         // the live node's network-wide bridge-out disable.
         assert!(!status.bridge_enabled);
         assert!(status.available_actions.contains(&"native_dex_swap"));
-        assert!(status.unavailable_actions.contains(&"bridge_to_external_network"));
+        assert!(status
+            .unavailable_actions
+            .contains(&"bridge_to_external_network"));
     }
 
     #[test]
@@ -795,11 +799,7 @@ mod vesting_tests {
         );
         // Fully vested after the final tranche.
         assert_eq!(
-            unvested_activated_ants(
-                total,
-                Some(0),
-                VESTING_CLIFF_MS + 3 * VESTING_TRANCHE_MS
-            ),
+            unvested_activated_ants(total, Some(0), VESTING_CLIFF_MS + 3 * VESTING_TRANCHE_MS),
             0
         );
     }
@@ -812,4 +812,3 @@ mod vesting_tests {
         assert_eq!(unvested_activated_ants(0, None, 0), 0);
     }
 }
-

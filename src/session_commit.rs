@@ -225,7 +225,7 @@ mod tests {
 
     fn sample(n: usize) -> Vec<(String, u64)> {
         (0..n)
-            .map(|i| (format!("ANET{:036X}", i), (i as u64) + 1))
+            .map(|i| (format!("ANET{i:036X}"), (i as u64) + 1))
             .collect()
     }
 
@@ -247,16 +247,16 @@ mod tests {
     fn root_matches_bitcoin_merkle_primitive() {
         let entries = sample(6);
         let canonical = canonical_entries(&entries);
-        let leaves: Vec<[u8; 32]> = canonical
-            .iter()
-            .map(|(w, s)| leaf_hash(w, *s))
-            .collect();
+        let leaves: Vec<[u8; 32]> = canonical.iter().map(|(w, s)| leaf_hash(w, *s)).collect();
         // The commitment root (plain hex) must equal the chain's Bitcoin merkle
         // primitive over the same leaves — `display_hash` reverses, so reverse
         // back to compare against our non-reversed hex.
         let mut bitcoin_root = hex::decode(display_hash(&merkle_root(&leaves))).unwrap();
         bitcoin_root.reverse();
-        assert_eq!(SessionTree::build(&entries).root(), hex::encode(bitcoin_root));
+        assert_eq!(
+            SessionTree::build(&entries).root(),
+            hex::encode(bitcoin_root)
+        );
     }
 
     #[test]

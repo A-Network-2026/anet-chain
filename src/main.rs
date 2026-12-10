@@ -383,15 +383,23 @@ async fn main() -> Result<()> {
                                         .map(|row| (row.identity_id, row.claim))
                                         .collect();
                                     if !claims.is_empty() {
-                                        let queued =
-                                            sync_state.write().await.queue_nft_identity_claims(claims);
+                                        let queued = sync_state
+                                            .write()
+                                            .await
+                                            .queue_nft_identity_claims(claims);
                                         if queued > 0 {
-                                            tracing::info!(queued, "queued NFT Identity records for sealing");
+                                            tracing::info!(
+                                                queued,
+                                                "queued NFT Identity records for sealing"
+                                            );
                                         }
                                     }
                                 }
                                 Err(error) => {
-                                    tracing::warn!(?error, "failed to load queued NFT Identity claims");
+                                    tracing::warn!(
+                                        ?error,
+                                        "failed to load queued NFT Identity claims"
+                                    );
                                 }
                             }
                         }
@@ -408,9 +416,7 @@ async fn main() -> Result<()> {
                         // outside the state lock; mint-neutral; non-fatal on
                         // error so it can never disrupt activation sync.
                         let due = last_session_commit
-                            .map(|at| {
-                                at.elapsed() >= Duration::from_secs(session_commit_interval)
-                            })
+                            .map(|at| at.elapsed() >= Duration::from_secs(session_commit_interval))
                             .unwrap_or(true);
                         if due {
                             last_session_commit = Some(std::time::Instant::now());

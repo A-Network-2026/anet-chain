@@ -9,10 +9,7 @@ use serde_json::Value;
 use tokio::sync::OnceCell;
 use tokio_postgres::{Client, NoTls};
 
-use crate::{
-    activation::MIN_SESSIONS_FOR_ANET,
-    block::Block,
-};
+use crate::{activation::MIN_SESSIONS_FOR_ANET, block::Block};
 
 #[derive(Debug, Clone)]
 pub struct MiningAccountRow {
@@ -332,10 +329,9 @@ fn genesis_accounts_query(capabilities: &LedgerCapabilities) -> String {
         WHERE wallet_address IS NOT NULL
           AND is_deleted = false
           AND is_banned = false
-                    AND effective_sessions >= {min_sessions}::bigint
+                    AND effective_sessions >= {MIN_SESSIONS_FOR_ANET}::bigint
         ORDER BY wallet_address ASC
                 "#,
-            min_sessions = MIN_SESSIONS_FOR_ANET,
         ),
     )
 }
@@ -351,10 +347,9 @@ pub async fn load_eligible_validators(client: &Client) -> Result<Vec<String>> {
         WHERE wallet_address IS NOT NULL
           AND is_deleted = false
           AND is_banned = false
-                    AND effective_sessions >= {min_sessions}::bigint
+                    AND effective_sessions >= {MIN_SESSIONS_FOR_ANET}::bigint
         ORDER BY wallet_address ASC
                 "#,
-            min_sessions = MIN_SESSIONS_FOR_ANET,
         ),
     );
 
@@ -426,13 +421,11 @@ pub async fn load_web2_account(client: &Client, address: &str) -> Result<Option<
             wallet_address,
             effective_sessions AS sessions,
             stored_ants_balance AS ants_balance,
-            (is_deleted = false AND is_banned = false AND effective_sessions >= {min_sessions}::bigint) AS is_eligible,
+            (is_deleted = false AND is_banned = false AND effective_sessions >= {MIN_SESSIONS_FOR_ANET}::bigint) AS is_eligible,
             {referrals_expr} AS referrals
         FROM ledger
         WHERE wallet_address = $1
         "#,
-            min_sessions = MIN_SESSIONS_FOR_ANET,
-            referrals_expr = referrals_expr,
         ),
         true,
     );
@@ -557,8 +550,7 @@ pub async fn load_dashboard_metrics(client: &Client) -> Result<DashboardMetrics>
     } else {
         crate::activation::HALVING_INTERVAL_SESSIONS
     };
-    let at_final_stage =
-        !in_launch_phase && halving_stage >= crate::activation::MAX_HALVING_STAGE;
+    let at_final_stage = !in_launch_phase && halving_stage >= crate::activation::MAX_HALVING_STAGE;
     let progress_sessions = if in_launch_phase {
         total_sessions
     } else if at_final_stage {
@@ -1102,16 +1094,6 @@ fn build_ledger_query_scoped(
         )
         {selection_sql}
         "#,
-        wallet_address_expr = wallet_address_expr,
-        total_sessions_expr = total_sessions_expr,
-        successful_sessions_expr = successful_sessions_expr,
-        completed_sessions_filter = completed_sessions_filter,
-        session_scope = session_scope,
-        users_source = users_source,
-        stored_ants_balance_expr = stored_ants_balance_expr,
-        is_banned_expr = is_banned_expr,
-        is_deleted_expr = is_deleted_expr,
-        selection_sql = selection_sql,
     )
 }
 
@@ -1641,7 +1623,9 @@ fn row_to_portal_lock(row: &tokio_postgres::Row) -> PortalLockRow {
         spoke_tx_hash: row.get::<_, Option<String>>(7),
         deadline: row.get::<_, i64>(8),
         created_at: row.get::<_, DateTime<Utc>>(9).to_rfc3339(),
-        minted_at: row.get::<_, Option<DateTime<Utc>>>(10).map(|t| t.to_rfc3339()),
+        minted_at: row
+            .get::<_, Option<DateTime<Utc>>>(10)
+            .map(|t| t.to_rfc3339()),
     }
 }
 
@@ -1664,7 +1648,13 @@ pub async fn insert_portal_lock(
                 "INSERT INTO portal_locks (l1_sender, dst_chain_id, dst_recipient, ants, deadline) \
                  VALUES ($1, $2, $3, $4, $5) RETURNING {PORTAL_LOCK_COLS}"
             ),
-            &[&l1_sender, &dst_chain_id, &dst_recipient, &ants_i64, &deadline_unix],
+            &[
+                &l1_sender,
+                &dst_chain_id,
+                &dst_recipient,
+                &ants_i64,
+                &deadline_unix,
+            ],
         )
         .await
         .context("failed to insert portal_locks row")?;
@@ -1822,8 +1812,8 @@ pub async fn record_portal_credit_signature(
     ants: u64,
     l1_recipient: &str,
 ) -> Result<i64> {
-    let ants_i64 = i64::try_from(ants)
-        .with_context(|| format!("credit amount {ants} does not fit BIGINT"))?;
+    let ants_i64 =
+        i64::try_from(ants).with_context(|| format!("credit amount {ants} does not fit BIGINT"))?;
     client
         .execute(
             r#"
@@ -1850,12 +1840,18 @@ pub async fn record_portal_credit_signature(
 /// backing spoke wANET. The core reconciliation figure.
 pub async fn portal_locked_net_ants(client: &Client) -> Result<i64> {
     let locked = client
-        .query_one("SELECT COALESCE(SUM(ants),0)::BIGINT FROM portal_locks", &[])
+        .query_one(
+            "SELECT COALESCE(SUM(ants),0)::BIGINT FROM portal_locks",
+            &[],
+        )
         .await
         .context("failed to sum portal_locks")?
         .get::<_, i64>(0);
     let credited = client
-        .query_one("SELECT COALESCE(SUM(ants),0)::BIGINT FROM portal_credits", &[])
+        .query_one(
+            "SELECT COALESCE(SUM(ants),0)::BIGINT FROM portal_credits",
+            &[],
+        )
         .await
         .context("failed to sum portal_credits")?
         .get::<_, i64>(0);

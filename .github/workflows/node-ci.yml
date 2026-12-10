@@ -12,6 +12,17 @@ permissions:
   contents: read
 
 jobs:
+  # Formatting and lints (rustfmt and clippy from rust-toolchain.toml): warnings fail the build.
+  lint:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - run: rustup show
+      - run: cargo fmt --check
+      - run: cargo clippy --release --locked --all-targets -- -D warnings
+
   node:
     strategy:
       fail-fast: false
@@ -92,7 +103,7 @@ jobs:
   # A version tag (v*) publishes the tested binaries as an ANET Core release.
   release:
     if: startsWith(github.ref, 'refs/tags/v')
-    needs: [node, sdk, android, sbom]
+    needs: [lint, node, sdk, android, sbom]
     runs-on: ubuntu-latest
     permissions:
       contents: write     # create the release

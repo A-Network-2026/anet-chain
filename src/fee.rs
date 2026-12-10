@@ -212,7 +212,8 @@ fn sealed_authorization(event: &ChainEvent) -> Result<Option<(String, SignedActi
     let Some(auth) = event.attributes.get("auth") else {
         return Ok(None);
     };
-    let auth = serde_json::from_str(auth).map_err(|_| anyhow!("sealed authorization is not valid JSON"))?;
+    let auth = serde_json::from_str(auth)
+        .map_err(|_| anyhow!("sealed authorization is not valid JSON"))?;
     Ok(Some((route, auth)))
 }
 
@@ -247,7 +248,9 @@ mod tests {
     const TO: &str = "ANET1234567890ABCDEF1234567890ABCDEF1234";
 
     fn block_at(height: u64, transactions: Vec<Transaction>, events: Vec<ChainEvent>) -> Block {
-        let start = Utc.timestamp_opt(1_700_000_000 + height as i64 * 10, 0).unwrap();
+        let start = Utc
+            .timestamp_opt(1_700_000_000 + height as i64 * 10, 0)
+            .unwrap();
         Block::new(
             height,
             start,
@@ -270,11 +273,19 @@ mod tests {
     }
 
     fn token_transfer(nonce: u64, with_fee: bool) -> (ChainEvent, SignedActionAuthorization) {
-        let mut payload = json!({"route": "anrc20_transfer", "to": TO, "symbol": "TKN", "amount": 5});
+        let mut payload =
+            json!({"route": "anrc20_transfer", "to": TO, "symbol": "TKN", "amount": 5});
         if with_fee {
             payload[PAYLOAD_KEY] = json!(FIXED_NETWORK_FEE_ANTS);
         }
-        let auth = sign_action_for_test(KEY, "anrc20_transfer", nonce, Utc::now(), TEST_CHAIN, payload);
+        let auth = sign_action_for_test(
+            KEY,
+            "anrc20_transfer",
+            nonce,
+            Utc::now(),
+            TEST_CHAIN,
+            payload,
+        );
         let op = sealed_token_event("transfer", "TKN", &auth.wallet, TO, 5, &auth).unwrap();
         (op, auth)
     }
@@ -299,7 +310,11 @@ mod tests {
         let fixed = sign_transfer_for_test(KEY, TO, 100, FIXED_NETWORK_FEE_ANTS, 2, TEST_CHAIN);
         let over = sign_transfer_for_test(KEY, TO, 100, 50_000, 3, TEST_CHAIN);
         // Historical blocks keep the legacy minimum, so they stay valid.
-        check_block(TEST_CHAIN, &block_at(TEST_HEIGHT - 1, vec![legacy.clone(), over.clone()], vec![])).unwrap();
+        check_block(
+            TEST_CHAIN,
+            &block_at(TEST_HEIGHT - 1, vec![legacy.clone(), over.clone()], vec![]),
+        )
+        .unwrap();
         assert!(check_block(TEST_CHAIN, &block_at(TEST_HEIGHT, vec![legacy], vec![])).is_err());
         assert!(check_block(TEST_CHAIN, &block_at(TEST_HEIGHT, vec![over], vec![])).is_err());
         let sealed = block_at(TEST_HEIGHT, vec![fixed], vec![]);
@@ -316,18 +331,37 @@ mod tests {
         check_block(TEST_CHAIN, &sealed).unwrap();
 
         let early = block_at(TEST_HEIGHT - 1, vec![], vec![fee.clone()]);
-        assert!(check_block(TEST_CHAIN, &early).is_err(), "no fee before activation");
-        let twice = block_at(TEST_HEIGHT, vec![], vec![op.clone(), fee.clone(), fee.clone()]);
-        assert!(check_block(TEST_CHAIN, &twice).is_err(), "never charged twice");
+        assert!(
+            check_block(TEST_CHAIN, &early).is_err(),
+            "no fee before activation"
+        );
+        let twice = block_at(
+            TEST_HEIGHT,
+            vec![],
+            vec![op.clone(), fee.clone(), fee.clone()],
+        );
+        assert!(
+            check_block(TEST_CHAIN, &twice).is_err(),
+            "never charged twice"
+        );
         let unpaid = block_at(TEST_HEIGHT, vec![], vec![op]);
-        assert!(check_block(TEST_CHAIN, &unpaid).is_err(), "cannot be bypassed");
+        assert!(
+            check_block(TEST_CHAIN, &unpaid).is_err(),
+            "cannot be bypassed"
+        );
         let (unsigned_op, unsigned) = token_transfer(8, false);
         let unauthorized = block_at(
             TEST_HEIGHT,
             vec![],
-            vec![unsigned_op, event(&unsigned.wallet, "anrc20_transfer", &unsigned)],
+            vec![
+                unsigned_op,
+                event(&unsigned.wallet, "anrc20_transfer", &unsigned),
+            ],
         );
-        assert!(check_block(TEST_CHAIN, &unauthorized).is_err(), "signer must authorize the fee");
+        assert!(
+            check_block(TEST_CHAIN, &unauthorized).is_err(),
+            "signer must authorize the fee"
+        );
         let wrong = block_at(TEST_HEIGHT, vec![], vec![fee.attr("fee_ants", 1_000)]);
         assert!(check_block(TEST_CHAIN, &wrong).is_err(), "fee is fixed");
     }
@@ -335,7 +369,11 @@ mod tests {
     #[test]
     fn stored_blocks_must_count_network_fees_in_total_fees() {
         let (op, auth) = token_transfer(9, true);
-        let mut block = block_at(TEST_HEIGHT, vec![], vec![op, event(&auth.wallet, "anrc20_transfer", &auth)]);
+        let mut block = block_at(
+            TEST_HEIGHT,
+            vec![],
+            vec![op, event(&auth.wallet, "anrc20_transfer", &auth)],
+        );
         block.total_fees_ants = 0;
         assert!(block.validate_structure().is_err());
     }

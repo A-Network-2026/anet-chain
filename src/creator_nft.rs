@@ -201,7 +201,9 @@ pub struct Context<'a> {
 #[derive(Debug, Clone)]
 enum Change {
     Mint(Box<CreatorNft>),
-    Transfer { to: String },
+    Transfer {
+        to: String,
+    },
     List(Listing),
     Cancel,
     Sale {
@@ -1035,7 +1037,10 @@ mod tests {
         let id = token_id_for(A, &hash(0xab));
         assert_eq!(id, "ACN-6C3E44EB491C5F619A2C");
         assert!(is_token_id(&id));
-        assert_eq!(token_id_for(&A.to_lowercase(), &hash(0xab).to_uppercase()), id);
+        assert_eq!(
+            token_id_for(&A.to_lowercase(), &hash(0xab).to_uppercase()),
+            id
+        );
         assert_ne!(token_id_for(B, &hash(0xab)), id);
         assert_ne!(token_id_for(A, &hash(0xac)), id);
         for bad in [
@@ -1054,7 +1059,10 @@ mod tests {
         assert_eq!(token_id, id);
         let token = reg.get(&id).unwrap();
         assert_eq!((token.creator.as_str(), token.owner.as_str()), (A, A));
-        assert_eq!((token.minted_height, token.minted_at_ms), (ACT, T0 + ACT as i64));
+        assert_eq!(
+            (token.minted_height, token.minted_at_ms),
+            (ACT, T0 + ACT as i64)
+        );
     }
 
     #[test]
@@ -1062,9 +1070,15 @@ mod tests {
         let reg = CreatorNftRegistry::default();
         let payload = signed("mint", mint(1, 0));
         let err = reg.prepare("mint", &payload, A, &cx(ACT - 1)).unwrap_err();
-        assert_eq!(err.to_string(), format!("Creator NFTs activate at block {ACT}"));
+        assert_eq!(
+            err.to_string(),
+            format!("Creator NFTs activate at block {ACT}")
+        );
         assert!(!is_active(CHAIN, ACT - 1) && is_active(CHAIN, ACT));
-        assert_eq!(activation_height(activation::CHAIN_ID), CREATOR_NFT_ACTIVATION_HEIGHT);
+        assert_eq!(
+            activation_height(activation::CHAIN_ID),
+            CREATOR_NFT_ACTIVATION_HEIGHT
+        );
 
         // A follower replaying an event in a block below the height rejects it.
         let event = sealed(&reg, KEY_A, 1, "mint", mint(1, 0), ACT);
@@ -1103,22 +1117,35 @@ mod tests {
         };
 
         let none = try_mint(&identities).unwrap_err();
-        assert!(none.to_string().contains("must own a sealed NFT Identity"), "{none}");
+        assert!(
+            none.to_string().contains("must own a sealed NFT Identity"),
+            "{none}"
+        );
         identities.insert(&record, None, None); // queued on the producer, not sealed
-        assert!(try_mint(&identities).unwrap_err().to_string().contains("not sealed yet"));
+        assert!(try_mint(&identities)
+            .unwrap_err()
+            .to_string()
+            .contains("not sealed yet"));
         identities.insert(&record, Some(ACT), Some("same-block"));
-        assert!(try_mint(&identities).is_err(), "sealed in the same block is too late");
+        assert!(
+            try_mint(&identities).is_err(),
+            "sealed in the same block is too late"
+        );
         identities.insert(&record, Some(ACT - 1), Some("earlier-block"));
         let prepared = try_mint(&identities).unwrap();
         assert_eq!(prepared.attributes["creator"], A);
-        assert!(check_identity(&identities, B, ACT).is_err(), "identities are per wallet");
+        assert!(
+            check_identity(&identities, B, ACT).is_err(),
+            "identities are per wallet"
+        );
     }
 
     #[test]
     fn royalty_is_a_whole_number_of_basis_points_from_0_to_1000() {
         for (royalty, expected) in [(json!(0), 0), (json!(1000), 1000), (json!("250"), 250)] {
             let mut reg = CreatorNftRegistry::default();
-            let payload = json!({"content_hash": hash(1), "metadata_hash": hash(2), "royalty_bps": royalty});
+            let payload =
+                json!({"content_hash": hash(1), "metadata_hash": hash(2), "royalty_bps": royalty});
             let prepared = run(&mut reg, "mint", payload, A, ACT).unwrap();
             assert_eq!(reg.get(&prepared.token_id).unwrap().royalty_bps, expected);
             assert_eq!(prepared.attributes["royalty_bps"], expected.to_string());
@@ -1137,7 +1164,8 @@ mod tests {
             json!(true),
             json!(u64::MAX),
         ] {
-            let payload = json!({"content_hash": hash(1), "metadata_hash": hash(2), "royalty_bps": royalty});
+            let payload =
+                json!({"content_hash": hash(1), "metadata_hash": hash(2), "royalty_bps": royalty});
             let err = CreatorNftRegistry::default()
                 .prepare("mint", &signed("mint", payload), A, &cx(ACT))
                 .unwrap_err();
@@ -1154,7 +1182,8 @@ mod tests {
             (hash(1), hash(0xcd).to_uppercase()),
             (hash(1), String::new()),
         ] {
-            let payload = json!({"content_hash": content, "metadata_hash": metadata, "royalty_bps": 0});
+            let payload =
+                json!({"content_hash": content, "metadata_hash": metadata, "royalty_bps": 0});
             assert!(CreatorNftRegistry::default()
                 .prepare("mint", &signed("mint", payload), A, &cx(ACT))
                 .is_err());
@@ -1181,9 +1210,15 @@ mod tests {
         let cancel = json!({"token_id": id});
 
         let err = run(&mut reg, "transfer", transfer(C), B, ACT).unwrap_err();
-        assert_eq!(err.to_string(), format!("only the owner of {id} can transfer it"));
+        assert_eq!(
+            err.to_string(),
+            format!("only the owner of {id} can transfer it")
+        );
         assert!(run(&mut reg, "list", list(json!(10_000)), B, ACT).is_err());
-        assert!(run(&mut reg, "transfer", transfer(A), A, ACT).is_err(), "no self-transfer");
+        assert!(
+            run(&mut reg, "transfer", transfer(A), A, ACT).is_err(),
+            "no self-transfer"
+        );
         assert!(run(&mut reg, "transfer", transfer(&A.to_lowercase()), A, ACT).is_err());
         assert!(run(&mut reg, "transfer", transfer("ANETXYZ"), A, ACT).is_err());
         let missing = json!({"token_id": "ACN-00000000000000000000", "to": B});
@@ -1194,7 +1229,10 @@ mod tests {
 
         run(&mut reg, "list", list(json!(10_000)), A, ACT).unwrap();
         let err = run(&mut reg, "cancel", cancel.clone(), B, ACT).unwrap_err();
-        assert_eq!(err.to_string(), format!("only the owner of {id} can cancel its listing"));
+        assert_eq!(
+            err.to_string(),
+            format!("only the owner of {id} can cancel its listing")
+        );
         let cancelled = run(&mut reg, "cancel", cancel, A, ACT + 1).unwrap();
         assert_eq!(cancelled.attributes["price_ants"], "10000");
         assert!(reg.get(&id).unwrap().listing.is_none());
@@ -1210,25 +1248,64 @@ mod tests {
     fn list_prices_are_bounded_and_a_new_listing_replaces_the_old() {
         let (mut reg, id) = minted(A, 0);
         let list = |price: Value| json!({"token_id": id, "price_ants": price});
-        for price in [json!(9_999), json!(0), json!(MAX_PRICE_ANTS + 1), json!("010000"), json!(-10_000)] {
-            assert!(run(&mut reg, "list", list(price.clone()), A, ACT).is_err(), "{price}");
+        for price in [
+            json!(9_999),
+            json!(0),
+            json!(MAX_PRICE_ANTS + 1),
+            json!("010000"),
+            json!(-10_000),
+        ] {
+            assert!(
+                run(&mut reg, "list", list(price.clone()), A, ACT).is_err(),
+                "{price}"
+            );
         }
         run(&mut reg, "list", list(json!(MIN_PRICE_ANTS)), A, ACT).unwrap();
-        run(&mut reg, "list", list(json!(MAX_PRICE_ANTS.to_string())), A, ACT + 5).unwrap();
+        run(
+            &mut reg,
+            "list",
+            list(json!(MAX_PRICE_ANTS.to_string())),
+            A,
+            ACT + 5,
+        )
+        .unwrap();
         let listing = reg.get(&id).unwrap().listing.clone().unwrap();
-        assert_eq!((listing.price_ants, listing.listed_height), (MAX_PRICE_ANTS, ACT + 5));
+        assert_eq!(
+            (listing.price_ants, listing.listed_height),
+            (MAX_PRICE_ANTS, ACT + 5)
+        );
         assert_eq!(reg.listings(Page::parse(None, None).unwrap()).0, 1);
     }
 
     #[test]
     fn a_transfer_cancels_the_active_listing() {
         let (mut reg, id) = minted(A, 0);
-        run(&mut reg, "list", json!({"token_id": id, "price_ants": 50_000}), A, ACT).unwrap();
-        run(&mut reg, "transfer", json!({"token_id": id, "to": B}), A, ACT + 1).unwrap();
+        run(
+            &mut reg,
+            "list",
+            json!({"token_id": id, "price_ants": 50_000}),
+            A,
+            ACT,
+        )
+        .unwrap();
+        run(
+            &mut reg,
+            "transfer",
+            json!({"token_id": id, "to": B}),
+            A,
+            ACT + 1,
+        )
+        .unwrap();
         assert!(reg.get(&id).unwrap().listing.is_none());
-        assert_eq!(reg.listings(Page::parse(None, None).unwrap()), (0, Vec::new()));
+        assert_eq!(
+            reg.listings(Page::parse(None, None).unwrap()),
+            (0, Vec::new())
+        );
         let buy = json!({"token_id": id, "price_ants": 50_000});
-        assert!(run(&mut reg, "buy", buy, C, ACT + 2).is_err(), "the old listing is gone");
+        assert!(
+            run(&mut reg, "buy", buy, C, ACT + 2).is_err(),
+            "the old listing is gone"
+        );
         let page = Page::parse(None, None).unwrap();
         assert_eq!(reg.owned_by(A, page).0, 0);
         assert_eq!(reg.owned_by(B, page).1[0].token_id, id);
@@ -1241,13 +1318,26 @@ mod tests {
         let buy = |price: Value| json!({"token_id": id, "price_ants": price});
         let err = run(&mut reg, "buy", buy(json!(20_000)), B, ACT).unwrap_err();
         assert_eq!(err.to_string(), format!("{id} is not listed for sale"));
-        run(&mut reg, "list", json!({"token_id": id, "price_ants": 20_000}), A, ACT).unwrap();
+        run(
+            &mut reg,
+            "list",
+            json!({"token_id": id, "price_ants": 20_000}),
+            A,
+            ACT,
+        )
+        .unwrap();
 
         for price in [json!(19_999), json!(20_001), json!("20000.0"), json!(null)] {
-            assert!(run(&mut reg, "buy", buy(price.clone()), B, ACT).is_err(), "{price}");
+            assert!(
+                run(&mut reg, "buy", buy(price.clone()), B, ACT).is_err(),
+                "{price}"
+            );
         }
         let err = run(&mut reg, "buy", buy(json!(20_000)), A, ACT).unwrap_err();
-        assert_eq!(err.to_string(), "the owner cannot buy their own Creator NFT");
+        assert_eq!(
+            err.to_string(),
+            "the owner cannot buy their own Creator NFT"
+        );
         let ineligible = |wallet: &str| check_eligible(wallet, 999, true);
         let cx_ineligible = Context {
             eligible: &ineligible,
@@ -1256,7 +1346,10 @@ mod tests {
         let err = reg
             .prepare("buy", &signed("buy", buy(json!(20_000))), B, &cx_ineligible)
             .unwrap_err();
-        assert!(err.to_string().contains("completed mining sessions"), "{err}");
+        assert!(
+            err.to_string().contains("completed mining sessions"),
+            "{err}"
+        );
 
         let sale = run(&mut reg, "buy", buy(json!("20000")), B, ACT + 1).unwrap();
         assert_eq!(sale.spend_ants, 20_000);
@@ -1264,7 +1357,10 @@ mod tests {
         assert_eq!(token.owner, B);
         assert!(token.listing.is_none());
         assert_eq!((token.last_sale_ants, token.sales_count), (Some(20_000), 1));
-        assert!(run(&mut reg, "buy", buy(json!(20_000)), C, ACT + 2).is_err(), "sold once");
+        assert!(
+            run(&mut reg, "buy", buy(json!(20_000)), C, ACT + 2).is_err(),
+            "sold once"
+        );
     }
 
     #[test]
@@ -1295,7 +1391,10 @@ mod tests {
             vec![payment(B, A, 975_001), payment(B, A, 25_000)]
         );
         assert_eq!(
-            (&primary.attributes["royalty_ants"][..], &primary.attributes["seller_ants"][..]),
+            (
+                &primary.attributes["royalty_ants"][..],
+                &primary.attributes["seller_ants"][..]
+            ),
             ("25000", "975001")
         );
 
@@ -1313,7 +1412,10 @@ mod tests {
         run(&mut reg, "list", list(40_000), C, ACT + 2).unwrap();
         let buyback = run(&mut reg, "buy", buy(40_000), A, ACT + 2).unwrap();
         assert_eq!(buyback.payments, vec![payment(A, C, 39_000)]);
-        assert_eq!((buyback.spend_ants, &buyback.attributes["royalty_ants"][..]), (40_000, "1000"));
+        assert_eq!(
+            (buyback.spend_ants, &buyback.attributes["royalty_ants"][..]),
+            (40_000, "1000")
+        );
         assert_eq!(reg.get(&id).unwrap().sales_count, 3);
         run(&mut reg, "list", list(10_001), A, ACT + 3).unwrap();
         let view = reg.view(&id).unwrap().listing.unwrap();
@@ -1327,24 +1429,56 @@ mod tests {
             .map(|n| run(&mut reg, "mint", mint(n, 0), A, ACT).unwrap().token_id)
             .collect();
         for id in [&ids[0], &ids[2], &ids[1]] {
-            run(&mut reg, "list", json!({"token_id": id, "price_ants": 10_000}), A, ACT).unwrap();
+            run(
+                &mut reg,
+                "list",
+                json!({"token_id": id, "price_ants": 10_000}),
+                A,
+                ACT,
+            )
+            .unwrap();
         }
-        run(&mut reg, "list", json!({"token_id": ids[0], "price_ants": 12_000}), A, ACT + 1).unwrap();
+        run(
+            &mut reg,
+            "list",
+            json!({"token_id": ids[0], "price_ants": 12_000}),
+            A,
+            ACT + 1,
+        )
+        .unwrap();
         let order = |(total, views): (usize, Vec<CreatorNftView>)| {
-            (total, views.into_iter().map(|v| v.token_id).collect::<Vec<_>>())
+            (
+                total,
+                views.into_iter().map(|v| v.token_id).collect::<Vec<_>>(),
+            )
         };
         let all = Page::parse(None, None).unwrap();
-        assert_eq!(order(reg.listings(all)), (3, vec![ids[0].clone(), ids[1].clone(), ids[2].clone()]));
+        assert_eq!(
+            order(reg.listings(all)),
+            (3, vec![ids[0].clone(), ids[1].clone(), ids[2].clone()])
+        );
         let second = Page::parse(Some("1"), Some("1")).unwrap();
         assert_eq!(order(reg.listings(second)), (3, vec![ids[1].clone()]));
-        assert_eq!(order(reg.listings(Page::parse(None, Some("9")).unwrap())), (3, vec![]));
+        assert_eq!(
+            order(reg.listings(Page::parse(None, Some("9")).unwrap())),
+            (3, vec![])
+        );
         let minted_order: Vec<String> = ids.iter().rev().cloned().collect();
         assert_eq!(order(reg.created_by(A, all)), (4, minted_order.clone()));
         assert_eq!(order(reg.owned_by(A, all)), (4, minted_order));
         assert_eq!(reg.owned_by(B, all), (0, Vec::new()));
 
-        assert_eq!(Page::parse(Some("500"), None).unwrap().limit, MAX_PAGE_LIMIT);
-        assert_eq!(Page::parse(Some("0"), Some(" ")).unwrap(), Page { limit: 1, offset: 0 });
+        assert_eq!(
+            Page::parse(Some("500"), None).unwrap().limit,
+            MAX_PAGE_LIMIT
+        );
+        assert_eq!(
+            Page::parse(Some("0"), Some(" ")).unwrap(),
+            Page {
+                limit: 1,
+                offset: 0
+            }
+        );
         assert!(Page::parse(Some("ten"), None).is_err());
         assert!(Page::parse(None, Some("-1")).is_err());
     }
@@ -1366,8 +1500,12 @@ mod tests {
         let mut wrong_route = signed("mint", mint(1, 0));
         wrong_route["route"] = json!("cnft_list");
         assert!(reg.prepare("mint", &wrong_route, A, &cx(ACT)).is_err());
-        assert!(reg.prepare("burn", &signed("mint", mint(1, 0)), A, &cx(ACT)).is_err());
-        assert!(reg.prepare("mint", &json!("not an object"), A, &cx(ACT)).is_err());
+        assert!(reg
+            .prepare("burn", &signed("mint", mint(1, 0)), A, &cx(ACT))
+            .is_err());
+        assert!(reg
+            .prepare("mint", &json!("not an object"), A, &cx(ACT))
+            .is_err());
         assert!(check_request("mint", &mint(1, 0)).is_ok());
         assert!(check_request("buy", &json!({"token_id": "ACN-1", "price_ants": 1})).is_err());
     }
@@ -1401,11 +1539,22 @@ mod tests {
             apply_sealed(follower, event, CHAIN, height, &anyone, &anyone).unwrap()
         };
         let rejected = |follower: &CreatorNftRegistry, event: &ChainEvent, height: u64| {
-            apply_sealed(&mut follower.clone(), event, CHAIN, height, &anyone, &anyone).is_err()
+            apply_sealed(
+                &mut follower.clone(),
+                event,
+                CHAIN,
+                height,
+                &anyone,
+                &anyone,
+            )
+            .is_err()
         };
         let mint_event = sealed(&producer, KEY_A, 1, "mint", mint(7, 500), ACT);
         let op = replay(&mut producer, &mut follower, &mint_event, ACT);
-        assert_eq!((op.wallet.as_str(), op.action, op.nonce), (A, "cnft_mint", 1));
+        assert_eq!(
+            (op.wallet.as_str(), op.action, op.nonce),
+            (A, "cnft_mint", 1)
+        );
         let id = mint_event.attributes["token_id"].clone();
 
         let list = json!({"token_id": id, "price_ants": 30_000});
@@ -1435,12 +1584,35 @@ mod tests {
         let mut retyped = buy_event.clone();
         retyped.event_type = crate::domain::EVENT_TYPE.into();
         assert!(rejected(&follower, &retyped, ACT + 2));
-        assert!(apply_sealed(&mut follower.clone(), &buy_event, "other-chain", ACT + 2, &anyone, &anyone).is_err());
+        assert!(apply_sealed(
+            &mut follower.clone(),
+            &buy_event,
+            "other-chain",
+            ACT + 2,
+            &anyone,
+            &anyone
+        )
+        .is_err());
         let ineligible = |_: &str| -> Result<()> { Err(anyhow!("not eligible")) };
-        assert!(apply_sealed(&mut follower.clone(), &buy_event, CHAIN, ACT + 2, &anyone, &ineligible).is_err());
+        assert!(apply_sealed(
+            &mut follower.clone(),
+            &buy_event,
+            CHAIN,
+            ACT + 2,
+            &anyone,
+            &ineligible
+        )
+        .is_err());
 
         // B signs a transfer of A's token: valid signature, but not the owner.
-        let mut stolen = sealed(&producer, KEY_A, 2, "transfer", json!({"token_id": id, "to": B}), ACT + 2);
+        let mut stolen = sealed(
+            &producer,
+            KEY_A,
+            2,
+            "transfer",
+            json!({"token_id": id, "to": B}),
+            ACT + 2,
+        );
         let auth = sign_action_for_test(
             KEY_B,
             "cnft_transfer",
@@ -1459,6 +1631,9 @@ mod tests {
         replay(&mut producer, &mut follower, &buy_event, ACT + 2);
         assert_eq!(follower, producer);
         assert_eq!(follower.get(&id).unwrap().owner, B);
-        assert!(rejected(&follower, &buy_event, ACT + 3), "a sale cannot be replayed");
+        assert!(
+            rejected(&follower, &buy_event, ACT + 3),
+            "a sale cannot be replayed"
+        );
     }
 }

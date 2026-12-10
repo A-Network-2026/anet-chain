@@ -293,7 +293,9 @@ fn read_secret() -> Result<Zeroizing<String>> {
 fn is_complete_secret(secret: &str) -> bool {
     let text = wallet::trim_secret(secret);
     wallet::is_private_key(text)
-        || wallet::is_bip39(&wallet::standard_phrase(text).unwrap_or_else(|| Zeroizing::new(text.to_owned())))
+        || wallet::is_bip39(
+            &wallet::standard_phrase(text).unwrap_or_else(|| Zeroizing::new(text.to_owned())),
+        )
 }
 
 /// No recovery phrase is one word, and a one-word secret is easy to guess:
@@ -650,9 +652,16 @@ fn save_signed(wallets: &WalletDir, signed: &SignedTransactionRequest) -> Result
     let dir = wallets.path().join("sent");
     fs::create_dir_all(&dir).with_context(|| format!("cannot create {}", dir.display()))?;
     let path = dir.join(format!("{}.json", signed.tx_hash));
-    fs::write(&path, format!("{}\n", serde_json::to_string_pretty(signed)?))
-        .with_context(|| format!("cannot write {}", path.display()))?;
-    eprintln!("Signed transfer {} saved to {}", signed.tx_hash, path.display());
+    fs::write(
+        &path,
+        format!("{}\n", serde_json::to_string_pretty(signed)?),
+    )
+    .with_context(|| format!("cannot write {}", path.display()))?;
+    eprintln!(
+        "Signed transfer {} saved to {}",
+        signed.tx_hash,
+        path.display()
+    );
     Ok(path)
 }
 
@@ -1116,7 +1125,11 @@ impl Node {
         let status = response.status();
         if status.is_client_error() {
             let text = response.text().await.unwrap_or_default();
-            return Ok(Err(format!("{} refused ({status}): {}", self.url, reason(&text))));
+            return Ok(Err(format!(
+                "{} refused ({status}): {}",
+                self.url,
+                reason(&text)
+            )));
         }
         self.read(response).await.map(Ok)
     }
@@ -1125,7 +1138,11 @@ impl Node {
         let status = response.status();
         let text = response.text().await?;
         if !status.is_success() {
-            let verb = if status.is_server_error() { "failed" } else { "refused" };
+            let verb = if status.is_server_error() {
+                "failed"
+            } else {
+                "refused"
+            };
             bail!("{} {verb} ({status}): {}", self.url, reason(&text));
         }
         serde_json::from_str(&text)
@@ -1197,10 +1214,18 @@ mod tests {
     fn a_pasted_phrase_is_read_until_complete_and_one_word_is_refused() {
         let phrase = "legal winner thank year wave sausage worth useful legal winner thank yellow";
         assert!(super::is_complete_secret(phrase));
-        assert!(super::is_complete_secret(" Legal Winner thank year wave sausage worth useful legal winner thank yellow\n"));
+        assert!(super::is_complete_secret(
+            " Legal Winner thank year wave sausage worth useful legal winner thank yellow\n"
+        ));
         assert!(super::is_complete_secret(&"ab".repeat(32)));
-        assert!(!super::is_complete_secret("legal winner thank year wave sausage"), "6 of 12 words");
-        assert!(!super::is_complete_secret("an older custom phrase"), "ends with an empty line");
+        assert!(
+            !super::is_complete_secret("legal winner thank year wave sausage"),
+            "6 of 12 words"
+        );
+        assert!(
+            !super::is_complete_secret("an older custom phrase"),
+            "ends with an empty line"
+        );
 
         assert!(super::refuse_single_word(phrase).is_ok());
         assert!(super::refuse_single_word(&format!("0x{}", "ab".repeat(32))).is_ok());

@@ -271,7 +271,9 @@ fn spot_anet_ants_per_token_unit(anet_reserve_ants: u128, token_reserve_units: u
     if anet_reserve_ants == 0 || token_reserve_units == 0 {
         return 0;
     }
-    anet_reserve_ants.checked_div(token_reserve_units).unwrap_or(0)
+    anet_reserve_ants
+        .checked_div(token_reserve_units)
+        .unwrap_or(0)
 }
 
 fn integer_sqrt(value: u128) -> u128 {

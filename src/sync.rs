@@ -95,9 +95,9 @@ pub(crate) fn verify_block_against_prev(
     previous_epoch_end: Option<DateTime<Utc>>,
     chain_id: &str,
 ) -> Result<BlockVerifyTally> {
-    block.validate_structure().with_context(|| {
-        format!("block {} failed structural validation", block.block_height)
-    })?;
+    block
+        .validate_structure()
+        .with_context(|| format!("block {} failed structural validation", block.block_height))?;
 
     if !block
         .validate_hash()
@@ -130,7 +130,8 @@ pub(crate) fn verify_block_against_prev(
     let mut tally = BlockVerifyTally::default();
     for transaction in &block.transactions {
         if transaction.is_legacy_unsigned() {
-            tally.legacy_unsigned_transactions = tally.legacy_unsigned_transactions.saturating_add(1);
+            tally.legacy_unsigned_transactions =
+                tally.legacy_unsigned_transactions.saturating_add(1);
         } else {
             transaction
                 .validate_signed_for_chain(chain_id)
@@ -170,7 +171,10 @@ pub(crate) fn http_client() -> Result<reqwest::Client> {
 /// GET a JSON document, retrying transient failures (timeouts, connection
 /// resets, 5xx) twice with backoff so one slow response does not abort a
 /// long sync.
-async fn get_json<T: serde::de::DeserializeOwned>(client: &reqwest::Client, url: &str) -> Result<T> {
+async fn get_json<T: serde::de::DeserializeOwned>(
+    client: &reqwest::Client,
+    url: &str,
+) -> Result<T> {
     let mut attempt = 0_u32;
     loop {
         let result = async {
@@ -317,9 +321,7 @@ pub async fn verify_against_peer(
     }
     if final_height != Some(tip_height) {
         return Err(anyhow!(
-            "peer advertised tip height {} but verified history ends at {:?}",
-            tip_height,
-            final_height
+            "peer advertised tip height {tip_height} but verified history ends at {final_height:?}"
         ));
     }
     if blocks_verified != head.block_count {
@@ -418,14 +420,18 @@ mod tests {
         }
         assert_eq!(previous_hash, head.tip_hash);
         assert_eq!(blocks[0].hash, head.genesis_hash);
-        crate::state::validate_block_sequence(&blocks, &head.chain_id).expect("producer startup validation");
+        crate::state::validate_block_sequence(&blocks, &head.chain_id)
+            .expect("producer startup validation");
         println!("verified {} blocks: {:?}", blocks.len(), ledger.report());
     }
 
     const TEST_CHAIN_ID: &str = "anet-private-mainnet-1";
 
     fn test_block(height: u64, previous_hash: &str, epoch_index: i64) -> Block {
-        let base = Utc.timestamp_opt(1_700_000_000, 0).single().expect("base time");
+        let base = Utc
+            .timestamp_opt(1_700_000_000, 0)
+            .single()
+            .expect("base time");
         let epoch_start = base + ChronoDuration::seconds(epoch_index * 10);
         let epoch_end = epoch_start + ChronoDuration::seconds(2);
         Block::new(
