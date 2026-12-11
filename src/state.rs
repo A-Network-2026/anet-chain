@@ -3321,10 +3321,7 @@ impl NodeState {
     }
 
     pub fn has_block_in_epoch(&self, epoch_start: DateTime<Utc>) -> bool {
-        self.blocks
-            .last()
-            .map(|block| block.epoch_start == epoch_start)
-            .unwrap_or(false)
+        epoch_taken(self.blocks.last(), epoch_start)
     }
 
     pub async fn create_block(
@@ -4298,6 +4295,15 @@ fn empty_account_state(address: String) -> AccountState {
     }
 }
 
+/// A window can take a block only if it starts at or after the tip's window
+/// ends, the rule followers and `validate_block_sequence` apply. Matching the
+/// tip's start is not enough: the genesis block's window is off the epoch grid,
+/// and a clock that steps back reopens an earlier window.
+pub(crate) fn epoch_taken(tip: Option<&Block>, epoch_start: DateTime<Utc>) -> bool {
+    tip.map(|block| block.epoch_end > epoch_start)
+        .unwrap_or(false)
+}
+
 pub(crate) fn validate_block_sequence(blocks: &[Block], chain_id: &str) -> Result<()> {
     let mut previous_hash = "GENESIS".to_owned();
     let mut previous_epoch_end = None;
@@ -5118,11 +5124,11 @@ mod tests {
     use super::{
         build_dex_pool_audit, collect_bridge_funded_accounts, collect_processed_bridge_hashes,
         credit_wanet_registry_balance, debit_wanet_registry_balance, detect_session_milestones,
-        dex_pool_escrow_account, ensure_anrc20_creator_eligible, move_token_registry_balance,
-        rebuild_account_nonces, replay_blocks, session_activation_event,
-        sort_transactions_for_block, validate_block_sequence, AccountState, SealedActionNonces,
-        BRIDGE_CREDIT_MEMO_PREFIX, BRIDGE_TREASURY_ADDRESS, SYSTEM_FEE_RESERVE_ADDRESS,
-        WANET_SYMBOL,
+        dex_pool_escrow_account, ensure_anrc20_creator_eligible, epoch_taken,
+        move_token_registry_balance, rebuild_account_nonces, replay_blocks,
+        session_activation_event, sort_transactions_for_block, validate_block_sequence,
+        AccountState, SealedActionNonces, BRIDGE_CREDIT_MEMO_PREFIX, BRIDGE_TREASURY_ADDRESS,
+        SYSTEM_FEE_RESERVE_ADDRESS, WANET_SYMBOL,
     };
     use crate::block::Block;
     use crate::dex::DexPool;
@@ -5933,6 +5939,47 @@ mod tests {
         assert!(block.validate_hash().expect("hash validation"));
         validate_block_sequence(&[block], "anet-test-chain")
             .expect("legacy v4 blocks with empty roots must replay successfully");
+    }
+
+    #[test]
+    fn producer_seals_only_in_a_window_after_the_tip() {
+        let at = |ms: i64| Utc.timestamp_millis_opt(ms).single().expect("timestamp");
+        let block = |height: u64, start: i64, end: i64, previous: String| {
+            Block::new(
+                height,
+                at(start),
+                at(end),
+                previous,
+                Vec::new(),
+                0,
+                Vec::new(),
+                None,
+                Vec::new(),
+                HashMap::new(),
+                HashMap::new(),
+                HashMap::new(),
+                Vec::new(),
+                Vec::new(),
+                String::new(),
+                String::new(),
+            )
+            .expect("block builds")
+        };
+        // A new chain's genesis window, [genesis, genesis + 1 s), is off the
+        // 2-second grid: the grid window that holds it overlaps it (S15).
+        let genesis = block(0, 1_700, 2_700, "GENESIS".to_owned());
+        assert!(epoch_taken(Some(&genesis), at(0)));
+        assert!(epoch_taken(Some(&genesis), at(2_000)));
+        assert!(!epoch_taken(Some(&genesis), at(4_000)));
+        assert!(!epoch_taken(None, at(0)));
+
+        let sealed = block(1, 4_000, 6_000, genesis.hash.clone());
+        assert!(epoch_taken(Some(&sealed), at(4_000)));
+        // The clock stepped back: an earlier window would overlap the tip.
+        assert!(epoch_taken(Some(&sealed), at(2_000)));
+        assert!(!epoch_taken(Some(&sealed), at(6_000)));
+        validate_block_sequence(&[genesis, sealed], "anet-test-chain")
+            .expect("the first window the producer may use follows the genesis block");
     }
 
     #[test]

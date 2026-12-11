@@ -162,12 +162,9 @@ export ANET_CHAIN_ID="$CHAIN" PGSSLMODE=disable ANET_EPOCH_SECONDS=2 ANET_WEB2_S
   ANET_GENESIS_PATH="$WORK/producer/genesis.json" ANET_CHAIN_PATH="$WORK/producer/chain.json" \
   ANET_TEST_AMENDMENT_HEIGHT=0 ANET_SEED_NODES="$PRODUCER" ANET_BOOTSTRAP_VALIDATORS="$S1,$S2"
 
-# Old rules: the producer seeds the seats, then P activates. The genesis block
-# (one second long) is created first: the seats are seeded as soon as the
-# producer starts, and a block sealed before the genesis block's epoch ends
-# would overlap it.
-"$NODE" --bootstrap >>"$WORK/producer.log" 2>&1 || { echo "could not create the genesis block"; exit 2; }
-sleep 3
+# Old rules: the producer seeds the seats as soon as it starts, then P
+# activates. The seats' block must wait for an epoch that starts after the
+# one-second genesis block (S15), or followers reject it.
 start_producer || { echo "producer did not start"; exit 2; }
 start_f1
 $PSQL -d anet_devnet -c "INSERT INTO users (wallet_address, ants_balance, total_sessions, successful_sessions) VALUES ('$P', 1000 * $R, 1000, 1000);
