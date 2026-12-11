@@ -5,9 +5,9 @@
 #   PG_BIN=/path/to/postgresql/bin scripts/devnet/security-suite.sh [history-peer]
 #
 # 1. build, unit tests, rustfmt, clippy (warnings fail), cargo audit (when installed);
-# 2. every devnet test, in two waves that use different ports: multinode, AIP-2,
+# 2. every devnet test, in three waves that use different ports: multinode, AIP-2,
 #    command-line wallet, slow database; then Genesis Unlock boundary, the exchange
-#    simulator in both modes and AIP-3;
+#    simulator in both modes and AIP-3; then multinode and AIP-2 under AIP-4;
 # 3. a replay of the whole mainnet history from history-peer (default: the public
 #    explorer; your own follower, e.g. http://127.0.0.1:9090, is faster) through the
 #    follower checks and the producer's startup validation.
@@ -53,7 +53,11 @@ devnet slow-db slow-db-test.sh & wait
 echo "Devnet tests, wave 2"
 devnet unlock-boundary unlock-boundary-test.sh & devnet exchange-sim exchange-sim-test.sh &
 DEVNET_PG_PORT=55437 devnet exchange-sim-aip2 exchange-sim-test.sh aip2 & devnet aip3 aip3-test.sh & wait
-for name in multinode aip2 cli-wallet slow-db unlock-boundary exchange-sim exchange-sim-aip2 aip3; do collect "$name"; done
+echo "Devnet tests, wave 3"
+ANET_TEST_AIP4_HEIGHT=0 devnet multinode-aip4 multinode-test.sh & DEVNET_AIP4=1 devnet aip2-aip4 aip2-test.sh & wait
+for name in multinode aip2 cli-wallet slow-db unlock-boundary exchange-sim exchange-sim-aip2 aip3 multinode-aip4 aip2-aip4; do
+  collect "$name"
+done
 
 echo "Mainnet history from $PEER"
 download() {

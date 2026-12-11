@@ -36,9 +36,9 @@ server binaries (`initdb`, `pg_ctl`, `postgres`) on `PATH` or in `$PG_BIN`.
 
 | Script | Covers |
 |---|---|
-| `multinode-test.sh` | A producer and three followers, signed native and ANRC-20 operations, outages, failover, hostile peers |
+| `multinode-test.sh` | A producer and three followers, signed native and ANRC-20 operations, outages, failover, hostile peers; with `ANET_TEST_AIP4_HEIGHT=0`, under AIP-4 from genesis |
 | `unlock-boundary-test.sh` | Genesis Unlock at exactly 1,000 sessions, database outage, producer restart |
-| `aip2-test.sh` | AIP-2 across its activation height, including its soft-fork behaviour |
+| `aip2-test.sh` | AIP-2 across its activation height, including its soft-fork behaviour; with `DEVNET_AIP4=1`, AIP-4 from that height too |
 | `aip3-test.sh` | AIP-3 across its activation height: seats filling in and retiring, a producer restart without the Web2 database, a rogue fee recipient, soft-fork behaviour |
 | `exchange-sim-test.sh` | The exchange integration kit, end to end |
 | `slow-db-test.sh` | A slow production database |

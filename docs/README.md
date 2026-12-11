@@ -31,7 +31,7 @@ vulnerabilities privately), [CONTRIBUTING.md](../CONTRIBUTING.md),
 - [AIP.md](AIP.md) — ANET Improvement Proposals: how anyone proposes a change to Layer 1
 - [aips/aip-1.md](aips/aip-1.md) — AIP-1: PI/ANET peer-to-peer market (draft)
 - [aips/aip-2.md](aips/aip-2.md) — AIP-2: vesting follows the coins, unlocked ANET moves freely (approved; activation height 48,000, [activation proposal](aips/aip-2-activation.md))
-- [aips/aip-3.md](aips/aip-3.md) — AIP-3: followers derive the fee-recipient validator set (draft)
+- [aips/aip-3.md](aips/aip-3.md) — AIP-3: followers derive the fee-recipient validator set (owner answers recorded; implemented, inactive)
 - [aips/aip-4.md](aips/aip-4.md) — AIP-4: followers attribute every balance change (draft; implemented, inactive)
 - [AMENDMENT_v4.9_NETWORK_FEE_AND_NFT_IDENTITY.md](AMENDMENT_v4.9_NETWORK_FEE_AND_NFT_IDENTITY.md) — fixed 25,000 ANTS network fee and native NFT Identity records (0.4.0)
 - [AMENDMENT_v5.2_VALUE_RANGE.md](AMENDMENT_v5.2_VALUE_RANGE.md) — value range: amount plus fee at most 21,000,000 ANET in every transaction (0.5.1)
