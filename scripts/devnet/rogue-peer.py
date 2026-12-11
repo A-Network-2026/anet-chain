@@ -6,8 +6,12 @@ serves a corrupted version of it on the follower sync endpoints.
   mint    credit 1,000 ANET to a wallet with no activation receipt, then
           recompute state_root and every later hash, producing a fully
           self-consistent chain that only ledger verification can reject
+  pay     pay the fees of the most recent block that has fees to a wallet of
+          its choice (no sessions) instead of the block's miners, moving their
+          shares in the post-states, then re-hash: a self-consistent chain that
+          only the AIP-3 validator set rule (docs/aips/aip-3.md) rejects
 
-Usage: rogue-peer.py <honest-node-url> <port> <tamper|mint>
+Usage: rogue-peer.py <honest-node-url> <port> <tamper|mint|pay> [wallet]
 """
 import hashlib
 import json
@@ -15,6 +19,9 @@ import sys
 import urllib.request
 from http.server import BaseHTTPRequestHandler, HTTPServer
 from urllib.parse import parse_qs, urlparse
+
+RESERVE = "__tpow_fee_reserve__"
+ROGUE_WALLET = "ANET0BAD0BAD0BAD0BAD0BAD0BAD0BAD0BAD0BAD"  # the pay mode's default: no sessions
 
 
 def canon(value):
@@ -46,6 +53,25 @@ def fetch(url):
         return json.load(response)
 
 
+def pay(blocks, wallet):
+    """Gives the fees of the most recent block with fees to `wallet` instead
+    of its miners and the fee reserve, as `distribute_fees` would have paid a
+    block listing only `wallet`; returns the block's position."""
+    assert not any(wallet in b["account_state_changes"] or wallet in b["miners"] for b in blocks), "use a new wallet"
+    target = max(i for i, b in enumerate(blocks) if b["total_fees_ants"] > 0)
+    block = blocks[target]
+    fees, changes = block["total_fees_ants"], block["account_state_changes"]
+    paid = {miner: block["fee_per_miner"] for miner in block["miners"]}
+    paid[RESERVE] = fees - block["fee_per_miner"] * len(block["miners"])
+    for address, ants in paid.items():
+        if ants:
+            changes[address]["ants_balance"] -= ants
+    changes[wallet] = {"address": wallet, "ants_balance": fees, "activated_ants": 0, "total_activated_ants": 0,
+                       "sessions": 0, "asset_balances": {}}
+    block["miners"], block["fee_per_miner"] = [wallet], fees
+    return target
+
+
 def main():
     honest, port, mode = sys.argv[1].rstrip("/"), int(sys.argv[2]), sys.argv[3]
     head = fetch(f"{honest}/sync/head")
@@ -54,11 +80,14 @@ def main():
         start = len(blocks)
         blocks += fetch(f"{honest}/blocks?from={start}&to={min(start + 255, head['block_count'] - 1)}&position=true")
 
-    # Corrupt the most recent block that already carries account changes.
-    target = max(i for i, b in enumerate(blocks) if b["account_state_changes"])
-    account = next(iter(blocks[target]["account_state_changes"].values()))
-    account["ants_balance"] += 100_000_000_000
-    if mode == "mint":
+    if mode == "pay":
+        target = pay(blocks, sys.argv[4] if len(sys.argv) > 4 else ROGUE_WALLET)
+    else:
+        # Corrupt the most recent block that already carries account changes.
+        target = max(i for i, b in enumerate(blocks) if b["account_state_changes"])
+        account = next(iter(blocks[target]["account_state_changes"].values()))
+        account["ants_balance"] += 100_000_000_000
+    if mode in ("mint", "pay"):
         for i in range(target, len(blocks)):
             if i > target:
                 blocks[i]["previous_hash"] = blocks[i - 1]["hash"]

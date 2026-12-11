@@ -401,10 +401,20 @@ mod tests {
     /// every historical block valid. `ANET_VERIFY_DIR` holds `head.json` (from
     /// `/sync/head`) and `page-*.json` pages (`/blocks?from=&to=&position=true`):
     /// `ANET_VERIFY_DIR=dir cargo test --release -- --ignored verify_downloaded_history`
+    /// `ANET_REHEARSE_AIP3_HEIGHT=<height>` rehearses AIP-3 from that height
+    /// (`docs/aips/aip-3.md` §6); test builds only, so no node reads it.
     #[test]
     #[ignore]
     fn verify_downloaded_history() {
         let dir = std::env::var("ANET_VERIFY_DIR").expect("set ANET_VERIFY_DIR");
+        if let Ok(height) = std::env::var("ANET_REHEARSE_AIP3_HEIGHT") {
+            crate::validator_set::rehearse_from(
+                height
+                    .trim()
+                    .parse()
+                    .expect("ANET_REHEARSE_AIP3_HEIGHT is a block height"),
+            );
+        }
         let (head, blocks) =
             super::read_history(std::path::Path::new(&dir)).expect("downloaded history");
 
@@ -422,6 +432,8 @@ mod tests {
         assert_eq!(blocks[0].hash, head.genesis_hash);
         crate::state::validate_block_sequence(&blocks, &head.chain_id)
             .expect("producer startup validation");
+        crate::validator_set::Ledger::replay(&head.chain_id, &blocks)
+            .expect("producer startup replay (AIP-3)");
         println!("verified {} blocks: {:?}", blocks.len(), ledger.report());
     }
 

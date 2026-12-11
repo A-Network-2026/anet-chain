@@ -9,6 +9,9 @@
 //!   operation can create ANET;
 //! * activation credits go only to eligible wallets and never exceed the
 //!   schedule's maximum per-session reward;
+//! * from the AIP-3 height, a block's fee recipients (`miners`) are the
+//!   validator set derived from the session counts sealed in earlier blocks,
+//!   and no block lowers a sealed count (`validator_set`);
 //! * ANRC-20 tokens keep their identity, conserve supply, change supply only
 //!   through create/mint events, and, from the first block that seals a signed
 //!   authorization, every token operation must carry a valid, non-replayed
@@ -43,7 +46,7 @@ use crate::{
     state::{self, AccountState, SYSTEM_FEE_RESERVE_ADDRESS, WANET_SYMBOL},
     token::Anrc20Token,
     transaction::{verify_signed_action_authorization, SignedActionAuthorization},
-    vesting,
+    validator_set, vesting,
 };
 
 /// Last block of a chain's legacy era. Up to and including this block, native
@@ -95,6 +98,8 @@ pub struct LedgerReport {
     pub creator_nft_activation_height: u64,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub aip2_height: Option<u64>,
+    /// AIP-3 (`validator_set`); null while no height is set.
+    pub aip3_height: Option<u64>,
 }
 
 pub struct LedgerVerifier {
@@ -112,6 +117,7 @@ pub struct LedgerVerifier {
     /// Last transfer nonce sealed for each sender.
     transfer_nonces: HashMap<String, u64>,
     vesting: vesting::Ledger,
+    validators: validator_set::Ledger,
     report: LedgerReport,
 }
 
@@ -128,6 +134,7 @@ impl LedgerVerifier {
             .iter()
             .find(|checkpoint| checkpoint.chain_id == chain_id);
         let vesting = vesting::Ledger::new(chain_id);
+        let validators = validator_set::Ledger::new(chain_id);
         Self {
             chain_id: chain_id.to_owned(),
             checkpoint,
@@ -146,9 +153,11 @@ impl LedgerVerifier {
                 amendment_height: crate::fee::amendment_height(chain_id),
                 creator_nft_activation_height: creator_nft::activation_height(chain_id),
                 aip2_height: vesting.activation_height(),
+                aip3_height: validators.activation_height(),
                 ..LedgerReport::default()
             },
             vesting,
+            validators,
         }
     }
 
@@ -167,6 +176,7 @@ impl LedgerVerifier {
             settled: self.settled.clone(),
             transfer_nonces: self.transfer_nonces.clone(),
             vesting: self.vesting.clone(),
+            validators: self.validators.clone(),
             report: self.report.clone(),
         }
     }
@@ -280,6 +290,9 @@ impl LedgerVerifier {
             .with_context(|| {
                 format!("block at position {position} breaks the AIP-2 vesting rules")
             })?;
+        self.validators.finish_block(block).with_context(|| {
+            format!("block at position {position} breaks the AIP-3 validator set rules")
+        })?;
         self.check_tokens(position, block)?;
         self.pools = block.dex_pools.clone();
         self.tokens = block.token_registry.clone();

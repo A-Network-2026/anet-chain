@@ -29,7 +29,7 @@ use crate::{
         canonical_json_string, verify_tpow_proof_crypto, SignedActionAuthorization,
         TPoWProofSubmission, Transaction,
     },
-    vesting,
+    validator_set, vesting,
 };
 
 pub const SYSTEM_FEE_RESERVE_ADDRESS: &str = "__tpow_fee_reserve__";
@@ -474,6 +474,9 @@ pub struct NodeState {
     /// `vesting` prepared for the next block, with the pending credits,
     /// clawbacks and wallet migrations applied: what admission checks against.
     vesting_pending: vesting::Ledger,
+    /// AIP-3: the session counts sealed in the stored blocks and the
+    /// validator set they give (`validator_set::Ledger`).
+    validator_set: validator_set::Ledger,
 }
 
 /// One sealed or pending operation on a `.ant` name.
@@ -575,16 +578,18 @@ impl NodeState {
         validate_block_sequence(&blocks, &genesis.chain_id)?;
         let mut vesting = vesting::Ledger::new(&genesis.chain_id);
         replay_blocks(&mut accounts, &blocks, &mut vesting)?;
+        let next_height = blocks
+            .last()
+            .map_or(0, |block| block.block_height.saturating_add(1));
         let mut vesting_pending = vesting.clone();
-        vesting_pending.prepare(
-            blocks
-                .last()
-                .map_or(0, |block| block.block_height.saturating_add(1)),
-            &accounts,
-        );
+        vesting_pending.prepare(next_height, &accounts);
+        let validator_set = validator_set::Ledger::replay(&genesis.chain_id, &blocks)?;
         // Replay can restore newer session snapshots, so validator selection
         // must run after replay rather than against the genesis-only accounts.
-        let eligible_miners = compute_validators_from_accounts(&accounts);
+        // Once AIP-3 governs the next block, the set comes from the sealed
+        // counts alone, as followers derive it.
+        let eligible_miners = validator_set
+            .validators_for(next_height, || compute_validators_from_accounts(&accounts));
         let persisted_accounts = accounts.clone();
         let account_nonces = rebuild_account_nonces(&blocks)?;
         let dex_pools = rebuild_dex_pools_from_blocks(&blocks);
@@ -680,6 +685,7 @@ impl NodeState {
             fee_in_flight: None,
             vesting,
             vesting_pending,
+            validator_set,
         })
     }
 
@@ -719,8 +725,19 @@ impl NodeState {
                 });
         }
         // On-chain truth wins. The `validators` argument is informational.
-        self.eligible_miners =
-            compute_active_validator_set(&self.accounts, &self.bootstrap_validators);
+        self.refresh_eligible_miners();
+    }
+
+    /// Re-derives `eligible_miners`, the validator set of the next block: from
+    /// the AIP-3 height, the set derived from the sealed session counts and
+    /// the chain's bootstrap seats, which followers require as its `miners`;
+    /// before it, today's rule over the pending accounts.
+    fn refresh_eligible_miners(&mut self) {
+        self.eligible_miners = self
+            .validator_set
+            .validators_for(self.next_block_height(), || {
+                compute_active_validator_set(&self.accounts, &self.bootstrap_validators)
+            });
     }
 
     /// Apply a *verified* signed session-oracle snapshot.
@@ -771,8 +788,7 @@ impl NodeState {
             }
         }
         if updated > 0 {
-            self.eligible_miners =
-                compute_active_validator_set(&self.accounts, &self.bootstrap_validators);
+            self.refresh_eligible_miners();
             self.pending_events.append(&mut session_events);
             self.pending_block_event = Some("Oracle: Session Snapshot".to_owned());
             self.pending_state_commit = true;
@@ -930,8 +946,7 @@ impl NodeState {
             }
         }
         if seeded > 0 {
-            self.eligible_miners =
-                compute_active_validator_set(&self.accounts, &self.bootstrap_validators);
+            self.refresh_eligible_miners();
             self.pending_block_event = Some("Consensus: Bootstrap Validators".to_owned());
             self.pending_state_commit = true;
         }
@@ -1304,8 +1319,7 @@ impl NodeState {
         // `MIN_SESSIONS_FOR_ANET` becomes a validator on the next block, and
         // any account that fell below (e.g. via clawback above) drops out.
         // Bootstrap seats auto-sunset once enough organic validators exist.
-        self.eligible_miners =
-            compute_active_validator_set(&self.accounts, &self.bootstrap_validators);
+        self.refresh_eligible_miners();
 
         if removed_ants > 0 {
             tracing::info!(
@@ -2181,7 +2195,10 @@ impl NodeState {
         next_accounts.insert(secp_norm.clone(), secp_acct);
 
         self.accounts = next_accounts;
-        if self.vesting_pending.is_active() {
+        // Sealed when AIP-2 or AIP-3 governs the next block: the installments
+        // move with the balance, and the legacy count may fall to 0 (AIP-3 R2).
+        if self.vesting_pending.is_active() || self.validator_set.governs(self.next_block_height())
+        {
             let event = ChainEvent::new(vesting::WALLET_MIGRATION_EVENT)
                 .attr("legacy", &legacy_norm)
                 .attr("secp", &secp_norm);
@@ -3292,7 +3309,11 @@ impl NodeState {
                 "database chain tip does not match in-memory chain tip"
             ));
         }
-        let miners = self.eligible_miners.clone();
+        // AIP-3: from its height the miners are derived from the sealed
+        // session counts, as followers derive them, never from the cache.
+        let miners = self
+            .validator_set
+            .validators_for(block_height, || self.eligible_miners.clone());
         let mut transactions = self.mempool.clone();
         sort_transactions_for_block(&mut transactions);
         let dropped = retain_applicable_transactions(&self.accounts, &mut transactions);
@@ -3383,6 +3404,9 @@ impl NodeState {
         vesting
             .finish_block(&block, &next_accounts)
             .context("refusing to seal a block that breaks the AIP-2 vesting rules")?;
+        self.validator_set
+            .check_block(&block)
+            .context("refusing to seal a block that breaks the AIP-3 validator set rules")?;
         block.hash = block.compute_hash()?;
 
         if !block.validate_hash()? {
@@ -3400,6 +3424,10 @@ impl NodeState {
         self.vesting_pending
             .prepare(block_height.saturating_add(1), &self.persisted_accounts);
         self.vesting = vesting;
+        self.validator_set.apply_block(&block);
+        if self.validator_set.governs(block_height.saturating_add(1)) {
+            self.eligible_miners = self.validator_set.validators();
+        }
         for transaction in &block.transactions {
             if transaction.nonce > 0 {
                 self.account_nonces

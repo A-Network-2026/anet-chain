@@ -22,6 +22,7 @@ mod support;
 mod sync;
 mod token;
 mod transaction;
+mod validator_set;
 mod vesting;
 mod wallet;
 mod wallet_cli;
@@ -277,13 +278,15 @@ async fn main() -> Result<()> {
         // deterministic on-chain validator-selection rule would return an
         // empty set and block production would halt. To mirror Bitcoin's
         // earliest era — where Satoshi mined the first ~14k blocks largely
-        // alone, with no governance vote to enable him — we admit a small,
-        // operator-controlled set of addresses into the on-chain accounts
-        // map at exactly MIN_SESSIONS_FOR_ANET sessions. They then qualify
-        // under the same rule everyone else does. The seats sunset
-        // automatically: as soon as 21 organic validators reach the quorum
-        // threshold, bootstrap seats fall out of the top-N and stop signing.
-        let bootstrap_validators = parse_bootstrap_validators();
+        // alone, with no governance vote to enable him — we admit a small
+        // set of bootstrap seats into the on-chain accounts map at exactly
+        // MIN_SESSIONS_FOR_ANET sessions. They then qualify under the same
+        // rule everyone else does. The seats sunset automatically: as soon
+        // as 21 organic validators reach the quorum threshold, bootstrap
+        // seats fall out of the top-N and stop signing. The seats are
+        // compiled for a published chain (AIP-3 §2.1); a devnet reads
+        // ANET_BOOTSTRAP_VALIDATORS.
+        let bootstrap_validators = validator_set::bootstrap_seats(&node_state.chain_id);
         if !bootstrap_validators.is_empty() {
             let seeded = node_state.seed_bootstrap_validators(&bootstrap_validators);
             tracing::info!(
@@ -320,6 +323,7 @@ async fn main() -> Result<()> {
             if let Some(sync_interval_seconds) = sync_interval_seconds()? {
                 let sync_state = shared_state.clone();
                 let session_commit_interval = session_commit_interval_seconds();
+                let bootstrap = bootstrap_validators;
                 tokio::spawn(async move {
                     let mut interval = time::interval(Duration::from_secs(sync_interval_seconds));
                     interval.tick().await;
@@ -329,7 +333,6 @@ async fn main() -> Result<()> {
                     let mut nft_claim_cursor: i64 = 0;
                     loop {
                         interval.tick().await;
-                        let bootstrap = parse_bootstrap_validators();
                         match load_postgres_sync_data().await {
                             Ok((activated_accounts, validators)) => {
                                 let mut state = sync_state.write().await;
@@ -569,20 +572,6 @@ pub(crate) fn consensus_enabled() -> bool {
                 || normalized == "off")
         })
         .unwrap_or(true)
-}
-
-/// Parse the comma-separated `ANET_BOOTSTRAP_VALIDATORS` env var into a list of
-/// normalized wallet addresses. Empty / unset → empty Vec.
-fn parse_bootstrap_validators() -> Vec<String> {
-    std::env::var("ANET_BOOTSTRAP_VALIDATORS")
-        .ok()
-        .map(|raw| {
-            raw.split(|c: char| c == ',' || c.is_whitespace())
-                .map(|part| part.trim().to_uppercase())
-                .filter(|part| !part.is_empty())
-                .collect::<Vec<_>>()
-        })
-        .unwrap_or_default()
 }
 
 fn init_tracing() {
