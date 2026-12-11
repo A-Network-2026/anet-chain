@@ -1,4 +1,5 @@
 mod activation;
+mod attribution;
 mod authority;
 mod bitcoin;
 mod block;

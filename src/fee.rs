@@ -189,7 +189,11 @@ pub fn check_block(chain_id: &str, block: &Block) -> Result<()> {
     Ok(())
 }
 
-fn sealed_authorization(event: &ChainEvent) -> Result<Option<(String, SignedActionAuthorization)>> {
+/// The route and signed authorization an ANRC-20, `.ant` or Creator NFT
+/// operation seals.
+pub(crate) fn sealed_authorization(
+    event: &ChainEvent,
+) -> Result<Option<(String, SignedActionAuthorization)>> {
     let route = match event.event_type.as_str() {
         "TokenTransferred" => match event.attributes.get("op").map(String::as_str) {
             Some(op @ ("create" | "mint" | "transfer")) => format!("anrc20_{op}"),

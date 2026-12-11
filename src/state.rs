@@ -11,7 +11,7 @@ use tokio::sync::RwLock;
 
 use crate::{
     activation::{GenesisConfig, ANTS_PER_ANET},
-    bitcoin,
+    attribution, bitcoin,
     block::Block,
     creator_nft::{self, CreatorNftRegistry, CreatorNftView},
     db,
@@ -1728,6 +1728,23 @@ impl NodeState {
         fee::is_active(&self.chain_id, self.next_block_height())
     }
 
+    /// AIP-4 governs the next block: every balance change is the effect of
+    /// one of its records.
+    fn aip4_active(&self) -> bool {
+        attribution::Rule::new(&self.chain_id).is_active(self.next_block_height())
+    }
+
+    /// A DEX record with what it moves (and a new pool's fee), once AIP-4
+    /// applies.
+    fn with_amounts(&self, mut event: ChainEvent, amounts: &[(&str, u64)]) -> ChainEvent {
+        if self.aip4_active() {
+            for (key, value) in amounts {
+                event = event.attr(key, value);
+            }
+        }
+        event
+    }
+
     /// Run a signed action that pays the fixed network fee. The fee is debited
     /// from the signer before `op` runs and restored if `op` fails, so rejected
     /// actions pay nothing; on success it is sealed as a `NetworkFee` event and
@@ -2121,8 +2138,14 @@ impl NodeState {
     /// `/wallet/migrate-legacy/reveal`, that the same private key controls
     /// both addresses. After migration the legacy address is left at zero
     /// and effectively retired; future deposits to it (e.g. delayed mining
-    /// rewards) can be claimed by running migrate-legacy again.
+    /// rewards) can be claimed by running migrate-legacy again. Retired from
+    /// the AIP-4 height: followers cannot check the reveal, so they refuse it.
     pub fn migrate_legacy_to_secp(&mut self, legacy: &str, secp: &str) -> Result<(u64, u64, u64)> {
+        if self.aip4_active() {
+            return Err(anyhow!(
+                "legacy wallet migration is retired from the AIP-4 activation height"
+            ));
+        }
         let legacy_norm = legacy.trim().to_uppercase();
         let secp_norm = secp.trim().to_uppercase();
         if legacy_norm == secp_norm {
@@ -2282,10 +2305,17 @@ impl NodeState {
         self.dex_pools.insert(pair_id.clone(), pool);
         self.pending_block_event = Some("DEX: Create Pool".to_string());
         self.emit_event(
-            ChainEvent::new("PoolCreated")
-                .attr("pair_id", &pair_id)
-                .attr("provider", &provider)
-                .attr("token_symbol", &symbol),
+            self.with_amounts(
+                ChainEvent::new("PoolCreated")
+                    .attr("pair_id", &pair_id)
+                    .attr("provider", &provider)
+                    .attr("token_symbol", &symbol),
+                &[
+                    ("anet_amount_ants", anet_amount_ants),
+                    ("token_amount_units", token_amount_units),
+                    ("fee_bps", fee_bps.into()),
+                ],
+            ),
         );
         self.pending_state_commit = true;
 
@@ -2316,6 +2346,13 @@ impl NodeState {
             .get(WANET_SYMBOL)
             .copied()
             .unwrap_or(0);
+        if self.aip4_active() {
+            self.emit_event(
+                ChainEvent::new(attribution::WRAP_EVENT)
+                    .attr("wallet", &wallet)
+                    .attr("amount_ants", amount_ants),
+            );
+        }
         self.accounts.insert(wallet, account);
         self.pending_block_event = Some("DEX: Wrap ANET -> WANET".to_string());
         self.pending_state_commit = true;
@@ -2334,6 +2371,13 @@ impl NodeState {
         debit_wanet_registry_balance(&mut self.token_registry, &wallet, amount_units)?;
         credit_anet(&mut account, amount_units)?;
         let anet_balance = account.ants_balance;
+        if self.aip4_active() {
+            self.emit_event(
+                ChainEvent::new(attribution::UNWRAP_EVENT)
+                    .attr("wallet", &wallet)
+                    .attr("amount_ants", amount_units),
+            );
+        }
         self.accounts.insert(wallet, account);
         self.pending_block_event = Some("DEX: Unwrap WANET -> ANET".to_string());
         self.pending_state_commit = true;
@@ -2426,10 +2470,16 @@ impl NodeState {
 
         self.pending_block_event = Some("DEX: Add Liquidity".to_string());
         self.emit_event(
-            ChainEvent::new("LiquidityAdded")
-                .attr("pair_id", &pair_id)
-                .attr("provider", &provider)
-                .attr("lp_minted", minted_lp.to_string()),
+            self.with_amounts(
+                ChainEvent::new("LiquidityAdded")
+                    .attr("pair_id", &pair_id)
+                    .attr("provider", &provider)
+                    .attr("lp_minted", minted_lp.to_string()),
+                &[
+                    ("anet_amount_ants", anet_amount_ants),
+                    ("token_amount_units", token_amount_units),
+                ],
+            ),
         );
         self.pending_state_commit = true;
 
@@ -3390,9 +3440,17 @@ impl NodeState {
 
         let mut next_accounts = self.accounts.clone();
         apply_block(&mut next_accounts, &block)?;
+        let replayed = if self.aip4_active() {
+            attribution::replayed_accounts(&block)
+        } else {
+            Default::default()
+        };
         block.account_state_changes = next_accounts
             .iter()
-            .filter(|(address, account)| self.persisted_accounts.get(*address) != Some(*account))
+            .filter(|(address, account)| {
+                self.persisted_accounts.get(*address) != Some(*account)
+                    || replayed.contains(*address)
+            })
             .map(|(address, account)| (address.clone(), account.clone()))
             .collect();
         block.state_root = bitcoin_merkle_root_for_serializable(&block.account_state_changes)?;
@@ -3407,6 +3465,19 @@ impl NodeState {
         self.validator_set
             .check_block(&block)
             .context("refusing to seal a block that breaks the AIP-3 validator set rules")?;
+        let none = (HashMap::new(), HashMap::new());
+        let (pools, tokens) = self.blocks.last().map_or((&none.0, &none.1), |last| {
+            (&last.dex_pools, &last.token_registry)
+        });
+        attribution::Rule::new(&self.chain_id)
+            .check(
+                &block,
+                &self.persisted_accounts,
+                pools,
+                tokens,
+                &next_accounts,
+            )
+            .context("refusing to seal a block that breaks the AIP-4 attribution rule")?;
         block.hash = block.compute_hash()?;
 
         if !block.validate_hash()? {
@@ -4700,7 +4771,7 @@ fn debit_asset(account: &mut AccountState, symbol: &str, amount: u64) -> Result<
     Ok(())
 }
 
-fn dex_pool_escrow_account(pair_id: &str) -> String {
+pub(crate) fn dex_pool_escrow_account(pair_id: &str) -> String {
     format!("__dex_pool_{}__", pair_id.to_ascii_uppercase())
 }
 

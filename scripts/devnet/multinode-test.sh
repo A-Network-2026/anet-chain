@@ -5,7 +5,8 @@
 #
 # Requirements: cargo, node >= 22.18, python3, psql, and PostgreSQL server
 # binaries (initdb, pg_ctl, postgres) on PATH or in $PG_BIN.
-# Usage: scripts/devnet/multinode-test.sh
+# Usage: scripts/devnet/multinode-test.sh (ANET_TEST_AIP4_HEIGHT=0 runs it with
+# AIP-4 active, docs/aips/aip-4.md)
 set -u
 
 ROOT="$(cd "$(dirname "$0")/../.." && pwd)"
@@ -248,7 +249,7 @@ sleep 3
 "$NODE" --follow-peer http://127.0.0.1:18091 --expect-chain-id "$CHAIN" --follower-store "$WORK/f4" --follow-once >"$WORK/f4.log" 2>&1
 grep -q "failed hash validation" "$WORK/f4.log" && pass "tampered block rejected" || fail "tampered block accepted"
 "$NODE" --follow-peer http://127.0.0.1:18092 --expect-chain-id "$CHAIN" --follower-store "$WORK/f5" --follow-once >"$WORK/f5.log" 2>&1
-grep -q "outside sealed mining activation" "$WORK/f5.log" && pass "self-consistent chain that mints ANET rejected" || fail "rogue mint accepted"
+grep -qE "outside sealed mining activation|breaks the AIP-4 attribution rule" "$WORK/f5.log" && pass "self-consistent chain that mints ANET rejected" || fail "rogue mint accepted"
 start f6 --follow-peer http://127.0.0.1:18092,$F2 --expect-chain-id "$CHAIN" --follower-store "$WORK/f6" --rpc-bind 127.0.0.1:18086
 converged http://127.0.0.1:18086 && pass "node with one hostile and one honest peer follows the honest chain" || fail "mixed-peer node diverged"
 

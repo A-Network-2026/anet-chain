@@ -24,7 +24,9 @@
 //!   listing, price, royalty and buyer-eligibility rules, and pays its fee;
 //! * from the AIP-2 height, locked (vesting) coins move only by transfer to a
 //!   wallet with 1,000 sessions, and every other debit except the network fee
-//!   uses only unlocked coins (`vesting`).
+//!   uses only unlocked coins (`vesting`);
+//! * from the AIP-4 height, every balance change is the effect of one of the
+//!   block's own records (`attribution`).
 //!
 //! Native ANET is the conserved quantity "account balances + DEX pool ANET
 //! reserves + WANET supply": wrapping moves ANET into WANET 1:1.
@@ -37,6 +39,7 @@ use serde_json::Value;
 
 use crate::{
     activation::{LAUNCH_REWARD_ANTS, MAX_SUPPLY_ANTS, MIN_SESSIONS_FOR_ANET},
+    attribution,
     block::Block,
     creator_nft::{self, CreatorNftRegistry},
     dex::DexPool,
@@ -100,6 +103,8 @@ pub struct LedgerReport {
     pub aip2_height: Option<u64>,
     /// AIP-3 (`validator_set`); null while no height is set.
     pub aip3_height: Option<u64>,
+    /// `null` while AIP-4 has no activation height on this chain.
+    pub aip4_height: Option<u64>,
 }
 
 pub struct LedgerVerifier {
@@ -118,6 +123,7 @@ pub struct LedgerVerifier {
     transfer_nonces: HashMap<String, u64>,
     vesting: vesting::Ledger,
     validators: validator_set::Ledger,
+    aip4: attribution::Rule,
     report: LedgerReport,
 }
 
@@ -135,6 +141,7 @@ impl LedgerVerifier {
             .find(|checkpoint| checkpoint.chain_id == chain_id);
         let vesting = vesting::Ledger::new(chain_id);
         let validators = validator_set::Ledger::new(chain_id);
+        let aip4 = attribution::Rule::new(chain_id);
         Self {
             chain_id: chain_id.to_owned(),
             checkpoint,
@@ -154,15 +161,26 @@ impl LedgerVerifier {
                 creator_nft_activation_height: creator_nft::activation_height(chain_id),
                 aip2_height: vesting.activation_height(),
                 aip3_height: validators.activation_height(),
+                aip4_height: aip4.activation_height(),
                 ..LedgerReport::default()
             },
             vesting,
             validators,
+            aip4,
         }
     }
 
+    /// The same verifier with AIP-4 active from `height`, for tests and
+    /// rehearsals on recorded history.
     #[cfg(test)]
-    fn clone_for_test(&self) -> Self {
+    pub fn with_aip4_height(mut self, height: Option<u64>) -> Self {
+        self.aip4 = attribution::Rule::new(&self.chain_id).active_from(height);
+        self.report.aip4_height = height;
+        self
+    }
+
+    #[cfg(test)]
+    pub(crate) fn clone_for_test(&self) -> Self {
         Self {
             chain_id: self.chain_id.clone(),
             checkpoint: self.checkpoint,
@@ -177,6 +195,7 @@ impl LedgerVerifier {
             transfer_nonces: self.transfer_nonces.clone(),
             vesting: self.vesting.clone(),
             validators: self.validators.clone(),
+            aip4: self.aip4,
             report: self.report.clone(),
         }
     }
@@ -282,9 +301,20 @@ impl LedgerVerifier {
             .checked_add(crate::fee::sealed_total(&block.events)?)
             .ok_or_else(|| anyhow!("network fee total overflowed"))?;
 
+        let breaks_aip4 =
+            || format!("block at position {position} breaks the AIP-4 attribution rule");
+        let attributed = self
+            .aip4
+            .expect(block, &self.accounts, &self.pools, &self.tokens)
+            .with_context(breaks_aip4)?;
         self.vesting.prepare(block.block_height, &self.accounts);
         state::replay_block_incremental(&mut self.accounts, block)
             .with_context(|| format!("block at position {position} failed ledger replay"))?;
+        if let Some(attributed) = attributed {
+            attributed
+                .verify(&self.accounts)
+                .with_context(breaks_aip4)?;
+        }
         self.vesting
             .finish_block(block, &self.accounts)
             .with_context(|| {

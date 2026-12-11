@@ -8,6 +8,12 @@
 # wallet: a follower with AIP-2 rejects that block, and a follower on the old
 # rules accepts it (AIP-2 is a soft fork).
 #
+# DEVNET_AIP4=1 also activates AIP-4 (docs/aips/aip-4.md) at the AIP-2 height
+# (ANET_TEST_AIP4_HEIGHT): the producer checks every block before sealing it,
+# the remaining DEX and export records are sealed too, and a peer serving a
+# copy of the chain with 1 ANTS moved between two accounts is rejected by an
+# AIP-4 follower and accepted by a follower without it (a soft fork).
+#
 # Requirements: cargo, node >= 22.18, python3, psql, and PostgreSQL server
 # binaries (initdb, pg_ctl, postgres) on PATH or in $PG_BIN.
 # Usage: scripts/devnet/aip2-test.sh (DEVNET_KEEP=1 keeps the logs in target/devnet-aip2)
@@ -110,6 +116,7 @@ converged && pass "the follower verified the activation of A and C under the old
 # Both nodes restart with the AIP-2 height two blocks ahead; the chain crosses it live.
 tip="$(curl -sf "$PRODUCER/sync/head" | json "d['tip_height']")"
 export ANET_TEST_AIP2_HEIGHT=$((tip + 2))
+[ "${DEVNET_AIP4:-0}" = 1 ] && export ANET_TEST_AIP4_HEIGHT=$ANET_TEST_AIP2_HEIGHT
 kill "$PID_producer" "$PID_f1"; sleep 2
 start_producer || { echo "producer did not restart"; exit 2; }
 start_follower
@@ -130,6 +137,29 @@ report="$(curl -sf "$F1/node/status" | json "(d['ledger'].get('aip2_height'), d[
 [ "$report" = "($ANET_TEST_AIP2_HEIGHT, True, 0)" ] \
   && pass "the follower enforces AIP-2 from height $ANET_TEST_AIP2_HEIGHT and all native ANET is sealed activation" \
   || fail "follower ledger report $report"
+
+if [ "${DEVNET_AIP4:-0}" = 1 ]; then
+  ops "$PRODUCER" aip4
+  converged && pass "the follower attributed every DEX, wrap, unwrap and export record (AIP-4)" || fail "follower did not converge after the AIP-4 operations"
+  ops "$PRODUCER" compare "after the AIP-4 operations"
+  aip4="$(curl -sf "$F1/node/status" | json "d['ledger']['aip4_height']")"
+  [ "$aip4" = "$ANET_TEST_AIP4_HEIGHT" ] && pass "the follower reports aip4_height $aip4" || fail "follower aip4_height $aip4"
+  python3 "$ROOT/scripts/devnet/rogue-peer.py" "$F1" 18383 shift >"$WORK/rogue-shift.log" 2>&1 &
+  PIDS="$PIDS $!"
+  sleep 3
+  shift_tip="$(curl -sf http://127.0.0.1:18383/sync/head | json "d['tip_hash']")"
+  if "$NODE" --follow-peer http://127.0.0.1:18383 --expect-chain-id "$CHAIN" --follower-store "$WORK/f4" --follow-once >"$WORK/f4.log" 2>&1; then
+    fail "an AIP-4 follower accepted 1 ANTS moved without an operation"
+  elif grep -q "breaks the AIP-4 attribution rule" "$WORK/f4.log"; then
+    pass "an AIP-4 follower rejects a block that moves 1 ANTS without an operation"
+  else
+    fail "the AIP-4 follower failed for another reason: $(tail -2 "$WORK/f4.log")"
+  fi
+  (unset ANET_TEST_AIP2_HEIGHT ANET_TEST_AIP4_HEIGHT; "$NODE" --follow-peer http://127.0.0.1:18383 --expect-chain-id "$CHAIN" --follower-store "$WORK/f5" --follow-once) >"$WORK/f5.log" 2>&1 \
+    && grep -q "$shift_tip" "$WORK/f5.log" \
+    && pass "a follower without AIP-4 accepts it: AIP-4 only adds checks (soft fork)" \
+    || fail "the follower without AIP-4 did not follow the shifted chain: $(tail -2 "$WORK/f5.log")"
+fi
 
 # A rogue producer on a copy of the chain ignores AIP-2 and, with the old
 # session gate disabled, seals A's locked coins to the fresh wallet.

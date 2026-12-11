@@ -10,8 +10,11 @@ serves a corrupted version of it on the follower sync endpoints.
           its choice (no sessions) instead of the block's miners, moving their
           shares in the post-states, then re-hash: a self-consistent chain that
           only the AIP-3 validator set rule (docs/aips/aip-3.md) rejects
+  shift   move 1 ANTS between two accounts of a block, re-hashed the same
+          way: supply is conserved and only AIP-4 attribution
+          (docs/aips/aip-4.md) rejects it
 
-Usage: rogue-peer.py <honest-node-url> <port> <tamper|mint|pay> [wallet]
+Usage: rogue-peer.py <honest-node-url> <port> <tamper|mint|pay|shift> [wallet]
 """
 import hashlib
 import json
@@ -82,12 +85,18 @@ def main():
 
     if mode == "pay":
         target = pay(blocks, sys.argv[4] if len(sys.argv) > 4 else ROGUE_WALLET)
+    elif mode == "shift":
+        # The most recent block that lists two accounts, one of them funded.
+        target = max(i for i, b in enumerate(blocks) if len(b["account_state_changes"]) >= 2)
+        accounts = sorted(blocks[target]["account_state_changes"].values(), key=lambda a: -a["ants_balance"])
+        accounts[0]["ants_balance"] -= 1
+        accounts[1]["ants_balance"] += 1
     else:
         # Corrupt the most recent block that already carries account changes.
         target = max(i for i, b in enumerate(blocks) if b["account_state_changes"])
         account = next(iter(blocks[target]["account_state_changes"].values()))
         account["ants_balance"] += 100_000_000_000
-    if mode in ("mint", "pay"):
+    if mode in ("mint", "pay", "shift"):
         for i in range(target, len(blocks)):
             if i > target:
                 blocks[i]["previous_hash"] = blocks[i - 1]["hash"]

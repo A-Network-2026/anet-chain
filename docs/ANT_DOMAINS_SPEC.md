@@ -111,7 +111,7 @@ For every block, a follower checks, in block order:
 
 Followers check eligibility rules 1 and 2. Rule 3 (bootstrap seats) uses an operator list that is not on chain; followers do not check it.
 
-Followers trust the block's `account_state_changes` for per-account balances, as they do for DEX operations. They verify that each payment was authorized by the payer's signature for the exact amount, that escrow is fully backed, and that supply is conserved. They do not attribute every account balance change to an operation.
+Followers trust the block's `account_state_changes` for per-account balances, as they do for DEX operations. They verify that each payment was authorized by the payer's signature for the exact amount, that escrow is fully backed, and that supply is conserved. They do not attribute every account balance change to an operation; AIP-4 (`docs/aips/aip-4.md`, a draft, implemented and inactive) proposes that they do.
 
 ## 9. Activation and compatibility
 

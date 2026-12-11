@@ -2,7 +2,7 @@
 // devnet producer with the TypeScript SDK. The node runs with a vesting month
 // of seconds (ANET_TEST_VESTING_MONTH_MS) and an AIP-2 height
 // (ANET_TEST_AIP2_HEIGHT); state.json keeps the fresh wallets between phases.
-// Usage: node scripts/devnet/aip2-ops.ts <producer> <follower> <chain-id> <state.json> <activate|pre|post|compare|rogue> [label]
+// Usage: node scripts/devnet/aip2-ops.ts <producer> <follower> <chain-id> <state.json> <activate|pre|post|aip4|compare|rogue> [label]
 import { existsSync, readFileSync, writeFileSync } from "node:fs";
 import {
   AnetClient,
@@ -183,6 +183,37 @@ if (phase === "post") {
   for (let i = 0; i < 20 && (await view(producer, C)).total_activated_ants !== 1_204 * R; i += 1) await sleep(1_500);
   await sealed();
   check("a later credit adds installments on the miner's schedule", (await locked(C)) === (3 * 1_204 * R) / 4, await view(producer, C));
+}
+
+if (phase === "aip4") {
+  // AIP-4 mode (docs/aips/aip-4.md): the DEX and export records the other
+  // phases do not seal, each attributed by the follower from its record.
+  type Pool = { anet_reserve_ants: string; token_reserve_units: string; lp_positions: Record<string, string> };
+  type Assets = { asset_balances?: Record<string, number> };
+  const pool = () => producer.get<Pool>("/dex/pools/WANET");
+  const wanet = async (address: string) => (await producer.get<Assets>(`/accounts/${address}`)).asset_balances?.WANET ?? 0;
+  const before = await pool();
+  const anet = ANET / 100;
+  const units = Number((BigInt(anet) * BigInt(before.token_reserve_units)) / BigInt(before.anet_reserve_ants));
+  const added = await refusal(() =>
+    action(KEY_C, "dex_add_liquidity", "/dex/pools/add-liquidity", { provider: C, token_symbol: "WANET", anet_amount_ants: anet, token_amount_units: units }));
+  check("liquidity can be added", added === "", added);
+  await sealed();
+  const lp = BigInt((await pool()).lp_positions[C] ?? "0") / 2n;
+  const removed = await refusal(() =>
+    action(KEY_C, "dex_remove_liquidity", "/dex/pools/remove-liquidity", { provider: C, token_symbol: "WANET", lp_units: lp.toString() }));
+  check("liquidity can be removed", removed === "", removed);
+  const half = Math.floor((await wanet(D)) / 2);
+  const back = await refusal(() =>
+    action(KEY_D, "dex_swap", "/dex/swap/execute", { trader: D, token_symbol: "WANET", amount_in: half, anet_to_token: false, min_amount_out: null, deadline_block: null }));
+  check("WANET can be swapped into ANET", back === "", back);
+  await sealed();
+  const rest = await wanet(D);
+  const unwrapped = await refusal(() => action(KEY_D, "dex_unwrap", "/dex/unwrap", { wallet: D, amount_units: rest }));
+  check("WANET can be unwrapped", rest > 0 && unwrapped === "", { rest, unwrapped });
+  const exported = await refusal(() => burn(KEY_C, ANET / 100));
+  check("unlocked coins can be bridged out", exported === "", exported);
+  await sealed();
 }
 
 if (phase === "compare") {

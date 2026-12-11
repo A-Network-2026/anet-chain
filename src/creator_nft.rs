@@ -761,6 +761,44 @@ pub fn sealed_event(prepared: &Prepared, auth: &SignedActionAuthorization) -> Re
     })
 }
 
+/// The ANET a sealed `CreatorNft` event moves, in order, read from the
+/// attributes that [`apply_sealed`] requires to be exactly the rule
+/// engine's: a purchase pays the seller its proceeds and the creator its
+/// royalty, which a creator buying back its own work keeps.
+pub fn sealed_payments(event: &ChainEvent) -> Result<Vec<Payment>> {
+    let attr = |key: &str| {
+        event
+            .attributes
+            .get(key)
+            .map(String::as_str)
+            .ok_or_else(|| anyhow!("Creator NFT event has no {key}"))
+    };
+    let ants = |key: &str| -> Result<u64> {
+        attr(key)?
+            .parse()
+            .map_err(|_| anyhow!("Creator NFT event has no valid {key}"))
+    };
+    let mut payments = Vec::new();
+    if attr("op")? != "buy" {
+        return Ok(payments);
+    }
+    let buyer = attr("to")?;
+    let payment = |to: &str, amount_ants: u64| Payment {
+        from: buyer.to_owned(),
+        to: to.to_owned(),
+        amount_ants,
+    };
+    let (seller_ants, royalty_ants) = (ants("seller_ants")?, ants("royalty_ants")?);
+    if seller_ants > 0 {
+        payments.push(payment(attr("from")?, seller_ants));
+    }
+    let creator = attr("creator")?;
+    if royalty_ants > 0 && creator != buyer {
+        payments.push(payment(creator, royalty_ants));
+    }
+    Ok(payments)
+}
+
 /// A sealed operation that verified, for nonce bookkeeping.
 pub struct SealedOp {
     pub wallet: String,
@@ -1380,6 +1418,12 @@ mod tests {
             to: to.into(),
             amount_ants,
         };
+        // What a follower reads back from the sealed attributes (AIP-4).
+        let read_back = |prepared: &Prepared| {
+            let mut event = ChainEvent::new(EVENT_TYPE);
+            event.attributes = prepared.attributes.clone();
+            sealed_payments(&event).unwrap()
+        };
         // Primary sale: the creator is the seller and receives the whole price.
         let (mut reg, id) = minted(A, 250);
         let list = |price: u64| json!({"token_id": id, "price_ants": price});
@@ -1390,6 +1434,7 @@ mod tests {
             primary.payments,
             vec![payment(B, A, 975_001), payment(B, A, 25_000)]
         );
+        assert_eq!(read_back(&primary), primary.payments);
         assert_eq!(
             (
                 &primary.attributes["royalty_ants"][..],
@@ -1405,6 +1450,7 @@ mod tests {
             resale.payments,
             vec![payment(C, B, 1_950_000), payment(C, A, 50_000)]
         );
+        assert_eq!(read_back(&resale), resale.payments);
         assert_eq!(resale.attributes["from"], B);
         assert_eq!(resale.attributes["creator"], A);
 
@@ -1412,6 +1458,7 @@ mod tests {
         run(&mut reg, "list", list(40_000), C, ACT + 2).unwrap();
         let buyback = run(&mut reg, "buy", buy(40_000), A, ACT + 2).unwrap();
         assert_eq!(buyback.payments, vec![payment(A, C, 39_000)]);
+        assert_eq!(read_back(&buyback), buyback.payments);
         assert_eq!(
             (buyback.spend_ants, &buyback.attributes["royalty_ants"][..]),
             (40_000, "1000")

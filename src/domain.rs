@@ -706,6 +706,52 @@ pub fn sealed_event(prepared: &Prepared, auth: &SignedActionAuthorization) -> Re
     })
 }
 
+/// The ANET a sealed `AntDomain` event moves, in order, read from the
+/// attributes that [`apply_sealed`] requires to be exactly the rule
+/// engine's: the payments [`DomainRegistry::prepare`] made for it.
+pub fn sealed_payments(event: &ChainEvent) -> Result<Vec<Payment>> {
+    let attr = |key: &str| {
+        event
+            .attributes
+            .get(key)
+            .map(String::as_str)
+            .ok_or_else(|| anyhow!(".ant event has no {key}"))
+    };
+    let ants = |key: &str| -> Result<u64> {
+        attr(key)?
+            .parse()
+            .map_err(|_| anyhow!(".ant event has no valid {key}"))
+    };
+    let payment = |from: &str, to: &str, amount_ants: u64| Payment {
+        from: from.to_owned(),
+        to: to.to_owned(),
+        amount_ants,
+    };
+    let mut payments = Vec::new();
+    match attr("op")? {
+        "buy" => payments.push(payment(attr("to")?, attr("from")?, ants("price_ants")?)),
+        "bid" => {
+            let refund = ants("refund_ants")?;
+            if refund > 0 {
+                payments.push(payment(ESCROW_ADDRESS, attr("refund_to")?, refund));
+            }
+            payments.push(payment(
+                attr("actor")?,
+                ESCROW_ADDRESS,
+                ants("amount_ants")?,
+            ));
+        }
+        "settle" => {
+            let price = ants("price_ants")?;
+            if price > 0 {
+                payments.push(payment(ESCROW_ADDRESS, attr("from")?, price));
+            }
+        }
+        _ => {}
+    }
+    Ok(payments)
+}
+
 /// A sealed operation that verified, for nonce bookkeeping.
 pub struct SealedOp {
     pub wallet: String,
@@ -851,6 +897,13 @@ mod tests {
         let prepared = reg.prepare(op, &payload, signer, at, &anyone)?;
         reg.commit(prepared.clone());
         Ok(prepared)
+    }
+
+    /// The payments a follower reads back from the sealed attributes (AIP-4).
+    fn read_back(prepared: &Prepared) -> Vec<Payment> {
+        let mut event = ChainEvent::new(EVENT_TYPE);
+        event.attributes = prepared.attributes.clone();
+        sealed_payments(&event).unwrap()
     }
 
     fn registered(name: &str, owner: &str) -> DomainRegistry {
@@ -1041,6 +1094,7 @@ mod tests {
                 amount_ants: 500
             }]
         );
+        assert_eq!(read_back(&sale), sale.payments);
         assert_eq!(reg.get("shop.ant").unwrap().owner, B);
         assert_eq!(reg.get("shop.ant").unwrap().resolver, B);
         assert!(reg.market(None, T0).is_empty());
@@ -1077,6 +1131,7 @@ mod tests {
                 amount_ants: 10_000
             }]
         );
+        assert_eq!(read_back(&first), first.payments);
         assert!(
             run(&mut reg, "bid", bid(10_000), C, T0 + 2).is_err(),
             "bids must increase"
@@ -1097,6 +1152,7 @@ mod tests {
                 },
             ]
         );
+        assert_eq!(read_back(&second), second.payments);
         assert_eq!(reg.escrow_total(), 12_000);
         assert!(run(
             &mut reg,
@@ -1126,6 +1182,7 @@ mod tests {
                 amount_ants: 12_000
             }]
         );
+        assert_eq!(read_back(&done), done.payments);
         assert_eq!(reg.get("bid.ant").unwrap().owner, C);
         assert_eq!(reg.escrow_total(), 0);
     }
@@ -1144,6 +1201,7 @@ mod tests {
         let settle = json!({"name": "quiet.ant", "listing_id": 1});
         let closed = run(&mut reg, "settle", settle, A, T0 + 2 * HOUR_MS).unwrap();
         assert!(closed.payments.is_empty());
+        assert!(read_back(&closed).is_empty());
         assert_eq!(closed.attributes["to"], "");
         assert_eq!(reg.get("quiet.ant").unwrap().owner, A);
         assert!(reg.market(None, T0).is_empty());
