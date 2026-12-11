@@ -3,10 +3,10 @@
 | Field | Value |
 |---|---|
 | Kind | Consensus (who receives network fees); soft fork for followers |
-| Status | Draft (not approved; no activation height) |
+| Status | Owner answers to §8 recorded on 2026-12-11. Implemented in ANET Core behind an activation height (§9); inactive: no height is set |
 | Addresses | Finding H4 of `docs/SECURITY_MODEL.md` (§6, §7) |
-| Activation | A block height set at approval by the implementing release; never before AIP-2 has been active and stable (§4) |
-| Changes to supply, issuance, the fee or vesting | None. Who is paid stays today's published rule (§2.2), read from sealed blocks, unless the owner decides otherwise (§8) |
+| Activation | A block height set at approval by the implementing release; never before AIP-2 has been active and stable (§4). Not set: mainnet's height needs a separate owner approval, at least 14 days of blocks past 48,000 |
+| Changes to supply, issuance, the fee or vesting | None. Who is paid stays today's published rule (§2.2), read from sealed blocks (§8, answers 1 and 2) |
 
 ## 1. Motivation
 
@@ -227,18 +227,69 @@ miners without sealed counts.
   only through a release and an AIP.
 - **Keep the producer's choice and only monitor it.** Leaves H4 open.
 
-## 8. Open questions for the owner
+## 8. Questions for the owner, and answers
+
+The owner answered on 2026-12-11; the implementation (§9) follows the answers.
 
 1. **Bootstrap seats.** Keep today's rule (proposed: the two founder seats share fees until 21
    organic validators exist), or retire them at *H*, so fees go only to organic validators, and to
    the fee reserve while there are none?
+   *Answer: keep today's rule.* The two compiled mainnet seats share fees until 21 organic
+   validators exist.
 2. **Ranking above 2,100.** Keep sessions descending (published today), or rank by seniority (the
    block in which a wallet's sealed count first reached 1,000)? Seniority stops false high counts from
    pushing real validators out. It matters only above 2,100 validators.
+   *Answer: keep sessions descending*, then address ascending.
 3. **Permanent seats.** With R2 no block can lower a count, so a wallet banned after reaching 1,000
    sessions keeps its seat, as today (no code lowers a count). Acceptable, or should a later AIP add
    an explicit, sealed removal?
+   *Answer: acceptable.* This AIP removes no seat.
 4. **Timing.** Should *H* come before the 21st organic validator (projected between 1 and 15 January
    2027, `docs/aips/aip-2-activation.md` §1), so that followers enforce the retirement of the seats?
+   *Answer: no activation height now.* Per §4, *H* comes at least 14 days after AIP-2 (height
+   48,000) is active and stable, so the implementing release sets none and AIP-3 stays inactive on
+   mainnet, as AIP-2 was in 0.6.9. Devnets set it with `ANET_TEST_AIP3_HEIGHT`; `/node/status`
+   reports `ledger.aip3_height`, `null` while no height is set.
 5. **Balance attribution.** Should a separate AIP make followers attribute every balance change to an
    operation (§5)? Without it, AIP-3 fixes who must be paid, not who is credited.
+   *Answer: yes, as a separate AIP* (AIP-4, finding H5), not part of AIP-3.
+
+## 9. Implementation status
+
+Implemented in ANET Core (committed, unreleased; version unchanged at 0.7.2) behind an activation
+height. No height is set, so AIP-3 is inactive on `anet-private-mainnet-1`: every block, response and
+page is unchanged, except the new `aip3_height` (`null`) in a follower's `/node/status`. A devnet
+enables it with `ANET_TEST_AIP3_HEIGHT`, which mainnet ignores. Code: `src/validator_set.rs` (the
+set, R1, R2, the compiled seats and the activation height), with narrow hooks in `src/ledger.rs`
+(followers, `--restore-from`), `src/state.rs` (producer) and `src/main.rs` (seat list).
+
+- **Seats.** *B* is compiled per chain (`BOOTSTRAP_SEATS`); mainnet's is the two seats of §1.4. A
+  chain with a compiled list, an AIP-3 height or a published amendment ignores
+  `ANET_BOOTSTRAP_VALIDATORS` from this release on, before *H* too: the producer reads its seats from
+  the release. On mainnet this changes nothing: the compiled list is the producer's current setting
+  (`/validators` labels both seats bootstrap) and the list every block since 1,862 carries. On a
+  devnet every node reads `ANET_BOOTSTRAP_VALIDATORS`, followers included, and they must agree.
+- **From *H*.** The first block at or above *H* turns the rules on for every later block, whatever
+  height it is labeled with (heights are labels; mainnet's early history has out-of-order ones), as
+  AIP-2 does. R2 lets an entry fall only to exactly 0, and only for a wallet named `legacy` by a
+  `WalletMigration` event of the same block; that event is sealed whenever AIP-2 or AIP-3 governs
+  the next block (before, only with AIP-2). It is unsigned, like the migration itself, so the
+  producer is trusted for it (the route is disabled in production).
+- **Producer.** From *H*, `create_block` takes `miners` from the sealed counts (never from the cache)
+  and checks R1 and R2 before signing; startup replays every stored block through the same checks;
+  `eligible_miners` (`/validators`, `/network/discovery`, heartbeat and TPoW admission) is the set of
+  the next block. Below *H* nothing changes.
+- **Tests.** Unit tests in `src/validator_set.rs`: R1 from *H* and not below (extra, missing and
+  reordered miners), the block of §1.2, ties, the 2,100 cap, seats filling in and retiring, a seat
+  below 1,000, the empty set and the reserve, R2 and the migration exception, the producer's list
+  after a restart without the Web2 database and after a migration, the pre-seal check and the startup
+  replay, random sealed histories on the producer and on followers, mainnet's compiled seats and
+  unset height. `scripts/devnet/aip3-test.sh` runs the devnet of §6 (`rogue-peer.py pay` serves the
+  rogue chain) and passes 11/11, also with the 0.7.1 release binary as the old-rules follower;
+  `multinode-test.sh` passes 97/97 and `aip2-test.sh` 35/35.
+- **Full-history replay** of the public archive (46,943 blocks, tip height 46,935): every block
+  passes with AIP-3 inactive. Rehearsals with a test-only height (`ANET_REHEARSE_AIP3_HEIGHT`, read
+  only by the replay test): with *H* = 1,862 every later block passes; with *H* = 85 the replay
+  stops at height 85 (position 87), whose miners are the two seats before any count was sealed.
+
+Not done: no activation height (answer 4), and no `ProtocolUpdate` record yet (§4).

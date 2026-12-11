@@ -3,7 +3,8 @@
 What protects ANET balances today, who is trusted for what, and what an exchange or node operator
 should rely on. Status: release 0.7.1. Release 0.7.0 added the follower hardening H1 and H2 (deployed
 10 December 2026); 0.7.1 retires the unsigned system transactions of H3 and publishes the AIP-2
-activation height (48,000). Rules that are implemented but not yet active on mainnet are marked.
+activation height (48,000). AIP-3 (H4) is implemented but not released, and inactive: no activation
+height is set. Rules that are implemented but not yet active on mainnet are marked.
 
 ## 1. Who does what
 
@@ -83,7 +84,7 @@ them. A dishonest or compromised producer could misuse them within those caps.
 | Mining activation credits (`SessionActivation`) | 1,000 sessions claimed, credit ≤ sessions × reward, supply cap, one schedule | the session counts from the Web2 database (a session Merkle root is published at `/sessions/root`) |
 | Activation clawbacks | the coins leave supply | that the wallet really lost eligibility |
 | NFT Identity records | one per wallet, owner-signed claim | that the off-chain payment happened |
-| Fee recipients (`miners`) | amounts and split | that the list is the real validator set (proposal H4) |
+| Fee recipients (`miners`) | amounts and split; from the AIP-3 height (inactive, not set), that the list is exactly the set derived from the session counts sealed in earlier blocks and the compiled bootstrap seats | until that height, that the list is the real validator set (H4); after it, only the session counts (first row) |
 | Per-account balances (`account_state_changes`) | every signed payment is authorized for its exact amount, no signed transfer overdraws, escrow is backed, supply is conserved | that every other balance change comes from an operation (proposal H5) |
 | Migration sweeps (`migration_sweep`, unsigned, admin-gated) | balance and supply | that the legacy and new wallets belong to the same person. Retired in 0.7.1 (H3): refused from height 48,000 |
 | Pi settlement markers (`pi_settlement`, 1 ANTS + fee, unsigned) | balance and supply | that a Pi payment happened. Retired in 0.7.1 (H3): refused from height 48,000 |
@@ -99,7 +100,7 @@ its only unsigned transfers are before the issuance checkpoint (block position 4
 | H1 | Followers require sequential transfer nonces (the producer's own rule) | in 0.7.0 (deployed 10 Dec 2026); every mainnet block passes |
 | H2 | Followers reject bridge credits after the issuance checkpoint (one-way bridge) | in 0.7.0 (deployed 10 Dec 2026); no mainnet block affected |
 | H3 | Migration sweeps and Pi settlement markers: retire them | in 0.7.1: the producer no longer creates them (both routes answer 410); followers refuse them from height 48,000. History: 4 sweeps (heights 4,768 to 4,770), no Pi settlement |
-| H4 | Followers derive the validator set from on-chain session counts and check `miners` against it | proposal, owner decision (draft: [docs/aips/aip-3.md](aips/aip-3.md)) |
+| H4 | Followers derive the validator set from on-chain session counts and check `miners` against it | implemented, not released ([AIP-3](aips/aip-3.md)); inactive: no activation height, which comes at least 14 days after AIP-2 (height 48,000) is stable. Every mainnet block passes; a rehearsal from height 1,862 passes |
 | H5 | Followers attribute every balance change in `account_state_changes` to an operation (transfer, fee share, activation, DEX, escrow) and reject any other | proposal (see `docs/aips/aip-3.md` §8, question 5) |
 | T1 | AIP-2 blocks dated more than 2 hours ahead of a follower's clock wait until the clock catches up | implemented, inactive with AIP-2 |
 
