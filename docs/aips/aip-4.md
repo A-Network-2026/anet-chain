@@ -1,0 +1,307 @@
+# AIP-4: Followers attribute every balance change
+
+| Field | Value |
+|---|---|
+| Kind | Consensus (what followers accept); soft fork for followers |
+| Status | Draft (not approved; no activation height) |
+| Addresses | Finding H5 of `docs/SECURITY_MODEL.md` (§6, §7); `docs/aips/aip-3.md` §5 (last row) and §8 question 5; `docs/ANT_DOMAINS_SPEC.md` §8 |
+| Activation | A block height set at approval by the implementing release; only after AIP-2 (height 48,000) and AIP-3 are active and stable (§4) |
+| Changes to supply, issuance, fees or vesting | None. From the activation height two DEX records also seal their amounts, wraps and unwraps get a record, and wallet migrations and unsigned ANRC-20 records are refused (§2) |
+| Implementation | `src/attribution.rs`, inactive: no chain publishes a height (devnets: `ANET_TEST_AIP4_HEIGHT`) |
+
+## 1. Motivation
+
+### 1.1 What followers check today
+
+Every block carries the full post-state of each account it changes (`account_state_changes`,
+`NodeState::create_block`). A follower applies the block's transfers and fee split, then overwrites
+each listed account with its post-state (`replay_block_incremental`, `src/state.rs`). It then checks
+that signed transfers, ANRC-20, `.ant` and Creator NFT operations are authorized and replay exactly,
+that the `.ant` escrow backs the open bids, the AIP-2 locks, and that native ANET is conserved
+(`LedgerVerifier::apply`, `src/ledger.rs`).
+
+Nothing checks that an account's post-state is what the block's operations make it. A block that
+moves 1 ANTS from one wallet to another with no operation is accepted by a 0.7.2 follower: supply is
+unchanged (unit test `a_balance_moved_without_an_operation_is_rejected_from_the_activation_height`,
+AIP-4 inactive; devnet: `scripts/devnet/rogue-peer.py shift`). So a dishonest or compromised producer
+could move any balance to any account, as long as the total stays the same.
+
+### 1.2 Every producer path that changes a balance
+
+"Recomputable" means a follower can compute the exact effect from the block's own records and the
+state it already holds (its accounts after the previous block, and the previous block's DEX pools and
+token registry).
+
+| # | Operation | Producer code | Block record | Recomputable? | AIP-4 (§2) |
+|---|---|---|---|---|---|
+| 1 | Signed transfer | `queue_transaction`, `create_block` → `apply_block` | `transactions` (signed, nonce, H1) | Yes | Debit amount and fee, credit amount |
+| 2 | Fee split and fee reserve | `distribute_fees` | `total_fees_ants`, `miners`, `fee_per_miner` | Yes (who is listed: AIP-3) | Each miner `fee_per_miner`, the reserve the rest |
+| 3 | Network fee (v4.9) | `with_network_fee` | `NetworkFee` (payer, route, nonce, hash, fee) | Amount yes; authorization only where the operation seals it (rows 7, 8, 10) | Debit; pays for one operation (R4) |
+| 4 | Activation credit | `sync_activated_accounts` (Web2), `apply_session_oracle` (counts only) | `SessionActivation` | Amount yes; its input, the session data, no | Credit; stated total checked (§2.4) |
+| 5 | Activation clawback | `sync_activated_accounts` | `SessionActivationClawback` | Amount yes; its cause, lost eligibility, no | Below 1,000 sessions only (§2.4) |
+| 6 | Export (bridge burn, portal lock) | `bridge_burn_anet` | `NativeBurned` and `NetworkFee` | Amount yes; the signed request is not sealed | Debit (§2.4) |
+| 7 | `.ant` payments (buy, bid and refund, settle) | `domain_action`, `stage_payments` | `AntDomain`, signed and replayed (`domain::apply_sealed`) | Yes | Payments of the verified record |
+| 8 | Creator NFT purchase (proceeds, royalty) | `creator_nft_action`, `stage_creator_nft_payments` | `CreatorNft`, signed and replayed | Yes | Payments of the verified record |
+| 9 | NFT Identity | `queue_nft_identity_claims` | `NftIdentity` | No ANET moves on Layer 1 (the service payment is off-chain) | None |
+| 10 | ANRC-20 create, mint, transfer | `anrc20_*` | `TokenTransferred` with `auth` (since 0.2.0) | Yes | Fee only; token balances (R3); must be signed |
+| 11 | DEX pool creation | `dex_create_pool` | `PoolCreated` (pair, provider, token) | No: amounts and fee not sealed | Seals them; pool math |
+| 12 | DEX liquidity added | `dex_add_liquidity` | `LiquidityAdded` (LP minted) | No: amounts not sealed (LP units are rounded) | Seals them; pool math |
+| 13 | DEX liquidity removed | `dex_remove_liquidity` | `LiquidityRemoved` (LP burned, amounts) | Yes, from the pool before the block | Pool math |
+| 14 | DEX swap | `dex_swap` | `SwapExecuted` (direction, in, out) | Yes, from the pool before the block | Pool math |
+| 15 | Wrap, unwrap (ANET ↔ WANET) | `dex_wrap_anet`, `dex_unwrap_wanet` | None: only the account and the WANET registry change | No | New records `AnetWrapped`, `WanetUnwrapped` |
+| 16 | Legacy wallet migration | `migrate_legacy_to_secp` (refused in production by `validate_production_safety_flags`) | `WalletMigration` (only once AIP-2 is active) | Effect yes; its authorization, a reveal of the legacy key, is never sealed | Refused (R5) |
+| 17 | Bridge credit | `queue_bridge_credit` (refused: one-way bridge) | unsigned `bridge_credit` transfer | No (treasury funded off chain) | Refused after the issuance checkpoint (H2) |
+| 18 | Pi settlement marker, migration re-sweep | retired in 0.7.1 (H3) | unsigned transfers | Funded off chain | Refused from 48,000 (H3) |
+| 19 | Legacy issuance | replay top-ups (`allows_replay_sender_topup`), the bootstrap DEX pool of height 44 | none | No | Up to the issuance checkpoint only; later, the sender cannot pay (R1) |
+| 20 | Fee share of AIP-2 locked coins | `vesting::Ledger::share_locked_fees` | derived from the fee split | Yes | Balances as row 2; locks unchanged |
+
+Data only the producer has: the Web2 session counts (rows 4, 5), the signed requests of DEX, wrap,
+unwrap, export and portal-lock actions, which the producer verifies but does not seal (rows 3, 6,
+11 to 15), the migration reveal (row 16), the bootstrap seat list (AIP-3), its genesis configuration
+(5,371 accounts and no balances on mainnet, `MAINNET_GENESIS_CONFIG_SHA256`), and request fields such
+as swap slippage limits and deadlines. No other code changes a balance: session counts, seats,
+validator lists, proofs, session roots and milestones, app activity and protocol updates do not.
+
+### 1.3 Mainnet history
+
+From the public archive of 10 December 2026 (46,943 blocks, tip height 46,935, SHA-256 `8afbf9d5…`):
+10 unsigned legacy transfers (an integration test, a Pi settlement, 4 bridge credits and 4 migration
+re-sweeps, heights 1 to 4,770) and no signed one, 9 blocks with fees, no activation credit, no network
+fee, 1 wrap, 1 pool creation and 4 swaps (heights 19,577 to 44,541), 3 ANRC-20 creations (heights
+33,753 to 33,757) and 378 NFT Identity records; no `.ant` or Creator NFT operation.
+
+Rehearsal (`rehearse_aip4_on_downloaded_history`, §6): 12 blocks break the rule and every later block
+passes, so the lowest height AIP-4 could apply from is **33,758**.
+
+| Height (position) | Date | Block | Why it fails |
+|---|---|---|---|
+| 1 (1), 10 (10) | 26, 28 Apr 2026 | integration transfer; Pi settlement | unsigned transfer from a sender funded by a replay top-up |
+| 44 (44) | 16 May 2026 | Genesis: Bootstrap DEX Pool | the ANET-USDC pool appears with 10 ANET and no record |
+| 165, 1,802, 1,806, 1,809 (169, 1,809, 1,813, 1,816) | 31 May to 11 Jun 2026 | EVM bridge credits | the treasury sender is funded by a replay top-up |
+| 19,577 (19,584) | 30 Aug 2026 | DEX wrap | no record: 1 ANET leaves the wallet, 1 WANET appears |
+| 19,582 (19,589) | 30 Aug 2026 | DEX pool creation | the record seals no amounts |
+| 33,753, 33,756, 33,757 (33,760, 33,763, 33,764) | 22 Oct 2026 | ANRC-20 creations | token records without a signed authorization (before 0.2.0) |
+
+The first seven are the legacy issuance followers already itemize (251.89 ANET, before the issuance
+checkpoint at position 4,777). There is no exposure yet: no wallet has an activation credit, and that
+legacy ANET, held by six wallets and the two DEX pools, is all there is. It starts with the first
+Genesis Unlock (expected 19 December 2026, `docs/aips/aip-2-activation.md` §1).
+
+## 2. Specification
+
+### 2.1 Definitions
+
+- ***H***: the activation height.
+- **State before block *N***: what every follower holds after block *N* − 1: its accounts (from the
+  replay of every block) and the previous block's sealed DEX pools and token registry.
+- **Attributed**: each account's `ants_balance`, `activated_ants` and `total_activated_ants`; each DEX
+  pool except its `updated_at` time; the WANET supply; and the balances of WANET and of every token
+  with a DEX pool before or after the block. Other token balances are already attributed by the token
+  rule (`docs/ANRC20_SPEC.md` §6); session counts are AIP-3's (R2); the `asset_balances` mirror in
+  accounts is not used by followers (§8, question 4).
+
+### 2.2 Replay
+
+For a block at height *N* ≥ *H*, a follower replays from the state before *N*, in the producer's
+order: first the block's events in order, then its transactions in block order, then its fee split.
+A debit takes activated ANTS first (`activated = max(0, activated − amount)`, as `debit_anet`); a
+credit changes only ANTS; any overdraft or overflow fails the block.
+
+| Record | Effect |
+|---|---|
+| `SessionActivation` | `credited_ants` added to ANTS, activated and total activated ANTS; its `total_activated_ants` must equal the replayed total |
+| `SessionActivationClawback` | Only for a wallet with fewer than 1,000 sessions before the block; `removed_ants` must equal its replayed activated ANTS; ANTS lose them, activated and total activated ANTS become 0 |
+| `NetworkFee` | `fee_ants` debited from `payer` |
+| `NativeBurned` | `amount_ants` debited from `address` |
+| `AntDomain` | buy: buyer pays the seller the price; bid: the escrow refunds the previous bid, the bidder pays the bid into escrow; settle: the escrow pays the seller |
+| `CreatorNft` (buy) | the buyer pays the seller `seller_ants` and the creator `royalty_ants` (not when the creator buys) |
+| `PoolCreated` | new from *H*: `anet_amount_ants`, `token_amount_units`, `fee_bps`. The pool `ANET-<token>` must not exist and the fee is at most 300 bps; the provider pays both amounts into it and holds ⌊√(ANTS × units)⌋ LP units |
+| `LiquidityAdded` | new from *H*: `anet_amount_ants`, `token_amount_units`. Units within 1 of ⌊ANTS × token reserve / ANET reserve⌋; `lp_minted` = ⌊ANTS × LP units / ANET reserve⌋ > 0 |
+| `LiquidityRemoved` | `lp_burned` at most the provider's LP units; it receives ⌊LP × reserve / LP units⌋ of each reserve, both above 0 and equal to the record; a pool with no LP units left is removed |
+| `SwapExecuted` | `amount_out` = the pool's own price (`dex::quote_amount_out`: fee, then constant product, rounded down); the trader pays `amount_in` into the pool and receives `amount_out` |
+| `AnetWrapped` | new from *H* (`wallet`, `amount_ants`): ANTS become WANET 1:1 |
+| `WanetUnwrapped` | new from *H* (`wallet`, `amount_ants`): WANET becomes ANTS 1:1 |
+| `TokenTransferred` | `ANET`: none (it mirrors a transaction). Any other token: must carry a signed ANRC-20 authorization; a pooled token moves from `from` to `to` (`MINT` creates units) |
+| `WalletMigration` | refused |
+| any other record | none |
+
+Transactions debit `amount + fee` from the sender and credit `amount` to the recipient. The fee split
+credits `fee_per_miner` to each miner and the rest of `total_fees_ants` to the fee reserve
+(`__tpow_fee_reserve__`), all of it when `miners` is empty.
+
+### 2.3 Rules
+
+A follower rejects a block at height *N* ≥ *H* that breaks any of these, and stops at the last valid
+block:
+
+- **R1. Accounts.** Every account the block lists in `account_state_changes` or its records touch ends
+  the block with exactly the replayed attributed fields. A change no record explains is rejected, and
+  so is a record whose effect is missing.
+- **R2. Pools.** Every DEX pool after the block is the replayed pool; none appears, disappears or
+  changes otherwise.
+- **R3. Tokens.** The WANET supply moves by the ANTS wrapped less the ANTS unwrapped, and every holder
+  of WANET or of a pooled token holds exactly the replayed balance.
+- **R4. Fees.** While the v4.9 network fee applies, each `NetworkFee` record pays for exactly one
+  operation record of its route by the same wallet in the same block (`bridge_burn` and `portal_lock`
+  both seal `NativeBurned`), and each such operation has one.
+- **R5. Retired records.** `WalletMigration`, and `TokenTransferred` records of tokens other than ANET
+  without a signed authorization.
+
+The existing checks (signatures, nonces, fee totals, escrow, supply, AIP-2 locks) are unchanged.
+
+### 2.4 Records whose inputs followers cannot see
+
+These stay explicit, capped exceptions: followers check every cap below, not the input itself.
+
+| Record | Input only the producer has | Checked by followers |
+|---|---|---|
+| Activation credit | session counts (Web2) | at least 1,000 sessions in the receipt; total activated ≤ sessions × 4,882,812 ANTS, now cumulative because the total is attributed; block total = `activated_supply_ants`; 21,000,000 ANET cap; credited only to the named wallet; AIP-2 lock |
+| Clawback | that the wallet lost eligibility | only a wallet below 1,000 sealed sessions; exactly its activated ANTS; the coins leave supply. With AIP-3 R2 (counts never lowered) no wallet activated on chain can be clawed back |
+| DEX, wrap and unwrap records | the signed request | the wallet's own funds; the pool's price and LP shares; sealed amounts; its 25,000 ANTS fee (R4) |
+| Export (`NativeBurned`) | the signed request and the release on BSC | the wallet's own funds (AIP-2: unlocked only); the coins leave supply; its fee (R4) |
+| Network fee of those routes | the signed request | exactly 25,000 ANTS, one per operation record (R4) |
+
+So a dishonest producer can still seal, without the wallet's signature, a trade at the pool's price,
+a wrap or unwrap, or an export of the wallet's unlocked ANET (question 1). It can no longer set a
+price, pay itself from another account, or move a balance with no record.
+
+### 2.5 Producer
+
+From *H* the producer seals the new fields and records, refuses wallet migrations, and lists in
+`account_state_changes` every account the block's transfers and fee split touch, changed or not
+(`attribution::replayed_accounts`): followers' replay applies those before the post-states, so an
+account whose other records offset them exactly must still be listed (§3). It runs the same check
+before it signs a block (`NodeState::create_block`, against its sealed accounts and the previous
+block's pools and tokens), as it does for AIP-2: it never seals a block followers reject.
+`/node/status` reports `ledger.aip4_height` (`null` while AIP-4 has no height). Devnets set *H* with
+`ANET_TEST_AIP4_HEIGHT`; mainnet and every published chain ignore it.
+
+### 2.6 Constants
+
+None new: the 25,000 ANTS network fee, the 1,000-session threshold and the 300 bps DEX fee ceiling are
+today's.
+
+## 3. Compatibility
+
+**Soft fork.** R1 to R5 only narrow what followers accept. Older followers ignore the new records and
+fields, so they accept every block valid under AIP-4 and keep following. No RPC response changes,
+except the new `aip4_height` in `/node/status`.
+
+AIP-4 cannot apply to the whole history: 12 blocks fail (§1.3).
+
+- **Must upgrade before *H*: the producer and the standby.** A 0.7.x producer seals wraps without a
+  record and pool creations without amounts, which R1 to R3 reject.
+- **Should upgrade:** followers whose answers others rely on (exchanges, independent verifiers).
+
+Two related findings, both in today's producer and followers (question 3):
+
+- **Unlisted offsets.** The producer lists only the accounts whose state changed, while followers
+  replay transfers and fee shares on every account they touch before applying the post-states. When
+  the only miner pays a network fee and earns it back as its share (and holds no activated ANTS), its
+  account is not listed and every follower credits it 25,000 ANTS no record debits: 0.7.2 followers
+  reject the block ("creates 25000 ANTS of native ANET outside sealed mining activation"). Other
+  exact offsets between records and transfers leave a follower's copy of the account wrong without an
+  error. From *H* the producer lists those accounts (§2.5); below *H* nothing changes.
+- **Transfers funded in the same block.** The producer funds a transfer from its balances after the
+  block's other operations (an activation credit, a swap or unwrap, `.ant` or Creator NFT proceeds),
+  while followers apply transfers to the balances before the block. A transfer funded by such a credit
+  in the same block is sealed by the producer and rejected by every follower ("without sufficient
+  balance"). AIP-4 replays in the producer's order and does not change this.
+
+## 4. Activation
+
+- *H* is chosen when the owner approves, written into the implementing release, and at least one day
+  after that release is live (`docs/AIP.md`).
+- Only after AIP-2 (height 48,000) and AIP-3 are active and stable. Proposed: at least 14 days of
+  blocks past AIP-3's height with no block rejected by an upgraded follower and no correction pending.
+  AIP-4 checks the fee split against `miners`, which AIP-3 fixes; one consensus change at a time keeps
+  a failure easy to trace.
+- The specification is sealed on Layer 1 with a `ProtocolUpdate` record.
+
+## 5. Security
+
+| Attack | Result |
+|---|---|
+| The producer moves ANET between accounts with no record | Rejected (R1) |
+| It mints in one account and burns the same amount in another | Rejected (R1) |
+| It credits a fee share, or the rounding of the fee reserve, to another account | Rejected (R1). Who is listed in `miners` is AIP-3's rule |
+| It raises a `.ant` or Creator NFT payment | Rejected: the records are signed and replayed, and R1 applies their payments |
+| It charges a wallet a network fee for nothing | Rejected (R4) |
+| It pays itself from a pool with a swap at a false price, or burns LP units it does not hold | Rejected (R2) |
+| It moves WANET or a pooled token between holders, then unwraps or swaps it into ANET | Rejected (R3) |
+| It adds tokens nobody paid to a pool's reserve | Rejected (R2, R3) |
+| It moves a wallet's balance with a `WalletMigration` | Rejected (R5) |
+| It lowers a wallet's total activated ANTS in a post-state to credit it again | Rejected (R1, and the receipt's stated total) |
+| It claws back a wallet with 1,000 sessions | Rejected (§2.2) |
+| It seals a trade, wrap, unwrap or export the wallet did not sign | Not prevented: the request is not sealed. Bounded by the wallet's own funds and the pool's price (§2.4; question 1) |
+| It seals false activation credits | Not prevented beyond the existing caps: session counts come from the Web2 database (`docs/SECURITY_MODEL.md` §6) |
+| An honest producer seals a block AIP-4 rejects | Prevented: it runs the check first and refuses to seal, as for AIP-2 |
+
+## 6. Test plan
+
+- **Unit tests** (`src/attribution.rs`):
+  - `a_balance_moved_without_an_operation_is_rejected_from_the_activation_height`: accepted below
+    *H* and without AIP-4, rejected from *H*; `aip4_height` reported, `null` when inactive.
+  - `every_operation_is_attributed_and_a_post_state_one_ants_off_is_rejected`: transfers with fee
+    rounding, an activation credit, a clawback, an export, `.ant` registrations, listings, a purchase,
+    two bids and a settlement, an NFT Identity, a Creator NFT mint, listing, sale and resale, a wrap,
+    a pool creation, swaps both ways, liquidity added and removed, an unwrap, an ANRC-20 creation, its
+    pool and a signed transfer of the pooled token, each sealed as the producer seals it. Each block
+    passes; with any listed account ±1 ANTS, 1 ANTS moved between two wallets, a pool reserve +1 or
+    1 unit of WANET or of the pooled token moved between holders, it is rejected.
+  - `locked_fee_shares_are_attributed_with_aip2`: locked coins pay a fee split 12,500 + 12,500 + 1
+    for the reserve; AIP-2 and AIP-4 both pass and the locks stay with the shares; a share moved by
+    1 ANTS is rejected.
+  - `random_honest_histories_pass_and_one_ants_moved_without_an_operation_is_caught`: 300 random
+    blocks of transfers, fee splits, credits and exports pass; 1 ANTS moved between two accounts is
+    rejected with AIP-4 and accepted without it.
+  - `dex_records_follow_the_pools_own_math`: mainnet's swap at height 19,584 (10,000,000 ANTS for
+    9,066,108 WANET) passes; the same swap paying 9,066,109, with balances and reserves to match, and
+    a swap whose WANET is paid by another holder are rejected.
+  - `records_that_cannot_be_attributed_are_rejected`: a fee without its operation, a wrap without its
+    fee, a clawback of a wallet with 1,000 sessions, a receipt with a false total, an unsigned token
+    record and a wallet migration.
+  - `a_fee_share_that_offsets_a_network_fee_is_listed`: the producer's listing (§2.5) passes with and
+    without AIP-4; without it the block fails both.
+  - `.ant` and Creator NFT tests: the payments read from a sealed record equal the rule engine's.
+- **Full-history replay** (`docs/AIP.md`): `verify_downloaded_history` passes with AIP-4 inactive.
+  Rehearsal: `ANET_VERIFY_DIR=<dir> cargo test --release -- --ignored rehearse_aip4_on_downloaded_history`
+  lists the blocks that break the rule, verifies every block with *H* = 33,758 and rejects block
+  33,757 with *H* = 33,757 (§1.3).
+- **Devnet:** `scripts/devnet/multinode-test.sh` and `scripts/devnet/aip2-test.sh` with AIP-4
+  inactive; `ANET_TEST_AIP4_HEIGHT=0 scripts/devnet/multinode-test.sh` (`.ant`, Creator NFTs, ANRC-20,
+  fees and activation under AIP-4 from genesis); `DEVNET_AIP4=1 scripts/devnet/aip2-test.sh` (AIP-4
+  from the AIP-2 height: locked fee shares, wrap, unwrap, pool creation, liquidity added and removed,
+  swaps both ways and an export, then a peer serving the chain with 1 ANTS moved between two accounts
+  is rejected by an AIP-4 follower and accepted by a follower without it).
+- **Results** (11 December 2026, implementation on `wt-aip4`): 210 unit tests pass (203 before); the
+  replay of all 46,943 archived blocks passes with AIP-4 inactive; the rehearsal gives §1.3; devnets:
+  `aip2-test.sh` 35/35 and multinode 97/97 with AIP-4 inactive, `DEVNET_AIP4=1 aip2-test.sh` 45/45 and
+  multinode with AIP-4 from genesis 97/97 (in the AIP-4 run of `aip2-test.sh` the producer refused no
+  block and its follower rejected none).
+
+## 7. Alternatives considered
+
+- **Followers compute every post-state and ignore `account_state_changes`.** Same result with a larger
+  change; the sealed post-states remain the producer's commitment (`state_root`), and AIP-4 checks it.
+- **Seal the signed request of DEX, wrap, unwrap and export records.** Closes the §2.4 exception for
+  them; it touches eight RPC routes and their payload formats, so it is proposed separately
+  (question 1).
+- **Trust the amounts in DEX records and check only that pool reserves move by them.** Leaves a
+  self-consistent swap at a false price, which drains a pool.
+- **Keep wallet migrations as an uncapped exception.** Any wallet could be emptied into another.
+- **Check conservation per record.** Does not catch a move between two accounts.
+
+## 8. Open questions for the owner
+
+1. **Signed DEX and export records.** Seal the signed request (`auth`) in DEX, wrap, unwrap, export and
+   portal-lock records from a later height, as `.ant` and Creator NFT records already do, so followers
+   check the wallet's signature and nonce and the §2.4 exception closes?
+2. **Wallet migrations.** Refuse them from *H* (proposed; the route is already disabled in
+   production), or allow them later with a sealed proof (a new AIP)?
+3. **The two related findings** (§3). In the producer's next release, independent of AIP-4: list
+   every account the transfers and fee split touch from now on, and seal only transfers that the
+   balances before the block fund?
+4. **Token balances in accounts.** `asset_balances` repeats the token registry for the producer's own
+   use. Attribute them too, or leave them out of what followers verify (today)?
+5. **Timing.** Activate AIP-4 after AIP-3 as proposed, or in the same release with a later height?
