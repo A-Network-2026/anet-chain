@@ -138,23 +138,6 @@ impl Rule {
     }
 }
 
-/// Accounts a follower's ledger replay changes before it applies a block's
-/// post-states (`state::replay_block_incremental`): the parties of its
-/// transfers and the recipients of its fees. From the activation height the
-/// producer lists them all, even when other records offset the change.
-pub fn replayed_accounts(block: &Block) -> BTreeSet<String> {
-    let mut accounts: BTreeSet<String> = block
-        .transactions
-        .iter()
-        .flat_map(|transaction| [transaction.from.clone(), transaction.to.clone()])
-        .collect();
-    if block.total_fees_ants > 0 {
-        accounts.extend(block.miners.iter().cloned());
-        accounts.insert(SYSTEM_FEE_RESERVE_ADDRESS.to_owned());
-    }
-    accounts
-}
-
 /// What AIP-4 attributes in an account.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 struct Funds {
@@ -991,14 +974,7 @@ mod tests {
             .unwrap();
             let mut next = self.accounts.clone();
             state::replay_block_incremental(&mut next, &block).unwrap();
-            let replayed = super::replayed_accounts(&block);
-            block.account_state_changes = next
-                .iter()
-                .filter(|(address, account)| {
-                    self.sealed.get(*address) != Some(*account) || replayed.contains(*address)
-                })
-                .map(|(address, account)| (address.clone(), account.clone()))
-                .collect();
+            block.account_state_changes = state::post_states(&self.sealed, &next, &block);
             (self.accounts, self.sealed) = (next.clone(), next);
             self.height += 1;
             block

@@ -1,5 +1,5 @@
 use std::{
-    collections::{BTreeMap, HashMap, HashSet},
+    collections::{BTreeMap, BTreeSet, HashMap, HashSet},
     path::PathBuf,
     sync::Arc,
 };
@@ -1716,7 +1716,9 @@ impl NodeState {
     }
 
     /// Height of the block that will seal anything accepted now: the mempool
-    /// and pending events are always sealed together in the next block.
+    /// and pending events are sealed together in the next block, except a
+    /// queued transfer that only a credit of that block funds, which waits
+    /// for the block after it.
     pub fn next_block_height(&self) -> u64 {
         self.blocks
             .last()
@@ -3365,27 +3367,13 @@ impl NodeState {
             .validator_set
             .validators_for(block_height, || self.eligible_miners.clone());
         let mut transactions = self.mempool.clone();
-        sort_transactions_for_block(&mut transactions);
-        let dropped = retain_applicable_transactions(&self.accounts, &mut transactions);
-        if dropped > 0 {
-            tracing::warn!(
-                dropped,
-                "dropped queued transfers whose funds were spent before sealing"
-            );
-        }
-        if self.vesting_pending.is_active() {
-            let dropped = self.vesting_pending.retain_transfers(
-                epoch_end.timestamp_millis(),
-                &self.accounts,
-                &mut transactions,
-            );
-            if dropped > 0 {
-                tracing::warn!(
-                    dropped,
-                    "dropped queued transfers that would move locked ANET to an ineligible wallet (AIP-2)"
-                );
-            }
-        }
+        let waiting = select_transactions(
+            &self.persisted_accounts,
+            &self.accounts,
+            &self.vesting_pending,
+            epoch_end.timestamp_millis(),
+            &mut transactions,
+        );
         let activated_supply_ants = self.pending_activated_supply_ants;
         let pending_block_event = self.pending_block_event.clone();
         let mut events = self.pending_events.clone();
@@ -3440,19 +3428,7 @@ impl NodeState {
 
         let mut next_accounts = self.accounts.clone();
         apply_block(&mut next_accounts, &block)?;
-        let replayed = if self.aip4_active() {
-            attribution::replayed_accounts(&block)
-        } else {
-            Default::default()
-        };
-        block.account_state_changes = next_accounts
-            .iter()
-            .filter(|(address, account)| {
-                self.persisted_accounts.get(*address) != Some(*account)
-                    || replayed.contains(*address)
-            })
-            .map(|(address, account)| (address.clone(), account.clone()))
-            .collect();
+        block.account_state_changes = post_states(&self.persisted_accounts, &next_accounts, &block);
         block.state_root = bitcoin_merkle_root_for_serializable(&block.account_state_changes)?;
         block.validate_structure()?;
         validate_amendment_rules(&self.chain_id, &block)?;
@@ -3533,7 +3509,7 @@ impl NodeState {
                 *self.mined_proof_counts.entry(miner).or_insert(0) += 1;
             }
         }
-        self.mempool.clear();
+        self.mempool = waiting;
         self.pending_activated_supply_ants = 0;
         self.pending_block_event = None;
         self.pending_events.clear();
@@ -4525,50 +4501,116 @@ fn is_legacy_blank_genesis_roots(block: &Block) -> bool {
         && block.proof_root.is_empty()
 }
 
-/// Drops queued transfers that no longer apply in block order, mirroring
-/// `apply_block`. Otherwise one unfundable transfer fails every block attempt
-/// and stalls the chain, because the mempool is only cleared after a block
-/// is sealed. Returns how many were dropped.
+/// Sorts the queued transfers into block order and keeps those the next block
+/// seals (`retain_applicable_transactions`, then AIP-2's lock check); returns
+/// those that wait for a later block. A transfer AIP-2 drops may have funded
+/// a later one, so both checks run again until nothing more is dropped.
+fn select_transactions(
+    sealed: &HashMap<String, AccountState>,
+    accounts: &HashMap<String, AccountState>,
+    vesting: &vesting::Ledger,
+    now_ms: i64,
+    transactions: &mut Vec<Transaction>,
+) -> Vec<Transaction> {
+    sort_transactions_for_block(transactions);
+    let mut waiting = Vec::new();
+    loop {
+        let (wait, dropped) = retain_applicable_transactions(sealed, accounts, transactions);
+        waiting.extend(wait);
+        if dropped > 0 {
+            tracing::warn!(
+                dropped,
+                "dropped queued transfers whose funds were spent before sealing"
+            );
+        }
+        if !vesting.is_active() {
+            break;
+        }
+        let dropped = vesting.retain_transfers(now_ms, accounts, transactions);
+        if dropped == 0 {
+            break;
+        }
+        tracing::warn!(
+            dropped,
+            "dropped queued transfers that would move locked ANET to an ineligible wallet (AIP-2)"
+        );
+    }
+    if !waiting.is_empty() {
+        tracing::info!(
+            waiting = waiting.len(),
+            "queued transfers that only a credit of this block funds wait for the next block"
+        );
+    }
+    waiting
+}
+
+/// Keeps, in block order, the queued transfers the next block can seal:
+/// followers apply a block's transfers to the balances before the block
+/// (`replay_block_incremental`), the producer to its balances after the
+/// block's other operations (`apply_block`), so both must fund each one,
+/// counting the transfers kept before it. A transfer that only a credit of
+/// the same block funds (an activation credit, a swap or unwrap, sale
+/// proceeds) waits for a later block and is returned. One that nothing funds
+/// any more (its funds were spent before sealing) is dropped, otherwise it
+/// would fail every block attempt; returns how many. A sender's later
+/// transfers wait or go with an earlier one, so its nonces stay contiguous:
+/// replay (`rebuild_account_nonces`) and followers require it.
 fn retain_applicable_transactions(
+    sealed: &HashMap<String, AccountState>,
     accounts: &HashMap<String, AccountState>,
     transactions: &mut Vec<Transaction>,
-) -> usize {
-    let before = transactions.len();
-    let mut balances: HashMap<String, Option<u64>> = HashMap::new();
-    // A sender's later transfers go with a dropped one, so its nonces stay
-    // contiguous: replay (`rebuild_account_nonces`) and followers require it.
-    let mut dropped: HashSet<String> = HashSet::new();
+) -> (Vec<Transaction>, usize) {
+    fn balance<'a>(
+        balances: &'a mut HashMap<String, Option<u64>>,
+        accounts: &HashMap<String, AccountState>,
+        address: &str,
+    ) -> &'a mut Option<u64> {
+        balances
+            .entry(address.to_owned())
+            .or_insert_with(|| accounts.get(address).map(|account| account.ants_balance))
+    }
+    // Followers' balances, then the producer's, with the transfers kept.
+    let mut views = [(sealed, HashMap::new()), (accounts, HashMap::new())];
+    let mut waiting = Vec::new();
+    let mut dropped = 0;
+    // Senders whose earlier transfer waits (`false`) or was dropped (`true`).
+    let mut held: HashMap<String, bool> = HashMap::new();
     transactions.retain(|transaction| {
-        if dropped.contains(&transaction.from) {
-            return false;
-        }
-        let mut drop = || {
-            if transaction.nonce > 0 {
-                dropped.insert(transaction.from.clone());
+        let gone = match held.get(&transaction.from) {
+            Some(&gone) => gone,
+            None => {
+                let debit = transaction.total_debit().ok();
+                let funded = views.each_mut().map(|(accounts, balances)| {
+                    let sender = balance(balances, accounts, &transaction.from);
+                    debit.is_some_and(|debit| sender.is_some_and(|ants| ants >= debit))
+                });
+                if let (Some(debit), [true, true]) = (debit, funded) {
+                    for (accounts, balances) in &mut views {
+                        let sender = balance(balances, accounts, &transaction.from);
+                        *sender = sender.map(|ants| ants - debit);
+                        let recipient = balance(balances, accounts, &transaction.to);
+                        *recipient = Some(
+                            recipient
+                                .unwrap_or(0)
+                                .saturating_add(transaction.amount_ants),
+                        );
+                    }
+                    return true;
+                }
+                !funded[1]
             }
-            false
         };
-        let Ok(debit) = transaction.total_debit() else {
-            return drop();
-        };
-        let sender = balances
-            .entry(transaction.from.clone())
-            .or_insert_with(|| accounts.get(&transaction.from).map(|a| a.ants_balance));
-        let Some(remaining) = sender.and_then(|balance| balance.checked_sub(debit)) else {
-            return drop();
-        };
-        *sender = Some(remaining);
-        let recipient = balances
-            .entry(transaction.to.clone())
-            .or_insert_with(|| accounts.get(&transaction.to).map(|a| a.ants_balance));
-        *recipient = Some(
-            recipient
-                .unwrap_or(0)
-                .saturating_add(transaction.amount_ants),
-        );
-        true
+        if transaction.nonce > 0 {
+            held.entry(transaction.from.clone()).or_insert(gone);
+        }
+        if gone {
+            dropped += 1;
+        } else {
+            waiting.push(transaction.clone());
+        }
+        false
     });
-    before - transactions.len()
+    (waiting, dropped)
 }
 
 fn apply_block(accounts: &mut HashMap<String, AccountState>, block: &Block) -> Result<()> {
@@ -4600,6 +4642,44 @@ fn apply_block(accounts: &mut HashMap<String, AccountState>, block: &Block) -> R
     }
 
     distribute_fees(accounts, block)
+}
+
+/// Accounts a follower's ledger replay changes before it applies a block's
+/// post-states (`replay_block_incremental`): the parties of its transfers and
+/// the accounts its fee split credits (`distribute_fees`).
+fn replayed_accounts(block: &Block) -> BTreeSet<String> {
+    let mut accounts: BTreeSet<String> = block
+        .transactions
+        .iter()
+        .flat_map(|transaction| [transaction.from.clone(), transaction.to.clone()])
+        .collect();
+    if block.total_fees_ants > 0 {
+        accounts.extend(block.miners.iter().cloned());
+        let miners = block.miners.len() as u64;
+        if miners == 0 || block.total_fees_ants % miners > 0 {
+            accounts.insert(SYSTEM_FEE_RESERVE_ADDRESS.to_owned());
+        }
+    }
+    accounts
+}
+
+/// The post-states a block seals: every account that differs from `sealed`
+/// (the state after the previous block) in `next`, and every account its
+/// transfers and fee split touch, changed or not, so that no follower keeps
+/// a transfer or a fee share that other records offset in the producer's
+/// state.
+pub(crate) fn post_states(
+    sealed: &HashMap<String, AccountState>,
+    next: &HashMap<String, AccountState>,
+    block: &Block,
+) -> HashMap<String, AccountState> {
+    let replayed = replayed_accounts(block);
+    next.iter()
+        .filter(|(address, account)| {
+            sealed.get(*address) != Some(*account) || replayed.contains(*address)
+        })
+        .map(|(address, account)| (address.clone(), account.clone()))
+        .collect()
 }
 
 fn distribute_fees(accounts: &mut HashMap<String, AccountState>, block: &Block) -> Result<()> {
@@ -5046,9 +5126,10 @@ mod tests {
     };
     use crate::block::Block;
     use crate::dex::DexPool;
+    use crate::ledger::LedgerVerifier;
     use crate::session_commit::SessionTree;
     use crate::token::Anrc20Token;
-    use crate::transaction::Transaction;
+    use crate::transaction::{sign_transfer_for_test, Transaction};
     use crate::vesting;
 
     #[test]
@@ -6119,10 +6200,9 @@ mod tests {
         third.amount_ants = 500;
         let mut transactions = vec![first, second, third];
 
-        assert_eq!(
-            super::retain_applicable_transactions(&accounts, &mut transactions),
-            1
-        );
+        let (waiting, dropped) =
+            super::retain_applicable_transactions(&accounts, &accounts, &mut transactions);
+        assert_eq!((waiting.len(), dropped), (0, 1));
         let kept: Vec<_> = transactions.iter().map(|t| t.tx_hash.as_str()).collect();
         assert_eq!(kept, ["h1", "h2"]);
         let block = historical_block(1, "GENESIS", transactions);
@@ -6139,12 +6219,297 @@ mod tests {
         big.amount_ants = 4_500;
         let small = tx(a, 2, 14, "h5");
         let mut later = vec![big, small];
+        let (waiting, dropped) =
+            super::retain_applicable_transactions(&accounts, &accounts, &mut later);
         assert_eq!(
-            super::retain_applicable_transactions(&accounts, &mut later),
-            2,
+            (waiting.len(), dropped),
+            (0, 2),
             "the 1,001 ANTS transfer fits the 5,000 balance but follows a dropped nonce"
         );
         assert!(later.is_empty());
+    }
+
+    const KEY_A: &str = "4f3edf983ac636a65a842ce7c78d9aa706d3b113bce036f7a4f6f7d6f7f6f7f6";
+    const KEY_B: &str = "1c3edf983ac636a65a842ce7c78d9aa706d3b113bce036f7a4f6f7d6f7f6f7a1";
+    const KEY_C: &str = "2d3edf983ac636a65a842ce7c78d9aa706d3b113bce036f7a4f6f7d6f7f6f7b2";
+    const CREDIT: u64 = 1_000 * crate::activation::LAUNCH_REWARD_ANTS;
+    const FEE: u64 = crate::fee::FIXED_NETWORK_FEE_ANTS;
+
+    fn wallet(key: &str) -> String {
+        sign_transfer_for_test(key, "ANET0", 1, FEE, 1, "c").from
+    }
+
+    fn hashes(transactions: &[Transaction]) -> Vec<&str> {
+        transactions.iter().map(|t| t.tx_hash.as_str()).collect()
+    }
+
+    /// `NodeState::create_block` without the database: the queued transfers
+    /// it seals, the post-states it lists and the transfers it keeps queued.
+    /// A follower verifies every block it seals.
+    struct Producer {
+        follower: LedgerVerifier,
+        position: u64,
+        height: u64,
+        /// `persisted_accounts`: the state after the last block.
+        sealed: HashMap<String, AccountState>,
+        /// `accounts`: with the operations of the pending block.
+        accounts: HashMap<String, AccountState>,
+        vesting: vesting::Ledger,
+        mempool: Vec<Transaction>,
+        events: Vec<crate::events::ChainEvent>,
+        activated: u64,
+        tokens: HashMap<String, Anrc20Token>,
+    }
+
+    impl Producer {
+        fn new(chain: &str) -> Self {
+            Self {
+                follower: LedgerVerifier::new(chain),
+                position: 0,
+                height: 0,
+                sealed: HashMap::new(),
+                accounts: HashMap::new(),
+                vesting: vesting::Ledger::new(chain),
+                mempool: Vec::new(),
+                events: Vec::new(),
+                activated: 0,
+                tokens: HashMap::new(),
+            }
+        }
+
+        fn at(&self) -> chrono::DateTime<Utc> {
+            Utc.timestamp_opt(1_800_000_000 + self.height as i64 * 10, 0)
+                .unwrap()
+        }
+
+        /// A Web2 activation credit (`NodeState::sync_web2_activations`).
+        fn activate(&mut self, address: &str, sessions: u64, credited: u64) {
+            let account = self
+                .accounts
+                .entry(address.to_owned())
+                .or_insert_with(|| super::empty_account_state(address.to_owned()));
+            account.sessions = sessions;
+            account.ants_balance += credited;
+            account.activated_ants += credited;
+            account.total_activated_ants += credited;
+            self.events.push(
+                session_activation_event(
+                    address,
+                    sessions,
+                    sessions,
+                    credited,
+                    account.total_activated_ants,
+                    "web2_sync",
+                )
+                .attr("vesting_anchor_ms", self.at().timestamp_millis()),
+            );
+            self.activated += credited;
+        }
+
+        fn seal(&mut self, miners: &[String]) -> Block {
+            let at = self.at();
+            let mut transactions = self.mempool.clone();
+            let waiting = super::select_transactions(
+                &self.sealed,
+                &self.accounts,
+                &self.vesting,
+                at.timestamp_millis(),
+                &mut transactions,
+            );
+            let mut block = Block::new(
+                self.height,
+                at,
+                at + chrono::Duration::seconds(2),
+                "linked-by-caller".to_owned(),
+                transactions,
+                std::mem::take(&mut self.activated),
+                miners.to_vec(),
+                None,
+                std::mem::take(&mut self.events),
+                HashMap::new(),
+                HashMap::new(),
+                self.tokens.clone(),
+                Vec::new(),
+                Vec::new(),
+                String::new(),
+                String::new(),
+            )
+            .unwrap();
+            let mut next = self.accounts.clone();
+            super::apply_block(&mut next, &block).unwrap();
+            block.account_state_changes = super::post_states(&self.sealed, &next, &block);
+            (self.accounts, self.sealed) = (next.clone(), next);
+            self.mempool = waiting;
+            self.height += 1;
+            self.follower
+                .apply(self.position, &block)
+                .unwrap_or_else(|error| panic!("a follower rejects the block: {error:#}"));
+            self.position += 1;
+            block
+        }
+    }
+
+    /// Followers apply a block's transfers before its other records, so a
+    /// transfer that only a credit of its own block funds (here the sender's
+    /// first activation credit) is not sealed with it: it stays queued, with
+    /// the sender's later transfers, and the next block seals them.
+    #[test]
+    fn a_transfer_funded_by_a_credit_of_its_block_waits_for_the_next_block() {
+        let chain = crate::fee::TEST_CHAIN;
+        let (v, w, x) = (wallet(KEY_A), wallet(KEY_B), wallet(KEY_C));
+        let mut producer = Producer::new(chain);
+        producer.activate(&v, 1_000, CREDIT);
+        producer.seal(&[]);
+        producer.activate(&w, 1_000, CREDIT);
+        let spend = |nonce| sign_transfer_for_test(KEY_B, &x, CREDIT / 4, FEE, nonce, chain);
+        let spends = [spend(1), spend(2)];
+        let pay = sign_transfer_for_test(KEY_A, &x, 1_000, FEE, 1, chain);
+        producer.mempool = vec![spends[0].clone(), spends[1].clone(), pay.clone()];
+        let credited = producer.seal(&[v.clone()]);
+        assert_eq!(
+            hashes(&credited.transactions),
+            hashes(&[pay]),
+            "V's balance before the block funds it"
+        );
+        let waiting: Vec<_> = producer
+            .mempool
+            .iter()
+            .map(|t| (&t.from, t.nonce))
+            .collect();
+        assert_eq!(
+            waiting,
+            [(&w, 1), (&w, 2)],
+            "W's transfers wait, nothing is dropped"
+        );
+        let spent = producer.seal(&[v.clone()]);
+        assert_eq!(hashes(&spent.transactions), hashes(&spends));
+        assert!(producer.mempool.is_empty());
+    }
+
+    /// The only miner pays a network fee and earns it back as its fee share:
+    /// here it mints its token to another wallet, so its state does not
+    /// change (its coins came by transfer: it holds no activated ANTS), but
+    /// followers replay the share, so the block lists it. Unlisted, followers
+    /// (0.7.2 too) reject the block: its replay credits 25,000 ANTS that no
+    /// record debits.
+    #[test]
+    fn a_miner_whose_fee_share_offsets_its_network_fee_is_listed() {
+        let chain = crate::fee::TEST_CHAIN;
+        let (a, m) = (wallet(KEY_B), wallet(KEY_A));
+        let mut producer = Producer::new(chain);
+        producer.activate(&a, 1_000, CREDIT);
+        producer.seal(&[]);
+        producer.height = crate::fee::TEST_HEIGHT;
+        producer.mempool = vec![sign_transfer_for_test(KEY_B, &m, CREDIT / 2, FEE, 1, chain)];
+        producer.seal(&[a.clone()]);
+        // `NodeState::with_network_fee` around `anrc20_create_token`, then
+        // around `anrc20_mint`.
+        let paid = |producer: &mut Producer, route: &str, mut payload: serde_json::Value| {
+            payload["route"] = serde_json::json!(route);
+            payload[crate::fee::PAYLOAD_KEY] = serde_json::json!(FEE);
+            let auth = crate::transaction::sign_action_for_test(
+                KEY_A,
+                route,
+                1,
+                producer.at(),
+                chain,
+                payload,
+            );
+            super::debit_anet(producer.accounts.get_mut(&m).unwrap(), FEE).unwrap();
+            auth
+        };
+        let create = serde_json::json!({"symbol": "ZRO", "name": "ZRO token", "decimals": 8, "initial_supply": "5", "mintable": true});
+        let auth = paid(&mut producer, "anrc20_create", create);
+        let mut token = Anrc20Token {
+            symbol: "ZRO".to_owned(),
+            name: "ZRO token".to_owned(),
+            decimals: 8,
+            total_supply: 5,
+            owner: m.clone(),
+            mintable: true,
+            balances: HashMap::from([(m.clone(), 5)]),
+        };
+        producer.tokens.insert("ZRO".to_owned(), token.clone());
+        super::credit_asset(producer.accounts.get_mut(&m).unwrap(), "ZRO", 5).unwrap();
+        let created = super::sealed_token_event("create", "ZRO", "MINT", &m, 5, &auth).unwrap();
+        producer.events.push(created);
+        producer
+            .events
+            .push(crate::fee::event(&m, "anrc20_create", &auth));
+        producer.seal(&[m.clone()]);
+
+        let before = producer.sealed[&m].clone();
+        let mint = serde_json::json!({"to": a, "symbol": "ZRO", "amount": "3"});
+        let auth = paid(&mut producer, "anrc20_mint", mint);
+        token.total_supply += 3;
+        token.balances.insert(a.clone(), 3);
+        producer.tokens.insert("ZRO".to_owned(), token);
+        super::credit_asset(producer.accounts.get_mut(&a).unwrap(), "ZRO", 3).unwrap();
+        let minted = super::sealed_token_event("mint", "ZRO", "MINT", &a, 3, &auth).unwrap();
+        producer.events.push(minted);
+        producer
+            .events
+            .push(crate::fee::event(&m, "anrc20_mint", &auth));
+        let block = producer.seal(&[m.clone()]);
+        assert_eq!(block.total_fees_ants, FEE);
+        assert_eq!(producer.sealed[&m], before, "the fee share repays the fee");
+        assert_eq!(
+            block.account_state_changes.get(&m),
+            Some(&before),
+            "listed, unchanged"
+        );
+    }
+
+    /// A transfer AIP-2 drops (it would move locked ANET to a wallet with
+    /// fewer than 1,000 sessions) funds nothing, so a later transfer that
+    /// only it funded before the block waits, even though its sender's own
+    /// pending credit covers it.
+    #[test]
+    fn a_transfer_only_a_transfer_dropped_by_aip2_funded_waits() {
+        let chain = vesting::TEST_CHAIN;
+        let mut wallets = [wallet(KEY_A), wallet(KEY_B), wallet(KEY_C)];
+        wallets.sort();
+        let [w, x, y] = wallets;
+        let key = |address: &str| {
+            [KEY_A, KEY_B, KEY_C]
+                .into_iter()
+                .find(|key| wallet(key) == address)
+                .unwrap()
+        };
+        let mut producer = Producer::new(chain);
+        producer.height = vesting::TEST_HEIGHT;
+        producer.activate(&w, 1_000, CREDIT);
+        for event in &producer.events {
+            producer
+                .vesting
+                .apply_event(event, producer.at().timestamp_millis());
+        }
+        producer.sealed = producer.accounts.clone();
+        producer.vesting.prepare(producer.height, &producer.sealed);
+        assert!(
+            producer
+                .vesting
+                .locked(&w, producer.at().timestamp_millis())
+                > 0
+        );
+        // x's own pending credit (a swap, say) covers its transfer; before
+        // the block only w's transfer, which AIP-2 drops, would fund it.
+        producer.accounts.insert(x.clone(), account(&x, 0));
+        producer.accounts.get_mut(&x).unwrap().ants_balance = CREDIT;
+        let locked = sign_transfer_for_test(key(&w), &x, CREDIT / 2, FEE, 1, chain);
+        let forward = sign_transfer_for_test(key(&x), &y, CREDIT / 4, FEE, 1, chain);
+        producer.mempool = vec![locked, forward.clone()];
+
+        let mut transactions = producer.mempool.clone();
+        let waiting = super::select_transactions(
+            &producer.sealed,
+            &producer.accounts,
+            &producer.vesting,
+            producer.at().timestamp_millis(),
+            &mut transactions,
+        );
+        assert!(transactions.is_empty(), "{transactions:?}");
+        assert_eq!(hashes(&waiting), hashes(&[forward]));
     }
 
     #[test]

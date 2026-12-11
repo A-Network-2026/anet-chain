@@ -167,12 +167,13 @@ price, pay itself from another account, or move a balance with no record.
 
 ### 2.5 Producer
 
-From *H* the producer seals the new fields and records, refuses wallet migrations, and lists in
-`account_state_changes` every account the block's transfers and fee split touch, changed or not
-(`attribution::replayed_accounts`): followers' replay applies those before the post-states, so an
-account whose other records offset them exactly must still be listed (§3). It runs the same check
-before it signs a block (`NodeState::create_block`, against its sealed accounts and the previous
-block's pools and tokens), as it does for AIP-2: it never seals a block followers reject.
+From *H* the producer seals the new fields and records and refuses wallet migrations. It runs the
+same check before it signs a block (`NodeState::create_block`, against its sealed accounts and the
+previous block's pools and tokens), as it does for AIP-2: it never seals a block followers reject.
+At every height (the fixes of §3), it lists in `account_state_changes` every account the block's
+transfers and fee split touch, changed or not (`state::post_states`), since followers' replay applies
+those before the post-states, and it seals only the transfers that the balances before the block
+fund.
 `/node/status` reports `ledger.aip4_height` (`null` while AIP-4 has no height). Devnets set *H* with
 `ANET_TEST_AIP4_HEIGHT`; mainnet and every published chain ignore it.
 
@@ -193,20 +194,29 @@ AIP-4 cannot apply to the whole history: 12 blocks fail (§1.3).
   record and pool creations without amounts, which R1 to R3 reject.
 - **Should upgrade:** followers whose answers others rely on (exchanges, independent verifiers).
 
-Two related findings, both in today's producer and followers (question 3):
+Two related findings in the 0.7.2 producer, fixed independently of AIP-4, at every height, in its
+next release (question 3). 0.7.x followers accept the fixed producer's blocks: the extra post-states
+are the accounts' true states, as every listed post-state is, and a block seals fewer transfers.
 
 - **Unlisted offsets.** The producer lists only the accounts whose state changed, while followers
   replay transfers and fee shares on every account they touch before applying the post-states. When
-  the only miner pays a network fee and earns it back as its share (and holds no activated ANTS), its
-  account is not listed and every follower credits it 25,000 ANTS no record debits: 0.7.2 followers
-  reject the block ("creates 25000 ANTS of native ANET outside sealed mining activation"). Other
-  exact offsets between records and transfers leave a follower's copy of the account wrong without an
-  error. From *H* the producer lists those accounts (§2.5); below *H* nothing changes.
+  the only miner pays a network fee and earns it back as its share, and nothing else in its account
+  changes (it holds no activated ANTS, and its operation, such as minting its ANRC-20 token to another
+  wallet, credits someone else), its account is not listed and every follower credits it 25,000 ANTS
+  no record debits: 0.7.2 followers reject the block ("creates 25000 ANTS of native ANET outside
+  sealed mining activation"). Other exact offsets between records and transfers leave a follower's
+  copy of the account wrong without an error. *Fixed:* the producer lists every account its transfers
+  and fee split touch, changed or not (`state::post_states`).
 - **Transfers funded in the same block.** The producer funds a transfer from its balances after the
   block's other operations (an activation credit, a swap or unwrap, `.ant` or Creator NFT proceeds),
   while followers apply transfers to the balances before the block. A transfer funded by such a credit
   in the same block is sealed by the producer and rejected by every follower ("without sufficient
-  balance"). AIP-4 replays in the producer's order and does not change this.
+  balance"). AIP-4 replays in the producer's order and does not change this. *Fixed:* the producer
+  seals a transfer only when both the balances before the block (as followers replay it) and its own
+  balances after the block's other operations fund it, counting the transfers sealed before it
+  (`state::retain_applicable_transactions`). A transfer that only a credit of the same block funds
+  stays queued, with the sender's later transfers, and the next block seals it; it is not dropped.
+  One that nothing funds any more is dropped, as before.
 
 ## 4. Activation
 
@@ -274,11 +284,14 @@ Two related findings, both in today's producer and followers (question 3):
   from the AIP-2 height: locked fee shares, wrap, unwrap, pool creation, liquidity added and removed,
   swaps both ways and an export, then a peer serving the chain with 1 ANTS moved between two accounts
   is rejected by an AIP-4 follower and accepted by a follower without it).
-- **Results** (11 December 2026, implementation on `wt-aip4`): 210 unit tests pass (203 before); the
-  replay of all 46,943 archived blocks passes with AIP-4 inactive; the rehearsal gives §1.3; devnets:
-  `aip2-test.sh` 35/35 and multinode 97/97 with AIP-4 inactive, `DEVNET_AIP4=1 aip2-test.sh` 45/45 and
-  multinode with AIP-4 from genesis 97/97 (in the AIP-4 run of `aip2-test.sh` the producer refused no
-  block and its follower rejected none).
+- **Results** (11 December 2026, implementation on `wt-aip4`, rebased on AIP-3, with the producer
+  fixes of §3): 223 unit tests pass (203 at 0.7.2, 213 with AIP-3, 220 with AIP-4); the replay of all
+  46,943 archived blocks (tip 46,935) passes with AIP-3 and AIP-4 inactive; the rehearsal gives §1.3,
+  and AIP-3's rehearsal from 1,862 still passes; devnets: `aip2-test.sh` 35/35 and multinode 97/97
+  with AIP-4 inactive, `DEVNET_AIP4=1 aip2-test.sh` 45/45 and multinode with AIP-4 from genesis 97/97
+  (in the AIP-4 run of `aip2-test.sh` the producer refused no block and its follower rejected none),
+  `aip3-test.sh` 11/11, and `sealing-test.sh` 7/7 for the fixes of §3 (a 0.7.2 or 0.7.1 follower
+  accepts every block).
 
 ## 7. Alternatives considered
 
@@ -302,6 +315,7 @@ Two related findings, both in today's producer and followers (question 3):
 3. **The two related findings** (§3). In the producer's next release, independent of AIP-4: list
    every account the transfers and fee split touch from now on, and seal only transfers that the
    balances before the block fund?
+   *Answer: yes, fixed now,* ungated (§3).
 4. **Token balances in accounts.** `asset_balances` repeats the token registry for the producer's own
    use. Attribute them too, or leave them out of what followers verify (today)?
 5. **Timing.** Activate AIP-4 after AIP-3 as proposed, or in the same release with a later height?

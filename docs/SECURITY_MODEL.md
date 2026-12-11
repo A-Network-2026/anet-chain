@@ -29,7 +29,11 @@ no activation height is set. Rules that are implemented but not yet active on ma
 
 Concurrency: the producer admits transfers one at a time under a single write lock and counts
 the debits already queued, so two transfers that together overspend cannot both enter. A queued
-transfer whose funds were spent by another operation before sealing is dropped, never sealed.
+transfer whose funds were spent by another operation before sealing is dropped, never sealed. One
+that only a credit of the same block funds (an activation credit, swap proceeds, a sale) stays
+queued and is sealed in the next block, because followers apply a block's transfers to the
+balances before it (unreleased fix; 0.7.2 seals it and followers reject the block,
+[AIP-4](aips/aip-4.md) §3).
 
 Every wallet gets the same protection, whatever its session count: the 1,000-session rule decides
 who may receive mined coins, not whether a signature or a nonce is valid.

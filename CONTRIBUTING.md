@@ -40,6 +40,7 @@ server binaries (`initdb`, `pg_ctl`, `postgres`) on `PATH` or in `$PG_BIN`.
 | `unlock-boundary-test.sh` | Genesis Unlock at exactly 1,000 sessions, database outage, producer restart |
 | `aip2-test.sh` | AIP-2 across its activation height, including its soft-fork behaviour; with `DEVNET_AIP4=1`, AIP-4 from that height too |
 | `aip3-test.sh` | AIP-3 across its activation height: seats filling in and retiring, a producer restart without the Web2 database, a rogue fee recipient, soft-fork behaviour |
+| `sealing-test.sh` | The producer seals a transfer only a credit of the same block funds in the next block, and lists an account whose fee share repays its own fee; an older release follows (`DEVNET_OLD_NODE`) |
 | `exchange-sim-test.sh` | The exchange integration kit, end to end |
 | `slow-db-test.sh` | A slow production database |
 
