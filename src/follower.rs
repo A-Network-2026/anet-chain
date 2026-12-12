@@ -694,6 +694,10 @@ async fn import_archive(shared: &Shared, url: &str, store_path: &Path) -> Result
 }
 
 async fn import_pages(shared: &Shared, url: &str, dir: &Path) -> Result<u64> {
+    // Progress only: the size of the history, known before the download ends.
+    if let Ok(head) = archive::fetch_head(url).await {
+        shared.write().await.archive_block_count = Some(head.block_count);
+    }
     let (head, pages) = archive::fetch(url, dir).await?;
     let expected = shared.read().await.expect_chain_id.clone();
     if expected.as_deref() != Some(head.chain_id.as_str()) {

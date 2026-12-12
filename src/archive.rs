@@ -38,11 +38,7 @@ pub(crate) async fn fetch(url: &str, dir: &Path) -> Result<(SyncHead, Vec<(u64, 
     let (base, name) = url
         .rsplit_once('/')
         .ok_or_else(|| anyhow!("invalid archive URL {url}"))?;
-    let client = reqwest::Client::builder()
-        .connect_timeout(Duration::from_secs(10))
-        .read_timeout(Duration::from_secs(60))
-        .user_agent(concat!("anet-node/", env!("CARGO_PKG_VERSION")))
-        .build()?;
+    let client = client()?;
     let mut sums = Vec::new();
     download(&client, &format!("{base}/SHA256SUMS"), &mut sums, 1 << 16).await?;
     let expected = String::from_utf8_lossy(&sums)
@@ -84,6 +80,32 @@ pub(crate) async fn fetch(url: &str, dir: &Path) -> Result<(SyncHead, Vec<(u64, 
     }
     pages.sort();
     Ok((head, pages))
+}
+
+/// The archive's head, published next to it as `anet-mainnet-head.json`. Read
+/// before the archive itself, only to show how many blocks the first sync
+/// will verify; the head inside the archive is the one that is checked.
+pub(crate) async fn fetch_head(url: &str) -> Result<SyncHead> {
+    let (base, _) = url
+        .rsplit_once('/')
+        .ok_or_else(|| anyhow!("invalid archive URL {url}"))?;
+    let mut bytes = Vec::new();
+    download(
+        &client()?,
+        &format!("{base}/anet-mainnet-head.json"),
+        &mut bytes,
+        1 << 16,
+    )
+    .await?;
+    Ok(serde_json::from_slice(&bytes)?)
+}
+
+fn client() -> Result<reqwest::Client> {
+    Ok(reqwest::Client::builder()
+        .connect_timeout(Duration::from_secs(10))
+        .read_timeout(Duration::from_secs(60))
+        .user_agent(concat!("anet-node/", env!("CARGO_PKG_VERSION")))
+        .build()?)
 }
 
 /// Stream `url` into `sink`, at most `cap` bytes. Returns the SHA-256 (hex)
