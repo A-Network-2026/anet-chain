@@ -1,8 +1,8 @@
 use std::{net::SocketAddr, path::Path, path::PathBuf, sync::Arc};
 
 use anet_private_mainnet::{
-    activation, authority, block, consensus, consensus_enabled, db, follower, restore, rpc, state,
-    sync, validator_set, wallet_cli,
+    activation, archive, authority, block, consensus, consensus_enabled, db, follower, restore,
+    rpc, state, sync, validator_set, wallet_cli,
 };
 
 use anyhow::{Context, Result};
@@ -168,6 +168,8 @@ async fn main() -> Result<()> {
                 .ok()
                 .map(|value| value.trim().to_uppercase())
                 .filter(|value| !value.is_empty()),
+            archive_url: archive::url_from_env(),
+            max_peers: follower::MAX_PEERS,
         })
         .await;
     }

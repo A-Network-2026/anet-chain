@@ -13,6 +13,8 @@ axum = "0.7"
 chrono = { version = "0.4", features = ["clock", "serde"] }
 clap = { version = "4.5", features = ["derive"] }
 dotenvy = "0.15"
+# First sync from the chain archive (src/archive.rs).
+flate2 = "1"
 hex = "0.4"
 native-tls = "0.2"
 postgres-native-tls = "0.5"

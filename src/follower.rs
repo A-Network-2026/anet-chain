@@ -8,6 +8,7 @@
 //! running more of them only adds independent verification and replication.
 
 use std::{
+    ffi::OsString,
     net::SocketAddr,
     path::{Path, PathBuf},
     sync::Arc,
@@ -27,6 +28,8 @@ use serde::{Deserialize, Serialize};
 use tokio::sync::RwLock;
 
 use crate::{
+    archive,
+    authority::MAINNET_CHAIN_ID,
     block::Block,
     creator_nft::{self, CreatorNftRegistry},
     domain::{self, DomainRegistry},
@@ -37,8 +40,14 @@ use crate::{
     transaction::is_valid_anet_wallet,
 };
 
-const MAX_PEERS: usize = 16;
+pub const MAX_PEERS: usize = 16;
 const META_CHAIN_ID: &str = "chain_id";
+/// Public mainnet nodes: the standby follower, then the producer. Peers that
+/// report the same tip are tried in this order, which spares the producer.
+pub const MAINNET_PEERS: [&str; 2] = [
+    "https://anet-private-mainnet.onrender.com",
+    "https://explorer.a-network.net",
+];
 
 pub struct FollowerConfig {
     pub peers: Vec<String>,
@@ -49,6 +58,28 @@ pub struct FollowerConfig {
     pub rpc_bind: Option<SocketAddr>,
     /// Pinned block producer address (`ANET_PRODUCER_ADDRESS`).
     pub producer: Option<String>,
+    /// First sync of an empty mainnet store from this chain archive
+    /// (`archive.rs`); `None` syncs from peers only.
+    pub archive_url: Option<String>,
+    /// Seed discovery (`/network/seeds`) stops at this many peers.
+    pub max_peers: usize,
+}
+
+impl FollowerConfig {
+    /// A mainnet follower with the built-in peers and the chain archive.
+    pub fn mainnet(store_path: PathBuf, rpc_bind: SocketAddr) -> Self {
+        Self {
+            peers: MAINNET_PEERS.map(str::to_owned).to_vec(),
+            expect_chain_id: Some(MAINNET_CHAIN_ID.to_owned()),
+            store_path,
+            interval: Duration::from_secs(60),
+            once: false,
+            rpc_bind: Some(rpc_bind),
+            producer: None,
+            archive_url: Some(archive::MAINNET_ARCHIVE_URL.to_owned()),
+            max_peers: MAX_PEERS,
+        }
+    }
 }
 
 /// Verified chain replica keyed by contiguous chain position. The tip is
@@ -171,6 +202,9 @@ struct Follower {
     synced: bool,
     producer: Option<String>,
     seen_signed: bool,
+    /// Block count in the chain archive's `head.json`, while it is the best
+    /// known size of the network.
+    archive_block_count: Option<u64>,
 }
 
 type Shared = Arc<RwLock<Follower>>;
@@ -325,6 +359,7 @@ pub async fn run(config: FollowerConfig) -> Result<()> {
         synced: false,
         producer: config.producer.clone(),
         seen_signed: false,
+        archive_block_count: None,
     };
     follower.replay_local()?;
     if let (Some(expected), Some(stored)) = (&config.expect_chain_id, &follower.chain_id) {
@@ -339,8 +374,10 @@ pub async fn run(config: FollowerConfig) -> Result<()> {
         "follower node starting (read-only replica; never produces blocks)"
     );
 
+    let first_mainnet_sync = follower.store.block_count() == 0
+        && config.expect_chain_id.as_deref() == Some(MAINNET_CHAIN_ID);
     let client = http_client()?;
-    discover_peers(&mut follower, &client).await;
+    discover_peers(&mut follower, &client, config.max_peers).await;
     let shared: Shared = Arc::new(RwLock::new(follower));
 
     if let Some(bind) = config.rpc_bind {
@@ -354,6 +391,22 @@ pub async fn run(config: FollowerConfig) -> Result<()> {
                 tracing::error!(?error, "follower RPC stopped");
             }
         });
+    }
+
+    if let Some(url) = config.archive_url.as_deref().filter(|_| first_mainnet_sync) {
+        let started = std::time::Instant::now();
+        match import_archive(&shared, url, &config.store_path).await {
+            Ok(blocks) => tracing::info!(
+                blocks,
+                seconds = started.elapsed().as_secs(),
+                "first sync from the chain archive: every block verified"
+            ),
+            Err(error) => tracing::warn!(
+                error = %format!("{error:#}"),
+                verified_blocks = shared.read().await.store.block_count(),
+                "chain archive not used to the end; syncing from peers"
+            ),
+        }
     }
 
     loop {
@@ -389,8 +442,11 @@ pub async fn run(config: FollowerConfig) -> Result<()> {
     }
 }
 
-/// Add peers advertised by known peers (`/network/seeds`), bounded.
-async fn discover_peers(follower: &mut Follower, client: &reqwest::Client) {
+/// Add peers advertised by known peers (`/network/seeds`), up to `max_peers`.
+async fn discover_peers(follower: &mut Follower, client: &reqwest::Client, max_peers: usize) {
+    if follower.peers.len() >= max_peers {
+        return;
+    }
     for peer in follower.peers.clone() {
         let url = format!("{}/network/seeds", peer.trim_end_matches('/'));
         let Ok(response) = client.get(&url).send().await else {
@@ -407,7 +463,7 @@ async fn discover_peers(follower: &mut Follower, client: &reqwest::Client) {
                 .any(|known| known.trim_end_matches('/') == seed);
             if (seed.starts_with("https://") || seed.starts_with("http://"))
                 && !known
-                && follower.peers.len() < MAX_PEERS
+                && follower.peers.len() < max_peers
             {
                 tracing::info!(peer = %seed, "discovered peer");
                 follower.peers.push(seed);
@@ -487,14 +543,7 @@ async fn sync_from(
     url: &str,
     head: &SyncHead,
 ) -> Result<u64> {
-    {
-        let mut follower = shared.write().await;
-        if follower.chain_id.is_none() {
-            follower.store.set_chain_id(&head.chain_id)?;
-            follower.chain_id = Some(head.chain_id.clone());
-            follower.ledger = Some(LedgerVerifier::new(&head.chain_id));
-        }
-    }
+    adopt_chain_id(shared, &head.chain_id).await?;
     let mut added = 0_u64;
     loop {
         let next = shared.read().await.store.block_count();
@@ -511,42 +560,111 @@ async fn sync_from(
                 blocks.len()
             );
         }
+        added += append_page(shared, next, blocks, &head.genesis_hash).await?;
+    }
+}
 
-        let mut follower = shared.write().await;
-        let chain_id = follower.chain_id.clone().unwrap_or_default();
-        if next == 0 && blocks[0].hash != head.genesis_hash {
-            bail!("peer's block 0 does not match its advertised genesis hash");
-        }
-        let mut verified = Vec::with_capacity(blocks.len());
-        let mut failure = None;
-        let clock_ms = Utc::now().timestamp_millis();
-        for (offset, block) in blocks.into_iter().enumerate() {
-            let position = next + offset as u64;
-            let checked = follower
-                .ledger
-                .as_ref()
-                .map_or(Ok(()), |ledger| ledger.check_block_time(&block, clock_ms))
-                .and_then(|()| follower.verify_and_apply(position, &block, &chain_id));
-            match checked {
-                Ok(()) => {
-                    follower.tip = Some(block.clone());
-                    verified.push(block);
-                }
-                Err(error) => {
-                    failure = Some(error.context(format!("block at position {position} rejected")));
-                    break;
-                }
+/// An empty store takes the chain id of the peer or archive it syncs from.
+async fn adopt_chain_id(shared: &Shared, chain_id: &str) -> Result<()> {
+    let mut follower = shared.write().await;
+    if follower.chain_id.is_none() {
+        follower.store.set_chain_id(chain_id)?;
+        follower.chain_id = Some(chain_id.to_owned());
+        follower.ledger = Some(LedgerVerifier::new(chain_id));
+    }
+    Ok(())
+}
+
+/// Verify `blocks` for the positions from `next` on and store the verified
+/// ones: the only way blocks enter the store, from a peer or the archive.
+/// Returns the number stored, or the first rejection.
+async fn append_page(
+    shared: &Shared,
+    next: u64,
+    blocks: Vec<Block>,
+    genesis_hash: &str,
+) -> Result<u64> {
+    let mut follower = shared.write().await;
+    let chain_id = follower.chain_id.clone().unwrap_or_default();
+    if next == 0 && blocks[0].hash != genesis_hash {
+        bail!("peer's block 0 does not match its advertised genesis hash");
+    }
+    let mut verified = Vec::with_capacity(blocks.len());
+    let mut failure = None;
+    let clock_ms = Utc::now().timestamp_millis();
+    for (offset, block) in blocks.into_iter().enumerate() {
+        let position = next + offset as u64;
+        let checked = follower
+            .ledger
+            .as_ref()
+            .map_or(Ok(()), |ledger| ledger.check_block_time(&block, clock_ms))
+            .and_then(|()| follower.verify_and_apply(position, &block, &chain_id));
+        match checked {
+            Ok(()) => {
+                follower.tip = Some(block.clone());
+                verified.push(block);
+            }
+            Err(error) => {
+                failure = Some(error.context(format!("block at position {position} rejected")));
+                break;
             }
         }
-        follower.store.append(next, &verified)?;
-        added += verified.len() as u64;
-        if let Some(error) = failure {
-            // The ledger may hold a partially applied block: rebuild it from
-            // the verified store before reporting the rejection.
-            follower.replay_local()?;
-            return Err(error);
-        }
     }
+    follower.store.append(next, &verified)?;
+    if let Some(error) = failure {
+        // The ledger may hold a partially applied block: rebuild it from
+        // the verified store before reporting the rejection.
+        follower.replay_local()?;
+        return Err(error);
+    }
+    Ok(verified.len() as u64)
+}
+
+/// First sync of an empty store from the chain archive (`archive.rs`),
+/// unpacked into a directory next to the store that is deleted afterwards.
+/// Returns the number of blocks verified.
+async fn import_archive(shared: &Shared, url: &str, store_path: &Path) -> Result<u64> {
+    let mut dir = OsString::from(store_path.as_os_str());
+    dir.push(".archive");
+    let dir = PathBuf::from(dir);
+    let _ = std::fs::remove_dir_all(&dir);
+    tracing::info!(%url, "first sync: downloading the chain archive");
+    let result = import_pages(shared, url, &dir).await;
+    let _ = std::fs::remove_dir_all(&dir);
+    result
+}
+
+async fn import_pages(shared: &Shared, url: &str, dir: &Path) -> Result<u64> {
+    let (head, pages) = archive::fetch(url, dir).await?;
+    let expected = shared.read().await.expect_chain_id.clone();
+    if expected.as_deref() != Some(head.chain_id.as_str()) {
+        bail!("the archive holds chain {}", head.chain_id);
+    }
+    shared.write().await.archive_block_count = Some(head.block_count);
+    adopt_chain_id(shared, &head.chain_id).await?;
+    for (start, page) in pages {
+        let next = shared.read().await.store.block_count();
+        if start != next {
+            bail!("the archive has no page for position {next}");
+        }
+        let blocks: Vec<Block> = serde_json::from_slice(&std::fs::read(&page)?)
+            .with_context(|| format!("invalid {}", page.display()))?;
+        if blocks.is_empty() || blocks.len() as u64 > VERIFY_PAGE {
+            bail!("{} holds {} blocks", page.display(), blocks.len());
+        }
+        append_page(shared, next, blocks, &head.genesis_hash).await?;
+    }
+    let follower = shared.read().await;
+    if follower.store.block_count() != head.block_count || follower.tip_hash() != head.tip_hash {
+        bail!(
+            "the archive's head.json reports {} blocks with tip {}, but its pages end at {} blocks with tip {}",
+            head.block_count,
+            head.tip_hash,
+            follower.store.block_count(),
+            follower.tip_hash()
+        );
+    }
+    Ok(head.block_count)
 }
 
 // ── Read-only RPC ───────────────────────────────────────────────────────────
@@ -657,19 +775,34 @@ struct NodeStatus {
     last_sync_at: Option<DateTime<Utc>>,
     last_error: Option<String>,
     ledger: Option<LedgerReport>,
+    /// Best known block count of the network, for progress: the largest
+    /// count of a compatible peer, else the chain archive's.
+    target_block_count: Option<u64>,
+    version: &'static str,
 }
 
 async fn rpc_status(State(shared): State<Shared>) -> Json<NodeStatus> {
     let follower = shared.read().await;
+    let head = head_of(&follower);
+    let target_block_count = follower
+        .peer_status
+        .iter()
+        .filter(|peer| matches!(peer.state, "in_sync" | "behind" | "ahead"))
+        .filter_map(|peer| peer.block_count)
+        .max()
+        .or(follower.archive_block_count)
+        .map(|count| count.max(head.block_count));
     Json(NodeStatus {
         role: "follower",
         produces_blocks: false,
         can_mint_native_anet: false,
-        head: head_of(&follower),
+        head,
         peers: follower.peer_status.clone(),
         last_sync_at: follower.last_sync_at,
         last_error: follower.last_error.clone(),
         ledger: follower.ledger.as_ref().map(LedgerVerifier::report),
+        target_block_count,
+        version: crate::VERSION,
     })
 }
 
@@ -990,8 +1123,11 @@ mod tests {
     use chrono::{Duration, TimeZone, Utc};
     use tokio::sync::RwLock;
 
-    use super::{rpc_health, Follower, FollowerStore, Shared};
-    use crate::{block::Block, ledger::LedgerVerifier, state::SyncHead};
+    use axum::{routing::get, Router};
+    use sha2::{Digest, Sha256};
+
+    use super::{import_archive, rpc_health, Follower, FollowerStore, Shared};
+    use crate::{archive::tests::tar_gz, block::Block, ledger::LedgerVerifier, state::SyncHead};
 
     const CHAIN: &str = "anet-follower-test";
 
@@ -1052,6 +1188,7 @@ mod tests {
             synced: false,
             producer: None,
             seen_signed: false,
+            archive_block_count: None,
         };
         follower.replay_local().unwrap();
         follower
@@ -1079,6 +1216,79 @@ mod tests {
             StatusCode::OK
         );
         let _ = std::fs::remove_dir_all(path);
+    }
+
+    /// Serves `blocks` as a chain archive (`SHA256SUMS` and an unsorted
+    /// `history.tar.gz`) on a local port; returns the archive's URL.
+    async fn serve_archive(blocks: &[Block], listed_sha256: Option<String>) -> String {
+        let tip = blocks.last().unwrap();
+        let head = serde_json::to_vec(&SyncHead {
+            chain_id: CHAIN.to_owned(),
+            genesis_hash: blocks[0].hash.clone(),
+            tip_height: Some(tip.block_height),
+            tip_hash: tip.hash.clone(),
+            block_count: blocks.len() as u64,
+        })
+        .unwrap();
+        let pages: Vec<(String, Vec<u8>)> = blocks
+            .chunks(256)
+            .enumerate()
+            .map(|(n, page)| {
+                (
+                    format!("./page-{:06}.json", n * 256),
+                    serde_json::to_vec(page).unwrap(),
+                )
+            })
+            .collect();
+        let mut entries = vec![("./head.json", b'0', head.as_slice())];
+        entries.extend(
+            pages
+                .iter()
+                .rev()
+                .map(|(name, page)| (name.as_str(), b'0', page.as_slice())),
+        );
+        let tarball = tar_gz(&entries, None);
+        let sha256 = listed_sha256.unwrap_or_else(|| hex::encode(Sha256::digest(&tarball)));
+        let sums = format!("{sha256}  history.tar.gz\n");
+        let app = Router::new()
+            .route("/a/SHA256SUMS", get(move || async move { sums }))
+            .route("/a/history.tar.gz", get(move || async move { tarball }));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}/a/history.tar.gz", listener.local_addr().unwrap());
+        tokio::spawn(async move { axum::serve(listener, app).await });
+        url
+    }
+
+    #[tokio::test]
+    async fn archive_pages_are_verified_like_pages_from_peers() {
+        let blocks = chain(300);
+        let import = |blocks: Vec<Block>, sha256: Option<String>| async move {
+            let path = temp_path("archive");
+            let mut node = follower(&path);
+            node.expect_chain_id = Some(CHAIN.to_owned());
+            let shared: Shared = Arc::new(RwLock::new(node));
+            let url = serve_archive(&blocks, sha256).await;
+            let result = import_archive(&shared, &url, &path).await;
+            assert!(!std::path::PathBuf::from(format!("{}.archive", path.display())).exists());
+            let stored = shared.read().await.store.block_count();
+            let _ = std::fs::remove_dir_all(&path);
+            (result.map_err(|error| format!("{error:#}")), stored)
+        };
+
+        assert_eq!(import(blocks.clone(), None).await, (Ok(300), 300));
+
+        // A block that fails verification ends the import; the blocks verified
+        // before it stay and the node continues from peers.
+        let mut tampered = blocks.clone();
+        tampered[260].block_event = Some("tampered".to_owned());
+        let (result, stored) = import(tampered, None).await;
+        assert!(result.unwrap_err().contains("position 260 rejected"));
+        assert_eq!(stored, 260);
+
+        // A download that does not match SHA256SUMS is not unpacked.
+        let (result, stored) = import(blocks, Some("0".repeat(64))).await;
+        assert!(result.unwrap_err().contains("SHA256SUMS lists"));
+        assert_eq!(stored, 0);
     }
 
     #[test]

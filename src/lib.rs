@@ -2,6 +2,7 @@
 //! (`src/main.rs`) and the phone library (`mobile/`) are built on it.
 
 pub mod activation;
+pub mod archive;
 mod attribution;
 pub mod authority;
 mod bitcoin;
