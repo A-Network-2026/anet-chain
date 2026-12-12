@@ -43,6 +43,8 @@ use crate::{
 pub const MAX_PEERS: usize = 16;
 /// Longest wait before checking a peer that keeps failing again.
 const MAX_BACKOFF: Duration = Duration::from_secs(30 * 60);
+/// A peer whose head takes longer counts as unreachable for this pass.
+const HEAD_TIMEOUT: Duration = Duration::from_secs(10);
 const META_CHAIN_ID: &str = "chain_id";
 /// Public mainnet nodes: the standby follower, then the producer. Peers that
 /// report the same tip are tried in this order, which spares the producer.
@@ -523,10 +525,10 @@ async fn sync_pass(shared: &Shared, client: &reqwest::Client, interval: Duration
             let (client, peer) = (client.clone(), url.clone());
             let head = tokio::spawn(async move {
                 if skip {
-                    None
-                } else {
-                    Some(fetch_head(&client, &peer).await)
+                    return None;
                 }
+                let head = tokio::time::timeout(HEAD_TIMEOUT, fetch_head(&client, &peer)).await;
+                Some(head.unwrap_or_else(|_| Err(anyhow!("no answer within {HEAD_TIMEOUT:?}"))))
             });
             (url, last, head)
         })
@@ -554,6 +556,8 @@ async fn sync_pass(shared: &Shared, client: &reqwest::Client, interval: Duration
             }),
         }
     }
+    // Shown while blocks download (target_block_count needs the peers' heads).
+    shared.write().await.peer_status = statuses.clone();
 
     candidates.sort_by(|a, b| b.1.block_count.cmp(&a.1.block_count));
     let mut result = Ok(0);
