@@ -12,3 +12,7 @@
 
 # Live operator config with credentials (keep local only)
 scripts/payout-automation/config.live.local.json
+
+# Windows installer inputs and output (packaging/windows/installer.iss, built by CI)
+/packaging/windows/anet-node.exe
+/packaging/windows/anet-node-setup.exe

@@ -20,8 +20,9 @@ jobs:
         with:
           persist-credentials: false
       - run: rustup show
-      - run: cargo fmt --check
-      - run: cargo clippy --release --locked --all-targets -- -D warnings
+      - run: cargo fmt --all --check
+      - run: cargo clippy --release --locked --workspace --all-targets -- -D warnings
+      - run: cargo test --release --locked -p anet-node-mobile
 
   node:
     strategy:
@@ -60,6 +61,98 @@ jobs:
         with:
           name: anet-node-Android
           path: target/aarch64-linux-android/release/anet-private-mainnet
+          if-no-files-found: error
+
+  # Windows installer (packaging/windows/installer.iss): built from the Windows
+  # binary above, then installed, run, checked and removed on a clean runner.
+  windows-installer:
+    needs: node
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: anet-node-Windows
+          path: bin
+      - name: Build the installer
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $version = (Select-String -Path Cargo.toml -Pattern '^version = "(.+)"' | Select-Object -First 1).Matches[0].Groups[1].Value
+          Copy-Item bin\anet-private-mainnet.exe packaging\windows\anet-node.exe
+          $iscc = "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe"
+          if (-not (Test-Path $iscc)) { choco install innosetup -y --no-progress }
+          & $iscc /Q "/DAppVersion=$version" packaging\windows\installer.iss
+          if ($LASTEXITCODE -ne 0) { throw "ISCC failed with exit code $LASTEXITCODE" }
+      - name: Install, run and uninstall
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $setup = Start-Process packaging\windows\anet-node-setup.exe -ArgumentList '/VERYSILENT', '/SUPPRESSMSGBOXES', '/NORESTART' -Wait -PassThru
+          if ($setup.ExitCode -ne 0) { throw "setup exited with $($setup.ExitCode)" }
+          $app = Join-Path $env:LOCALAPPDATA 'Programs\A Network Node'
+          $exe = Join-Path $app 'anet-node.exe'
+          & $exe --version
+          $shortcut = Join-Path ([Environment]::GetFolderPath('Programs')) 'A Network Node.lnk'
+          if (-not (Test-Path $shortcut)) { throw "no Start menu shortcut at $shortcut" }
+          # Desktop mode: no arguments, as the shortcut starts it.
+          $env:ANET_NO_BROWSER = '1'
+          $node = Start-Process $exe -WindowStyle Hidden -PassThru
+          $ok = $false
+          for ($i = 0; $i -lt 60 -and -not $ok; $i++) {
+            Start-Sleep -Seconds 2
+            try {
+              $page = Invoke-WebRequest http://127.0.0.1:9090/ -UseBasicParsing -TimeoutSec 5
+              $ok = $page.StatusCode -eq 200 -and $page.Content -match 'A Network'
+            } catch { }
+          }
+          if (-not $ok) { Stop-Process -Id $node.Id -Force -ErrorAction SilentlyContinue; throw 'the dashboard did not answer on 127.0.0.1:9090' }
+          $health = Invoke-WebRequest http://127.0.0.1:9090/health -UseBasicParsing -SkipHttpErrorCheck -TimeoutSec 5
+          if ($health.Content -notmatch '"role":"follower"') { throw "unexpected /health answer: $($health.Content)" }
+          Write-Host "dashboard 200, /health $($health.StatusCode): $($health.Content)"
+          Stop-Process -Id $node.Id -Force
+          Start-Process (Join-Path $app 'unins000.exe') -ArgumentList '/VERYSILENT', '/SUPPRESSMSGBOXES', '/NORESTART' -Wait
+          for ($i = 0; $i -lt 30 -and (Test-Path $exe); $i++) { Start-Sleep -Seconds 2 }
+          if (Test-Path $exe) { throw 'the uninstaller left anet-node.exe' }
+          if (Test-Path $shortcut) { throw 'the uninstaller left the Start menu shortcut' }
+          Write-Host 'installed, ran and uninstalled'
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: anet-node-windows-setup
+          path: packaging/windows/anet-node-setup.exe
+          if-no-files-found: error
+
+  # Node library of the A Network app (mobile/): Android .so files, 16 KB aligned.
+  mobile-android:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - run: rustup show
+      - run: cd ~ && cargo +stable install cargo-ndk --version 4.1.2 --locked
+      - run: mobile/build-android.sh
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: anet-node-mobile-android
+          path: target/mobile-dist/android
+          if-no-files-found: error
+
+  # Node library of the A Network app (mobile/): iOS xcframework, device and simulator.
+  mobile-ios:
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - run: rustup show
+      - run: mobile/build-ios.sh
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: anet-node-mobile-ios
+          path: target/mobile-dist/ios
           if-no-files-found: error
 
   sdk:
@@ -103,7 +196,7 @@ jobs:
   # A version tag (v*) publishes the tested binaries as an ANET Core release.
   release:
     if: startsWith(github.ref, 'refs/tags/v')
-    needs: [lint, node, sdk, android, sbom]
+    needs: [lint, node, sdk, android, sbom, windows-installer, mobile-android, mobile-ios]
     runs-on: ubuntu-latest
     permissions:
       contents: write     # create the release
@@ -126,13 +219,19 @@ jobs:
             chmod +x "anet-node-$os"/*
             tar -czf "anet-core-$TAG-$name.tar.gz" -C "anet-node-$os" .
           done
-          sha256sum anet-core-*.tar.gz > SHA256SUMS
+          cp anet-node-windows-setup/anet-node-setup.exe "anet-core-$TAG-windows-x86_64-setup.exe"
+          tar -czf "anet-node-mobile-$TAG-android.tar.gz" -C anet-node-mobile-android jniLibs
+          chmod +x anet-node-mobile-ios/AnetNode.xcframework/*/AnetNode.framework/AnetNode
+          (cd anet-node-mobile-ios && zip -qry "../anet-node-mobile-$TAG-ios.zip" AnetNode.xcframework)
+          sha256sum anet-core-*.tar.gz anet-core-*-setup.exe anet-node-mobile-* > SHA256SUMS
           mv "sbom/anet-core-$TAG-sbom.cdx.json" .
       # Signed SLSA build provenance for every published file (docs/RELEASE_VERIFICATION.md).
       - uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
         with:
           subject-path: |
             dist/anet-core-*.tar.gz
+            dist/anet-core-*-setup.exe
+            dist/anet-node-mobile-*
             dist/SHA256SUMS
             dist/anet-core-*-sbom.cdx.json
       - name: Publish
@@ -142,6 +241,6 @@ jobs:
         run: |
           set -e
           cd dist
-          gh release create "$TAG" anet-core-*.tar.gz SHA256SUMS "anet-core-$TAG-sbom.cdx.json" --repo "$GITHUB_REPOSITORY" \
+          gh release create "$TAG" anet-core-*.tar.gz anet-core-*-setup.exe anet-node-mobile-* SHA256SUMS "anet-core-$TAG-sbom.cdx.json" --repo "$GITHUB_REPOSITORY" \
             --title "ANET Core $TAG" \
-            --notes "Reference node for A Network Layer 1, built and tested by CI. Check downloads against SHA256SUMS and their build provenance: docs/RELEASE_VERIFICATION.md. Run a node: docs/NODE_OPERATOR_GUIDE.md"
+            --notes "Reference node for A Network Layer 1, built and tested by CI. Check downloads against SHA256SUMS and their build provenance: docs/RELEASE_VERIFICATION.md. Windows: anet-core-$TAG-windows-x86_64-setup.exe installs A Network Node. Run a node: https://a-network.net/node/ and docs/NODE_OPERATOR_GUIDE.md"
