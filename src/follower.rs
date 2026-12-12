@@ -18,8 +18,8 @@ use std::{
 use anyhow::{anyhow, bail, Context, Result};
 use axum::{
     extract::{Path as UrlPath, Query, State},
-    http::StatusCode,
-    response::{IntoResponse, Response},
+    http::{header, StatusCode},
+    response::{Html, IntoResponse, Response},
     routing::get,
     Json, Router,
 };
@@ -730,6 +730,7 @@ async fn import_pages(shared: &Shared, url: &str, dir: &Path) -> Result<u64> {
 
 fn rpc_router(shared: Shared) -> Router {
     Router::new()
+        .route("/", get(rpc_dashboard))
         .route("/health", get(rpc_health))
         .route("/sync/head", get(rpc_sync_head))
         .route("/blocks", get(rpc_blocks))
@@ -756,6 +757,23 @@ fn rpc_router(shared: Shared) -> Router {
         .route("/creator-nft/listings", get(rpc_creator_nft_listings))
         .route("/network/seeds", get(rpc_seeds))
         .with_state(shared)
+}
+
+/// The dashboard: one self-contained page that reads `/node/status` and asks
+/// GitHub for the latest release.
+async fn rpc_dashboard() -> impl IntoResponse {
+    const POLICY: &str =
+        "default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; \
+        img-src data:; connect-src 'self' https://api.github.com; base-uri 'none'; \
+        form-action 'none'; frame-ancestors 'none'";
+    (
+        [
+            (header::CONTENT_SECURITY_POLICY, POLICY),
+            (header::X_CONTENT_TYPE_OPTIONS, "nosniff"),
+            (header::REFERRER_POLICY, "no-referrer"),
+        ],
+        Html(include_str!("dashboard.html")),
+    )
 }
 
 fn head_of(follower: &Follower) -> SyncHead {

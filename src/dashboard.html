@@ -1,0 +1,299 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<meta name="theme-color" content="#ffffff">
+<title>A Network node</title>
+<link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24'%3E%3Ccircle cx='12' cy='12' r='12' fill='%232f6bff'/%3E%3Cpath d='M8.5 16.2L12 7.6l3.5 8.6M9.7 13.6h4.6' fill='none' stroke='%23fff' stroke-width='2' stroke-linecap='round' stroke-linejoin='round'/%3E%3C/svg%3E">
+<style>
+/* A few rules of a-network.net (assets/css/anet-ui.css), inline: this page loads nothing else. */
+:root {
+  --soft: #f3f5f8; --soft-2: #f8f9fb; --line: #eef1f5; --line-2: #e3e7ee;
+  --text: #0b1220; --muted: #5b6476; --label: #6b7385; --faint: #9aa3b2;
+  --blue: #2f6bff; --blue-2: #1d4ed8; --blue-soft: #eef3ff;
+  --green: #067647; --green-soft: #ecfdf3; --red: #b42318; --red-soft: #fef3f2;
+  --radius: 22px;
+  --shadow: 0 1px 2px rgba(16, 24, 40, 0.04), 0 10px 30px rgba(16, 24, 40, 0.06);
+  --shadow-pop: 0 16px 48px rgba(16, 24, 40, 0.18);
+  --font: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, "Helvetica Neue", Arial, sans-serif;
+  --mono: ui-monospace, "SF Mono", SFMono-Regular, Menlo, Consolas, monospace;
+}
+*, *::before, *::after { box-sizing: border-box; }
+[hidden] { display: none !important; }
+body { margin: 0; font: 16px/1.5 var(--font); color: var(--text); background: #fff; -webkit-font-smoothing: antialiased; }
+a { color: var(--blue-2); text-decoration: none; }
+a:hover { text-decoration: underline; }
+:focus-visible { outline: 3px solid rgba(47, 107, 255, 0.45); outline-offset: 2px; }
+code, .mono { font-family: var(--mono); overflow-wrap: anywhere; }
+.page { max-width: 640px; margin: 0 auto; padding: 0 16px 32px; }
+.page-hero { position: relative; isolation: isolate; padding: 28px 0 20px; text-align: center; }
+.page-hero::before { content: ""; position: absolute; z-index: -1; inset: -64px 0 auto; height: 300px; background: radial-gradient(closest-side, rgba(47, 107, 255, 0.13), rgba(47, 107, 255, 0)); pointer-events: none; }
+.blob { display: grid; place-items: center; width: 56px; height: 56px; margin: 0 auto 12px; border-radius: 50%; background: radial-gradient(circle at 30% 25%, #8fb2ff 0%, #2f6bff 46%, #1d4ed8 100%); box-shadow: 0 12px 28px rgba(47, 107, 255, 0.32), inset 0 -6px 14px rgba(13, 40, 140, 0.25); }
+h1 { margin: 0; font-size: clamp(28px, 7.4vw, 36px); line-height: 1.15; font-weight: 750; letter-spacing: -0.025em; }
+.lead { margin: 8px auto 0; color: var(--muted); }
+.chips { display: flex; flex-wrap: wrap; justify-content: center; gap: 8px; margin: 14px 0 0; padding: 0; list-style: none; }
+.chips > li { display: inline-flex; align-items: center; gap: 6px; min-height: 30px; padding: 4px 12px; font-size: 13px; font-weight: 600; color: var(--blue-2); background: var(--blue-soft); border-radius: 999px; white-space: nowrap; }
+.chips > li.good { color: var(--green); background: var(--green-soft); }
+.chips > li.bad { color: var(--red); background: var(--red-soft); }
+.chips > li.plain { color: var(--muted); background: var(--soft); }
+.chips > li.live::before { content: ""; width: 7px; height: 7px; background: currentColor; border-radius: 50%; }
+.card { padding: 6px 20px; background: #fff; border: 1px solid var(--line); border-radius: var(--radius); box-shadow: var(--shadow); }
+.list { margin: 0; padding: 0; list-style: none; }
+.list > li { display: flex; align-items: center; gap: 12px; min-height: 52px; padding: 10px 0; border-top: 1px solid var(--line); }
+.list > li:first-child { border-top: 0; }
+.row-label { color: var(--muted); white-space: nowrap; }
+.row-value { margin-left: auto; text-align: right; font-variant-numeric: tabular-nums; overflow-wrap: anywhere; }
+.row-value.good { color: var(--green); font-weight: 600; }
+.row-value.bad { color: var(--red); font-weight: 600; }
+.foot { margin: 18px 0 0; font-size: 13px; color: var(--label); text-align: center; }
+.tip-btn { display: inline-grid; place-items: center; width: 40px; height: 40px; margin: -10px -8px -10px -4px; padding: 0; vertical-align: middle; color: var(--faint); background: none; border: 0; border-radius: 50%; cursor: pointer; }
+.tip-btn::before { content: "i"; display: grid; place-items: center; width: 20px; height: 20px; font: 700 12px/1 var(--font); border: 1.7px solid currentColor; border-radius: 50%; }
+.tip-btn:hover, .tip-btn[aria-expanded="true"] { color: var(--blue); }
+.tip-backdrop { position: fixed; inset: 0; z-index: 60; background: rgba(11, 18, 32, 0.32); }
+.tip { position: fixed; z-index: 70; left: 0; right: 0; bottom: 0; max-height: 80vh; overflow: auto; padding: 30px 22px 22px; font-size: 15px; line-height: 1.5; color: var(--text); background: #fff; border-radius: 24px 24px 0 0; box-shadow: 0 -12px 40px rgba(16, 24, 40, 0.18); }
+.tip::before { content: ""; position: absolute; top: 10px; left: 50%; width: 40px; height: 4px; margin-left: -20px; background: var(--line-2); border-radius: 2px; }
+.tip:focus { outline: none; }
+.tip h3 { margin: 0 40px 8px 0; font-size: 17px; font-weight: 700; }
+.tip p { margin: 8px 0 0; }
+.tip ul { margin: 0; padding-left: 18px; }
+.tip li { margin: 6px 0; }
+.tip li::marker { color: var(--faint); }
+.tip-close { position: absolute; top: 14px; right: 14px; width: 32px; height: 32px; padding: 0; font: 400 22px/1 var(--font); color: var(--muted); background: var(--soft); border: 0; border-radius: 50%; cursor: pointer; }
+@media (min-width: 600px) {
+  .tip-backdrop { display: none !important; }
+  .tip { right: auto; bottom: auto; width: 340px; max-height: calc(100vh - 24px); padding: 18px 20px; border: 1px solid var(--line); border-radius: 18px; box-shadow: var(--shadow-pop); }
+  .tip::before { display: none; }
+  .tip-close { top: 10px; right: 10px; }
+}
+</style>
+</head>
+<body>
+<main class="page">
+  <section class="page-hero">
+    <div class="blob" aria-hidden="true"><svg viewBox="0 0 24 24" width="38" height="38" fill="none"><path d="M8.5 16.2L12 7.6L15.5 16.2" stroke="#fff" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/><path d="M9.7 13.6H14.3" stroke="#fff" stroke-width="1.8" stroke-linecap="round"/></svg></div>
+    <h1>A Network node</h1>
+    <p class="lead">Checks every block. Never mines. <button type="button" class="tip-btn" aria-label="About this node" aria-expanded="false" aria-controls="tip-node"></button></p>
+    <ul class="chips" aria-label="Summary">
+      <li id="chip" class="live plain">Starting</li>
+      <li class="plain">Mainnet</li>
+      <li class="good">Free</li>
+    </ul>
+  </section>
+
+  <section class="card" aria-label="Node status">
+    <ul class="list">
+      <li><span class="row-label">Status <button type="button" class="tip-btn" aria-label="About the status" aria-expanded="false" aria-controls="tip-status"></button></span><span id="status" class="row-value">Starting</span></li>
+      <li><span class="row-label">Verified blocks <button type="button" class="tip-btn" aria-label="About verified blocks" aria-expanded="false" aria-controls="tip-blocks"></button></span><span id="blocks" class="row-value">–</span></li>
+      <li><span class="row-label">Latest block <button type="button" class="tip-btn" aria-label="About the latest block" aria-expanded="false" aria-controls="tip-latest"></button></span><span id="latest" class="row-value">–</span></li>
+      <li><span class="row-label">Peers in sync <button type="button" class="tip-btn" aria-label="About peers" aria-expanded="false" aria-controls="tip-peers"></button></span><span id="peers" class="row-value">–</span></li>
+      <li><span class="row-label">Version <button type="button" class="tip-btn" aria-label="About the version" aria-expanded="false" aria-controls="tip-version"></button></span><span id="version" class="row-value">–</span></li>
+      <li><span class="row-label">Update <button type="button" class="tip-btn" aria-label="About updates" aria-expanded="false" aria-controls="tip-update"></button></span><span id="update" class="row-value">–</span></li>
+    </ul>
+  </section>
+  <p class="foot"><a href="https://a-network.net" target="_blank" rel="noopener noreferrer">a-network.net</a> · <a href="https://github.com/A-Network-2026/anet-chain/blob/main/docs/NODE_OPERATOR_GUIDE.md" target="_blank" rel="noopener noreferrer">Node guide</a></p>
+</main>
+
+<div id="backdrop" class="tip-backdrop" hidden></div>
+
+<div id="tip-node" class="tip" role="dialog" aria-labelledby="tip-node-title" tabindex="-1" hidden>
+  <button type="button" class="tip-close" aria-label="Close">×</button>
+  <h3 id="tip-node-title">About this node</h3>
+  <ul>
+    <li>This program is an A Network node (ANET Core). It downloads the A Network blockchain, checks every block itself and keeps the verified copy on this device.</li>
+    <li>It never mines and never earns ANET or anything else. Mining stays the 6-hour session in the A Network app. Running a node and mining are free.</li>
+    <li>It holds no keys and no wallet and needs no account. It only reads from other nodes and cannot create, move or change ANET.</li>
+    <li>The first sync downloads the public chain archive (about 12 MB, from GitHub) and checks every block in it exactly as it checks blocks from other nodes. After that it asks other nodes for new blocks every minute.</li>
+    <li>This page reads the node's own status every 5 seconds. Closing the page does not stop the node, and the verified copy stays on this device for the next start.</li>
+  </ul>
+</div>
+
+<div id="tip-status" class="tip" role="dialog" aria-labelledby="tip-status-title" tabindex="-1" hidden>
+  <button type="button" class="tip-close" aria-label="Close">×</button>
+  <h3 id="tip-status-title">Status</h3>
+  <ul>
+    <li><strong>Starting</strong>: the node is opening its copy of the chain or contacting the network.</li>
+    <li><strong>Syncing N%</strong>: the node is downloading and checking blocks. N is the number of blocks it has verified, divided by the number of blocks in the network as reported by other nodes or the chain archive.</li>
+    <li><strong>Verified</strong>: the node has checked every block itself, its newest block is the newest block of at least one other node, and no other node reports more blocks.</li>
+    <li><strong>Error</strong>: the node could not reach any other node, or it rejected data that failed its checks. It keeps its verified copy and tries again every minute.</li>
+  </ul>
+  <p id="status-detail" class="mono" hidden></p>
+</div>
+
+<div id="tip-blocks" class="tip" role="dialog" aria-labelledby="tip-blocks-title" tabindex="-1" hidden>
+  <button type="button" class="tip-close" aria-label="Close">×</button>
+  <h3 id="tip-blocks-title">Verified blocks</h3>
+  <ul>
+    <li>The blocks this node has checked and stored, from the first block (genesis) on.</li>
+    <li>For every block it checks the block's hash and its link to the block before it, the signature of every transaction, and from height 44,677 the signature of the A Network block producer.</li>
+    <li>It replays every account and checks the ledger rules: no ANET is created outside sealed mining activation, and the supply never exceeds 21,000,000 ANET.</li>
+    <li>A block that fails any check is rejected and never stored, whether it came from the chain archive or from another node.</li>
+  </ul>
+</div>
+
+<div id="tip-latest" class="tip" role="dialog" aria-labelledby="tip-latest-title" tabindex="-1" hidden>
+  <button type="button" class="tip-close" aria-label="Close">×</button>
+  <h3 id="tip-latest-title">Latest block</h3>
+  <ul>
+    <li>The height and the first characters of the hash of the newest block this node has verified.</li>
+    <li>Compare them with the explorer at <a href="https://explorer.a-network.net/explorer" target="_blank" rel="noopener noreferrer">explorer.a-network.net</a>: the same height has the same hash on every honest node.</li>
+  </ul>
+</div>
+
+<div id="tip-peers" class="tip" role="dialog" aria-labelledby="tip-peers-title" tabindex="-1" hidden>
+  <button type="button" class="tip-close" aria-label="Close">×</button>
+  <h3 id="tip-peers-title">Peers in sync</h3>
+  <ul>
+    <li>The other nodes this node asks for new blocks, and how many of them report the same newest block as this node.</li>
+    <li>Their data is never trusted: every block is checked here before it is stored.</li>
+    <li>A node that does not answer is asked again later, less often the longer it stays down, so an offline node does not slow this one down.</li>
+  </ul>
+</div>
+
+<div id="tip-version" class="tip" role="dialog" aria-labelledby="tip-version-title" tabindex="-1" hidden>
+  <button type="button" class="tip-close" aria-label="Close">×</button>
+  <h3 id="tip-version-title">Version</h3>
+  <ul>
+    <li>The ANET Core version this node runs.</li>
+    <li>Release notes, downloads and how to check them: <a href="https://github.com/A-Network-2026/anet-chain/releases" target="_blank" rel="noopener noreferrer">ANET Core releases</a>.</li>
+  </ul>
+</div>
+
+<div id="tip-update" class="tip" role="dialog" aria-labelledby="tip-update-title" tabindex="-1" hidden>
+  <button type="button" class="tip-close" aria-label="Close">×</button>
+  <h3 id="tip-update-title">Update</h3>
+  <ul>
+    <li>When this page opens, it asks GitHub for the newest ANET Core release and compares it with the version of this node.</li>
+    <li>Nothing is installed automatically. To update, download the new version from the release page; the verified copy of the chain is kept.</li>
+    <li>GitHub sees this request like any website visit. The page sends nothing about your node.</li>
+  </ul>
+</div>
+
+<script>
+'use strict';
+const $ = (id) => document.getElementById(id);
+const backdrop = $('backdrop');
+let current = null;
+
+// (i) buttons: a bottom sheet on phones, a popover next to the button from 600px.
+function place() {
+  if (!current) return;
+  const style = current.tip.style;
+  style.left = style.top = '';
+  if (!matchMedia('(min-width: 600px)').matches) return;
+  const r = current.btn.getBoundingClientRect();
+  const w = current.tip.offsetWidth, h = current.tip.offsetHeight, below = r.bottom + 8;
+  style.left = Math.round(Math.max(12, Math.min(r.left + r.width / 2 - w / 2, document.documentElement.clientWidth - w - 12))) + 'px';
+  style.top = Math.round(below + h <= innerHeight - 12 ? below : Math.max(12, r.top - h - 8)) + 'px';
+}
+function closeTip(focus) {
+  if (!current) return;
+  const open = current;
+  current = null;
+  open.tip.hidden = backdrop.hidden = true;
+  open.btn.setAttribute('aria-expanded', 'false');
+  if (focus) open.btn.focus();
+}
+function openTip(btn) {
+  current = { btn, tip: $(btn.getAttribute('aria-controls')) };
+  btn.setAttribute('aria-expanded', 'true');
+  current.tip.hidden = backdrop.hidden = false;
+  place();
+  current.tip.focus();
+}
+document.addEventListener('click', (event) => {
+  const target = event.target instanceof Element ? event.target : null;
+  if (!target) return;
+  const btn = target.closest('.tip-btn');
+  if (btn) {
+    const same = current && current.btn === btn;
+    closeTip(same);
+    if (!same) openTip(btn);
+  } else if (target.closest('.tip-close')) {
+    closeTip(true);
+  } else if (current && !current.tip.contains(target)) {
+    closeTip(false);
+  }
+});
+document.addEventListener('keydown', (event) => {
+  if (event.key === 'Escape' && current) { event.preventDefault(); closeTip(true); }
+});
+addEventListener('resize', place);
+addEventListener('scroll', place, { passive: true });
+
+// Every value comes from the node or GitHub and is shown with textContent only.
+const number = (value) => Number(value).toLocaleString('en-US');
+let version = '';
+
+function render(status) {
+  const head = (status && status.head) || {};
+  const peers = status && Array.isArray(status.peers) ? status.peers : [];
+  const inSync = peers.filter((peer) => peer.state === 'in_sync').length;
+  const count = Number(head.block_count) || 0;
+  const target = Number(status && status.target_block_count) || 0;
+  let label = 'Starting', tone = 'plain', detail = '';
+  if (!status) {
+    [label, tone, detail] = ['Error', 'bad', 'This page cannot reach the node. It may have stopped: start it again.'];
+  } else if (count < target) {
+    [label, tone] = ['Syncing ' + Math.min(99, Math.floor((count * 100) / target)) + '%', ''];
+  } else if (inSync > 0) {
+    [label, tone] = ['Verified', 'good'];
+  } else if (status.last_error) {
+    [label, tone, detail] = ['Error', 'bad', String(status.last_error)];
+  }
+  $('status').textContent = $('chip').textContent = label;
+  $('status').className = 'row-value ' + tone;
+  $('chip').className = 'live ' + tone;
+  $('status-detail').textContent = detail;
+  $('status-detail').hidden = !detail;
+  document.title = label + ' · A Network node';
+  if (!status) return;
+  $('blocks').textContent = number(count);
+  $('latest').textContent = head.tip_hash ? number(head.tip_height) + ' · ' + String(head.tip_hash).slice(0, 12) + '…' : '–';
+  $('peers').textContent = peers.length ? inSync + ' of ' + peers.length : '–';
+  if (status.version && status.version !== version) {
+    version = String(status.version);
+    $('version').textContent = version;
+    checkUpdate();
+  }
+}
+
+async function poll() {
+  let status = null;
+  try {
+    const response = await fetch('/node/status', { cache: 'no-store' });
+    if (response.ok) status = await response.json();
+  } catch (_) { /* shown as Error */ }
+  render(status);
+  setTimeout(poll, 5000);
+}
+
+async function checkUpdate() {
+  const cell = $('update');
+  try {
+    const response = await fetch('https://api.github.com/repos/A-Network-2026/anet-chain/releases/latest', { headers: { Accept: 'application/vnd.github+json' } });
+    const tag = String((await response.json()).tag_name || '');
+    if (!/^v\d+\.\d+\.\d+$/.test(tag)) throw new Error('no release');
+    const latest = tag.slice(1).split('.').map(Number), ours = version.split('.').map(Number);
+    let newer = 0;
+    for (let i = 0; i < 3 && newer === 0; i++) newer = Math.sign(latest[i] - (ours[i] || 0));
+    cell.textContent = '';
+    if (newer > 0) {
+      const link = document.createElement('a');
+      link.href = 'https://github.com/A-Network-2026/anet-chain/releases/tag/' + tag;
+      link.target = '_blank';
+      link.rel = 'noopener noreferrer';
+      link.textContent = 'Update available ' + tag;
+      cell.append(link);
+    } else {
+      cell.textContent = 'Up to date';
+    }
+  } catch (_) {
+    cell.textContent = 'Unknown';
+  }
+}
+
+poll();
+</script>
+</body>
+</html>
