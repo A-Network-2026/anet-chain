@@ -397,9 +397,10 @@ pub async fn run(config: FollowerConfig) -> Result<()> {
     let first_mainnet_sync = follower.store.block_count() == 0
         && config.expect_chain_id.as_deref() == Some(MAINNET_CHAIN_ID);
     let client = http_client()?;
-    discover_peers(&mut follower, &client, config.max_peers).await;
     let shared: Shared = Arc::new(RwLock::new(follower));
 
+    // Listening before any download, so apps and the dashboard can follow
+    // the first sync from its first seconds.
     if let Some(bind) = config.rpc_bind {
         let listener = tokio::net::TcpListener::bind(bind)
             .await
@@ -412,6 +413,7 @@ pub async fn run(config: FollowerConfig) -> Result<()> {
             }
         });
     }
+    discover_peers(&shared, &client, config.max_peers).await;
 
     if let Some(url) = config.archive_url.as_deref().filter(|_| first_mainnet_sync) {
         let started = std::time::Instant::now();
@@ -463,11 +465,12 @@ pub async fn run(config: FollowerConfig) -> Result<()> {
 }
 
 /// Add peers advertised by known peers (`/network/seeds`), up to `max_peers`.
-async fn discover_peers(follower: &mut Follower, client: &reqwest::Client, max_peers: usize) {
-    if follower.peers.len() >= max_peers {
+async fn discover_peers(shared: &Shared, client: &reqwest::Client, max_peers: usize) {
+    let configured = shared.read().await.peers.clone();
+    if configured.len() >= max_peers {
         return;
     }
-    for peer in follower.peers.clone() {
+    for peer in configured {
         let url = format!("{}/network/seeds", peer.trim_end_matches('/'));
         let Ok(response) = client.get(&url).send().await else {
             continue;
@@ -475,6 +478,7 @@ async fn discover_peers(follower: &mut Follower, client: &reqwest::Client, max_p
         let Ok(seeds) = response.json::<SeedList>().await else {
             continue;
         };
+        let mut follower = shared.write().await;
         for seed in seeds.seeds {
             let seed = seed.trim().trim_end_matches('/').to_owned();
             let known = follower

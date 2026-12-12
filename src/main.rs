@@ -1,3 +1,5 @@
+mod desktop;
+
 use std::{net::SocketAddr, path::Path, path::PathBuf, sync::Arc};
 
 use anet_private_mainnet::{
@@ -110,10 +112,19 @@ async fn main() -> Result<()> {
     if let Some(command) = cli.wallet {
         return wallet_cli::run(command).await;
     }
+    // Like bitcoind: with no arguments the binary runs a mainnet node.
+    let desktop = std::env::args_os().len() == 1;
 
     dotenvy::dotenv().ok();
-    init_tracing();
+    init_tracing(if desktop {
+        desktop::LOG_FILTER
+    } else {
+        "info,anet_private_mainnet=info"
+    });
     validate_production_safety_flags()?;
+    if desktop {
+        return desktop::run(Duration::from_secs(verify_interval_seconds())).await;
+    }
 
     if cli.print_producer_address {
         let address = block::producer_address()
@@ -540,9 +551,8 @@ fn validate_epoch_seconds(epoch_seconds: u64) -> Result<u64> {
     Ok(epoch_seconds)
 }
 
-fn init_tracing() {
-    let filter =
-        std::env::var("RUST_LOG").unwrap_or_else(|_| "info,anet_private_mainnet=info".to_owned());
+fn init_tracing(default_filter: &str) {
+    let filter = std::env::var("RUST_LOG").unwrap_or_else(|_| default_filter.to_owned());
     tracing_subscriber::fmt()
         .with_env_filter(filter)
         .with_target(false)
