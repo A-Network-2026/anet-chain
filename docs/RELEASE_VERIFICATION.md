@@ -9,7 +9,10 @@ published by the `release` job of `.github/workflows/node-ci.yml` when a `v*` ta
 | `anet-core-<tag>-macos-arm64.tar.gz` | macOS on Apple silicon |
 | `anet-core-<tag>-windows-x86_64.tar.gz` | Windows, 64-bit x86 |
 | `anet-core-<tag>-android-aarch64.tar.gz` | Android phones (Termux), 64-bit ARM |
-| `SHA256SUMS` | SHA-256 of each archive |
+| `anet-core-<tag>-windows-x86_64-setup.exe` | Windows installer of A Network Node (from v0.8.0; not code-signed yet) |
+| `anet-node-mobile-<tag>-android.tar.gz` | Node library of the A Network Android app, `jniLibs/<abi>/libanet_node.so` (from v0.8.0) |
+| `anet-node-mobile-<tag>-ios.zip` | Node library of the A Network iOS app, `AnetNode.xcframework` (from v0.8.0) |
+| `SHA256SUMS` | SHA-256 of each file above |
 | `anet-core-<tag>-sbom.cdx.json` | Software bill of materials (CycloneDX) |
 
 A release that has the SBOM file also has signed build provenance for every file above.
@@ -43,7 +46,7 @@ These print `<file>: OK`. Anything else means the file is not the published one:
 Windows (PowerShell):
 
 ```powershell
-$file = 'anet-core-vX.Y.Z-windows-x86_64.tar.gz'
+$file = 'anet-core-vX.Y.Z-windows-x86_64-setup.exe'   # or the .tar.gz
 $expected = (Select-String -Path .\SHA256SUMS -SimpleMatch " $file").Line.Split(' ')[0]
 if ((Get-FileHash ".\$file" -Algorithm SHA256).Hash -eq $expected) { 'OK' } else { 'MISMATCH' }
 ```
