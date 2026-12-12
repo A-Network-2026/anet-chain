@@ -64,7 +64,7 @@ dependencies = [
 
 [[package]]
 name = "anet-node-mobile"
-version = "0.8.0"
+version = "0.8.1"
 dependencies = [
  "anet-private-mainnet",
  "anyhow",
@@ -73,7 +73,7 @@ dependencies = [
 
 [[package]]
 name = "anet-private-mainnet"
-version = "0.8.0"
+version = "0.8.1"
 dependencies = [
  "aes-gcm",
  "anyhow",

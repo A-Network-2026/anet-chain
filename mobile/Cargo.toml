@@ -1,6 +1,6 @@
 [package]
 name = "anet-node-mobile"
-version = "0.8.0"
+version = "0.8.1"
 edition = "2021"
 publish = false
 description = "C ABI of the A Network node for the A Network phone app (Android and iOS)"

@@ -5,7 +5,7 @@
 ;
 ; Built by CI (.github/workflows/node-ci.yml), with the release binary copied
 ; next to this file as anet-node.exe:
-;   ISCC.exe /DAppVersion=0.8.0 packaging\windows\installer.iss
+;   ISCC.exe /DAppVersion=0.8.1 packaging\windows\installer.iss
 ; Output: packaging\windows\anet-node-setup.exe
 
 #ifndef AppVersion

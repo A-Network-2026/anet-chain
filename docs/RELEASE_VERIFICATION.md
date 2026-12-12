@@ -9,9 +9,9 @@ published by the `release` job of `.github/workflows/node-ci.yml` when a `v*` ta
 | `anet-core-<tag>-macos-arm64.tar.gz` | macOS on Apple silicon |
 | `anet-core-<tag>-windows-x86_64.tar.gz` | Windows, 64-bit x86 |
 | `anet-core-<tag>-android-aarch64.tar.gz` | Android phones (Termux), 64-bit ARM |
-| `anet-core-<tag>-windows-x86_64-setup.exe` | Windows installer of A Network Node (from v0.8.0; not code-signed yet) |
-| `anet-node-mobile-<tag>-android.tar.gz` | Node library of the A Network Android app, `jniLibs/<abi>/libanet_node.so` (from v0.8.0) |
-| `anet-node-mobile-<tag>-ios.zip` | Node library of the A Network iOS app, `AnetNode.xcframework` (from v0.8.0) |
+| `anet-core-<tag>-windows-x86_64-setup.exe` | Windows installer of A Network Node (from v0.8.1; not code-signed yet) |
+| `anet-node-mobile-<tag>-android.tar.gz` | Node library of the A Network Android app, `jniLibs/<abi>/libanet_node.so` (from v0.8.1) |
+| `anet-node-mobile-<tag>-ios.zip` | Node library of the A Network iOS app, `AnetNode.xcframework` (from v0.8.1) |
 | `SHA256SUMS` | SHA-256 of each file above |
 | `anet-core-<tag>-sbom.cdx.json` | Software bill of materials (CycloneDX) |
 

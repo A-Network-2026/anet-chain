@@ -16,7 +16,7 @@ that the node fetches only new blocks, checking at most 3 peers per pass, every 
 | `int32_t anet_node_stop(void)` | 0 when stopped (waits up to 10 s), -1 on timeout |
 | `int32_t anet_node_is_running(void)` | 1 while running, 0 otherwise, also after a fatal error |
 | `int32_t anet_node_last_error(char *buf, int32_t len)` | full length of the last fatal error; copies it, NUL-terminated and cut to fit |
-| `const char *anet_node_version(void)` | ANET Core version, for example `0.8.0` |
+| `const char *anet_node_version(void)` | ANET Core version, for example `0.8.1` |
 
 The verified chain lives in `<data_dir>/store`; the app uses its cache directory, which is not backed up
 and can always be downloaded again. Status comes from the node's read-only RPC on
