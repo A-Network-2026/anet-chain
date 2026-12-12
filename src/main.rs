@@ -1,34 +1,9 @@
-mod activation;
-mod attribution;
-mod authority;
-mod bitcoin;
-mod block;
-mod bridge_vault;
-mod consensus;
-mod creator_nft;
-mod db;
-mod dex;
-mod domain;
-mod events;
-mod fee;
-mod follower;
-mod ledger;
-mod nft_identity;
-mod oracle;
-mod restore;
-mod rpc;
-mod session_commit;
-mod state;
-mod support;
-mod sync;
-mod token;
-mod transaction;
-mod validator_set;
-mod vesting;
-mod wallet;
-mod wallet_cli;
-
 use std::{net::SocketAddr, path::Path, path::PathBuf, sync::Arc};
+
+use anet_private_mainnet::{
+    activation, authority, block, consensus, consensus_enabled, db, follower, restore, rpc, state,
+    sync, validator_set, wallet_cli,
+};
 
 use anyhow::{Context, Result};
 use chrono::Utc;
@@ -561,18 +536,6 @@ fn validate_epoch_seconds(epoch_seconds: u64) -> Result<u64> {
     }
 
     Ok(epoch_seconds)
-}
-
-pub(crate) fn consensus_enabled() -> bool {
-    std::env::var("ANET_ENABLE_CONSENSUS")
-        .map(|value| {
-            let normalized = value.trim().to_ascii_lowercase();
-            !(normalized == "0"
-                || normalized == "false"
-                || normalized == "no"
-                || normalized == "off")
-        })
-        .unwrap_or(true)
 }
 
 fn init_tracing() {
