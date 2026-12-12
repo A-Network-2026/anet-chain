@@ -41,6 +41,8 @@ use crate::{
 };
 
 pub const MAX_PEERS: usize = 16;
+/// Longest wait before checking a peer that keeps failing again.
+const MAX_BACKOFF: Duration = Duration::from_secs(30 * 60);
 const META_CHAIN_ID: &str = "chain_id";
 /// Public mainnet nodes: the standby follower, then the producer. Peers that
 /// report the same tip are tried in this order, which spares the producer.
@@ -184,6 +186,23 @@ struct PeerStatus {
     tip_hash: Option<String>,
     detail: Option<String>,
     checked_at: DateTime<Utc>,
+    /// Failed checks in a row.
+    #[serde(skip)]
+    failures: u32,
+}
+
+impl PeerStatus {
+    /// After `failures` failed checks in a row, the next waits `interval`
+    /// times 2^(failures - 1), at most `MAX_BACKOFF`.
+    fn backing_off(&self, interval: Duration) -> bool {
+        let wait = interval
+            .saturating_mul(1 << self.failures.clamp(1, 16).saturating_sub(1))
+            .min(MAX_BACKOFF);
+        self.failures > 0
+            && (Utc::now() - self.checked_at)
+                .to_std()
+                .is_ok_and(|elapsed| elapsed < wait)
+    }
 }
 
 struct Follower {
@@ -278,6 +297,7 @@ impl Follower {
             tip_hash: Some(head.tip_hash.clone()),
             detail: None,
             checked_at: Utc::now(),
+            failures: 0,
         };
         let expected = self.chain_id.as_ref().or(self.expect_chain_id.as_ref());
         if expected.is_some_and(|chain_id| *chain_id != head.chain_id) {
@@ -410,7 +430,7 @@ pub async fn run(config: FollowerConfig) -> Result<()> {
     }
 
     loop {
-        let outcome = sync_pass(&shared, &client).await;
+        let outcome = sync_pass(&shared, &client, config.interval).await;
         {
             let mut follower = shared.write().await;
             follower.last_sync_at = Some(Utc::now());
@@ -481,26 +501,52 @@ struct SeedList {
 
 /// One pass: classify every peer, then sync from the furthest-ahead peer that
 /// serves valid blocks. Returns the number of blocks added.
-async fn sync_pass(shared: &Shared, client: &reqwest::Client) -> Result<u64> {
-    let peers = shared.read().await.peers.clone();
+///
+/// Heads are fetched concurrently. While another peer answers, a peer that
+/// failed recently is not checked again until its back-off ends, so a dead
+/// peer cannot hold up every pass.
+async fn sync_pass(shared: &Shared, client: &reqwest::Client, interval: Duration) -> Result<u64> {
+    let (peers, previous) = {
+        let follower = shared.read().await;
+        (follower.peers.clone(), follower.peer_status.clone())
+    };
+    let others_answer = previous.iter().any(|status| status.state != "unreachable");
+    let checks: Vec<_> = peers
+        .into_iter()
+        .map(|url| {
+            let last = previous.iter().find(|status| status.url == url).cloned();
+            let skip = others_answer && last.as_ref().is_some_and(|s| s.backing_off(interval));
+            let (client, peer) = (client.clone(), url.clone());
+            let head = tokio::spawn(async move {
+                if skip {
+                    None
+                } else {
+                    Some(fetch_head(&client, &peer).await)
+                }
+            });
+            (url, last, head)
+        })
+        .collect();
     let mut statuses = Vec::new();
     let mut candidates = Vec::new();
-    for url in peers {
-        match fetch_head(client, &url).await {
-            Ok(head) => {
+    for (url, last, head) in checks {
+        match head.await? {
+            None => statuses.extend(last),
+            Some(Ok(head)) => {
                 let status = shared.read().await.classify(&url, &head);
                 if status.state == "ahead" {
                     candidates.push((url, head));
                 }
                 statuses.push(status);
             }
-            Err(error) => statuses.push(PeerStatus {
+            Some(Err(error)) => statuses.push(PeerStatus {
                 url,
                 state: "unreachable",
                 block_count: None,
                 tip_hash: None,
                 detail: Some(format!("{error:#}")),
                 checked_at: Utc::now(),
+                failures: last.map_or(1, |last| last.failures.saturating_add(1)),
             }),
         }
     }
@@ -509,12 +555,17 @@ async fn sync_pass(shared: &Shared, client: &reqwest::Client) -> Result<u64> {
     let mut result = Ok(0);
     let mut synced = false;
     for (url, head) in candidates {
+        if synced {
+            // Compare the other peers with the tip just verified.
+            let status = shared.read().await.classify(&url, &head);
+            mark(&mut statuses, &url, status.state, status.detail);
+            continue;
+        }
         match sync_from(shared, client, &url, &head).await {
             Ok(added) => {
                 mark(&mut statuses, &url, "in_sync", None);
                 result = Ok(added);
                 synced = true;
-                break;
             }
             Err(error) => {
                 tracing::warn!(peer = %url, error = %format!("{error:#}"), "rejected data from peer");
@@ -1126,7 +1177,7 @@ mod tests {
     use axum::{routing::get, Router};
     use sha2::{Digest, Sha256};
 
-    use super::{import_archive, rpc_health, Follower, FollowerStore, Shared};
+    use super::{import_archive, rpc_health, Follower, FollowerStore, PeerStatus, Shared};
     use crate::{archive::tests::tar_gz, block::Block, ledger::LedgerVerifier, state::SyncHead};
 
     const CHAIN: &str = "anet-follower-test";
@@ -1289,6 +1340,28 @@ mod tests {
         let (result, stored) = import(blocks, Some("0".repeat(64))).await;
         assert!(result.unwrap_err().contains("SHA256SUMS lists"));
         assert_eq!(stored, 0);
+    }
+
+    #[test]
+    fn a_failing_peer_is_checked_less_often() {
+        let interval = std::time::Duration::from_secs(60);
+        let peer = |failures, seconds_ago| PeerStatus {
+            url: "p".to_owned(),
+            state: "unreachable",
+            block_count: None,
+            tip_hash: None,
+            detail: None,
+            checked_at: Utc::now() - Duration::seconds(seconds_ago),
+            failures,
+        };
+        assert!(!peer(0, 0).backing_off(interval));
+        // One failure: checked again on the next pass.
+        assert!(!peer(1, 61).backing_off(interval));
+        assert!(peer(2, 61).backing_off(interval));
+        assert!(!peer(2, 121).backing_off(interval));
+        // At most 30 minutes between checks.
+        assert!(peer(40, 1_790).backing_off(interval));
+        assert!(!peer(40, 1_810).backing_off(interval));
     }
 
     #[test]

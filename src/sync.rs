@@ -163,6 +163,9 @@ pub struct VerifyReport {
 pub(crate) fn http_client() -> Result<reqwest::Client> {
     reqwest::Client::builder()
         .timeout(Duration::from_secs(30))
+        // A peer that does not accept a connection quickly is down: fail
+        // fast instead of holding up a sync pass.
+        .connect_timeout(Duration::from_secs(5))
         .user_agent("anet-chain-verifier/0")
         .build()
         .context("failed to build verifier HTTP client")
