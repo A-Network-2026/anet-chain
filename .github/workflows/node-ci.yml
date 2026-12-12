@@ -223,7 +223,7 @@ jobs:
           tar -czf "anet-node-mobile-$TAG-android.tar.gz" -C anet-node-mobile-android jniLibs
           chmod +x anet-node-mobile-ios/AnetNode.xcframework/*/AnetNode.framework/AnetNode
           (cd anet-node-mobile-ios && zip -qry "../anet-node-mobile-$TAG-ios.zip" AnetNode.xcframework)
-          sha256sum anet-core-*.tar.gz anet-core-*-setup.exe anet-node-mobile-* > SHA256SUMS
+          sha256sum anet-core-*.tar.gz anet-core-*-setup.exe anet-node-mobile-*.tar.gz anet-node-mobile-*.zip > SHA256SUMS
           mv "sbom/anet-core-$TAG-sbom.cdx.json" .
       # Signed SLSA build provenance for every published file (docs/RELEASE_VERIFICATION.md).
       - uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
@@ -231,7 +231,8 @@ jobs:
           subject-path: |
             dist/anet-core-*.tar.gz
             dist/anet-core-*-setup.exe
-            dist/anet-node-mobile-*
+            dist/anet-node-mobile-*.tar.gz
+            dist/anet-node-mobile-*.zip
             dist/SHA256SUMS
             dist/anet-core-*-sbom.cdx.json
       - name: Publish
@@ -241,6 +242,6 @@ jobs:
         run: |
           set -e
           cd dist
-          gh release create "$TAG" anet-core-*.tar.gz anet-core-*-setup.exe anet-node-mobile-* SHA256SUMS "anet-core-$TAG-sbom.cdx.json" --repo "$GITHUB_REPOSITORY" \
+          gh release create "$TAG" anet-core-*.tar.gz anet-core-*-setup.exe anet-node-mobile-*.tar.gz anet-node-mobile-*.zip SHA256SUMS "anet-core-$TAG-sbom.cdx.json" --repo "$GITHUB_REPOSITORY" \
             --title "ANET Core $TAG" \
             --notes "Reference node for A Network Layer 1, built and tested by CI. Check downloads against SHA256SUMS and their build provenance: docs/RELEASE_VERIFICATION.md. Windows: anet-core-$TAG-windows-x86_64-setup.exe installs A Network Node. Run a node: https://a-network.net/node/ and docs/NODE_OPERATOR_GUIDE.md"
