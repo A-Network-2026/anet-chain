@@ -1,0 +1,16 @@
+[package]
+name = "anet-node-mobile"
+version = "0.8.0"
+edition = "2021"
+publish = false
+description = "C ABI of the A Network node for the A Network phone app (Android and iOS)"
+license = "MIT"
+
+[lib]
+name = "anet_node"
+crate-type = ["cdylib", "rlib"]
+
+[dependencies]
+anet-private-mainnet = { path = ".." }
+anyhow = "1.0"
+tokio = { version = "1.0", features = ["rt-multi-thread", "macros", "sync"] }

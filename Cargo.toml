@@ -1,6 +1,6 @@
 [package]
 name = "anet-private-mainnet"
-version = "0.7.4"
+version = "0.8.0"
 edition = "2021"
 
 [lib]
@@ -50,3 +50,9 @@ libc = "0.2"
 # Android (Termux) has no system OpenSSL to link against: build it from source.
 [target.'cfg(target_os = "android")'.dependencies]
 openssl = { version = "0.10", features = ["vendored"] }
+
+# The phone library (mobile/) builds on this crate. Plain `cargo build` and
+# `cargo test` here cover only the node.
+[workspace]
+members = [".", "mobile"]
+default-members = ["."]

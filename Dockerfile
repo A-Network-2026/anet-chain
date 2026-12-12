@@ -8,6 +8,8 @@ RUN apt-get update \
 
 COPY Cargo.toml Cargo.lock rust-toolchain.toml ./
 COPY src ./src
+# Workspace member: cargo needs its manifest even though only the node is built.
+COPY mobile ./mobile
 # `src/rpc.rs` embeds Revelation Block 0 assets via include_bytes!/include_str!
 # from ../config/genesis/revelation_block_0/, so the config dir must be present
 # at build time.
