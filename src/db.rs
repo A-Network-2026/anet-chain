@@ -800,14 +800,17 @@ pub async fn load_territory_colony_usage(
                 COUNT(DISTINCT r.room_key)::bigint AS room_count,
                 COUNT(DISTINCT m.user_id)::bigint AS active_chat_ants,
                 COUNT(m.id)::bigint AS message_count,
-                COALESCE(MAX(t.owner_label) FILTER (WHERE t.owner_rank = 1), 'No owner yet') AS top_owner_label
+                COALESCE(MAX(t.owner_label), 'No owner yet') AS top_owner_label
             FROM referral_chat_rooms r
             LEFT JOIN referral_group_messages m
                 ON m.room_key = r.room_key
             LEFT JOIN users u
                 ON u.id = r.owner_user_id
+            -- Only the top owner: joining every owner of a room name repeated each message once
+            -- per owner, inflating message counts and slowing the query past its timeout.
             LEFT JOIN top_owners t
                 ON t.room_name = COALESCE(NULLIF(TRIM(r.room_name), ''), 'Worker Ants')
+                AND t.owner_rank = 1
             WHERE COALESCE(NULLIF(TRIM(u.country), ''), 'Unknown') = $1
             GROUP BY 1
             ORDER BY room_count DESC, active_chat_ants DESC, room_name ASC
