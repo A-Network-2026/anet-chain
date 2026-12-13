@@ -3322,6 +3322,9 @@ async fn post_bridge_burn(
     if auth_wallet != sender_claim {
         return Err(unauthorized("auth wallet does not match sender".to_owned()));
     }
+    // Sealed with the export record so vault signers can check the wallet's signature themselves.
+    let sealed_auth = serde_json::to_string(&request.auth)
+        .map_err(|e| bad_request(format!("auth could not be encoded: {e}")))?;
 
     // Canonical EIP-712 deadline for the BSC-side release. All vault signers
     // must sign over this exact value so their sigs hash identically.
@@ -3360,6 +3363,27 @@ async fn post_bridge_burn(
             )));
         }
     };
+    if let Err(error) = state.seal_export_release(
+        &sender_claim,
+        request.amount_ants,
+        vec![
+            ("burn_id", row.burn_id.to_string()),
+            ("bsc_recipient", row.bsc_recipient.clone()),
+            ("token_symbol", row.token_symbol.clone()),
+            ("release_deadline", release_deadline.to_string()),
+            ("auth", sealed_auth),
+        ],
+    ) {
+        snapshot.restore(&mut state);
+        drop(state);
+        let reason = "the export record could not be sealed";
+        if let Err(e) = db::mark_bridge_burn_failed(chain_db.as_ref(), row.burn_id, reason).await {
+            tracing::error!(burn_id = row.burn_id, error = %e, "unsealed bridge burn not marked failed");
+        }
+        return Err(service_unavailable(format!(
+            "bridge burn could not be sealed: {error}"
+        )));
+    }
     drop(state);
 
     tracing::info!(

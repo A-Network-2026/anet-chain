@@ -2133,6 +2133,17 @@ impl NodeState {
         Ok(new_balance)
     }
 
+    /// Adds the release details of the export `bridge_burn_anet` queued last for `address`; see
+    /// [`seal_export_release`].
+    pub fn seal_export_release(
+        &mut self,
+        address: &str,
+        amount_ants: u64,
+        details: Vec<(&'static str, String)>,
+    ) -> Result<()> {
+        seal_export_release(&mut self.pending_events, address, amount_ants, details)
+    }
+
     /// One-shot legacy-derivation → secp-derivation wallet migration.
     /// Moves ALL balance (ants + activated + total_activated + sessions +
     /// asset balances) from `legacy` to `secp`, atomically. Used after the
@@ -5026,6 +5037,36 @@ fn export_eligibility_error(sessions: u64, bridge_funded: bool) -> Option<String
     ))
 }
 
+/// Adds `details` to the queued `NativeBurned` export record of `amount_ants` from `address` that
+/// has no burn id yet. The bridge seals the burn id, the BSC recipient and token, the release
+/// deadline and the wallet's signed request this way, so each vault signer checks a burn on its own
+/// node, signature included, before it signs a release. Not consensus: followers read only
+/// `address` and `amount_ants`.
+pub(crate) fn seal_export_release(
+    events: &mut [ChainEvent],
+    address: &str,
+    amount_ants: u64,
+    details: Vec<(&'static str, String)>,
+) -> Result<()> {
+    let amount = amount_ants.to_string();
+    let event = events
+        .iter_mut()
+        .rev()
+        .find(|event| {
+            let attr = |key: &str| event.attributes.get(key).map(String::as_str);
+            event.event_type == "NativeBurned"
+                && attr("reason") == Some("export")
+                && attr("address") == Some(address)
+                && attr("amount_ants") == Some(amount.as_str())
+                && attr("burn_id").is_none()
+        })
+        .ok_or_else(|| anyhow!("no queued export of {amount_ants} ants from {address}"))?;
+    for (key, value) in details {
+        event.attributes.insert(key.to_owned(), value);
+    }
+    Ok(())
+}
+
 /// Applies an L1 → external bridge burn to the account map: debits
 /// `amount_ants + fee_ants` from `normalized`, destroys `amount_ants` from
 /// L1 supply, and redistributes only the fee (validators, or the system fee
@@ -5390,6 +5431,88 @@ mod tests {
         assert!(msg.contains(&min.to_string()));
         assert!(msg.contains("wallet has 3"));
     }
+
+    #[test]
+    fn export_release_details_are_sealed_once_on_the_queued_record() {
+        use crate::events::ChainEvent;
+        let sender = "ANET1111111111111111111111111111111111AA";
+        let export = |amount: u64| {
+            ChainEvent::new("NativeBurned")
+                .attr("address", sender)
+                .attr("amount_ants", amount)
+                .attr("reason", "export")
+        };
+        let mut events = vec![
+            export(5),
+            ChainEvent::new("NetworkFee").attr("payer", sender),
+        ];
+        let details = |id: &str| {
+            vec![
+                ("burn_id", id.to_owned()),
+                (
+                    "bsc_recipient",
+                    "0x00000000000000000000000000000000000000aa".to_owned(),
+                ),
+            ]
+        };
+
+        assert!(super::seal_export_release(&mut events, sender, 6, details("7")).is_err());
+        super::seal_export_release(&mut events, sender, 5, details("7")).expect("sealed");
+        let sealed = &events[0].attributes;
+        assert_eq!(sealed.get("burn_id").map(String::as_str), Some("7"));
+        assert_eq!(sealed.get("amount_ants").map(String::as_str), Some("5"));
+        assert_eq!(sealed.get("reason").map(String::as_str), Some("export"));
+        assert!(!events[1].attributes.contains_key("burn_id"));
+        // One record backs one burn id.
+        assert!(super::seal_export_release(&mut events, sender, 5, details("8")).is_err());
+        events.push(export(5));
+        super::seal_export_release(&mut events, sender, 5, details("8")).expect("second burn");
+        assert_eq!(
+            events[0].attributes.get("burn_id").map(String::as_str),
+            Some("7")
+        );
+        assert_eq!(
+            events[2].attributes.get("burn_id").map(String::as_str),
+            Some("8")
+        );
+    }
+
+    /// The `auth` a bridge burn seals, byte for byte. anet-vault-signer's tests verify this same
+    /// string, so the node and the signers agree on the wallet signature scheme.
+    #[test]
+    fn sealed_bridge_burn_auth_matches_the_signer_vector() {
+        use crate::transaction::{
+            sign_action_for_test, verify_signed_action_authorization_for_payload,
+        };
+        let key = "11".repeat(32);
+        let at = chrono::DateTime::parse_from_rfc3339("2026-12-13T08:30:00.123456789Z")
+            .expect("time")
+            .with_timezone(&Utc);
+        let chain = crate::activation::CHAIN_ID;
+        let wallet =
+            sign_action_for_test(&key, "probe", 1, at, chain, serde_json::json!({})).wallet;
+        let payload = serde_json::json!({
+            "route": "bridge_burn",
+            "sender": wallet,
+            "bsc_recipient": "0x5a7a00000000000000000000000000000000beef",
+            "amount_ants": 123_456_789_u64,
+            "token_symbol": "ANET",
+            "network_fee_ants": 25_000_u64,
+        });
+        let auth = sign_action_for_test(
+            &key,
+            "bridge_burn",
+            9_007_199_254_740_993,
+            at,
+            chain,
+            payload.clone(),
+        );
+        verify_signed_action_authorization_for_payload("bridge_burn", &auth, chain, &payload)
+            .expect("valid");
+        assert_eq!(serde_json::to_string(&auth).expect("json"), SIGNER_VECTOR);
+    }
+
+    const SIGNER_VECTOR: &str = r#"{"wallet":"ANET46B53E98F3101794A79D423DB583DA02454C","nonce":9007199254740993,"timestamp":"2026-12-13T08:30:00.123456789Z","chain_id":"anet-private-mainnet-1","payload":{"amount_ants":123456789,"bsc_recipient":"0x5a7a00000000000000000000000000000000beef","network_fee_ants":25000,"route":"bridge_burn","sender":"ANET46B53E98F3101794A79D423DB583DA02454C","token_symbol":"ANET"},"signature":"2c2dd86915adde82e320a6143d3e807358da4f39977146c94d0871ef717a15a05b8a4f7351973b333f28afeabfa358f7c95a60d5f48457233d0b327544716f8600","action_hash":"69fffba115cd1adb9f373efc7046ec8f40fa43602bc9559157e6511dfc1331c1"}"#;
 
     #[test]
     fn bridge_burn_conserves_and_reduces_native_supply() {

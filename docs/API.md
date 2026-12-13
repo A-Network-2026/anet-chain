@@ -54,6 +54,7 @@ Notes:
 
 - Transfer, DEX, ANRC-20 and `.ant` mutation routes use signed payload authorization.
 - Each ANRC-20 operation seals its signed authorization in the block (`TokenTransferred` event, `op` and `auth` attributes), and every bridge export records a `NativeBurned` event, so follower nodes can verify token operations and native supply independently (see `docs/ANRC20_SPEC.md`).
+- A bridge burn (`POST /bridge/burn`) seals its release in its `NativeBurned` export record (from 0.8.2): `burn_id`, `bsc_recipient`, `token_symbol`, `release_deadline` and `auth`, the wallet's signed request. Each vault signer reads the record from its own node and checks the wallet's signature before it signs the BSC release, so it never relies on the producer's database.
 - Each `.ant` operation is sealed as an `AntDomain` event with its signed authorization; followers replay it with the same rules and check that the market escrow equals the open bids.
 - Seed phrase / private key transport is disabled for transaction authorization.
 - Explorer auth lifecycle actions now emit on-chain `AppActivity` events (`explorer_login_success`, `explorer_logout`, and consistent `explorer_login_rejected_*` outcomes) and are finalized in blocks as audit metadata.
