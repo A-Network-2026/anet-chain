@@ -3417,6 +3417,9 @@ impl NodeState {
         let activated_supply_ants = self.pending_activated_supply_ants;
         let pending_block_event = self.pending_block_event.clone();
         let mut events = self.pending_events.clone();
+        let reanchored = self
+            .vesting
+            .reanchor_stale_first_credits(&mut events, epoch_start.timestamp_millis());
 
         for transaction in &transactions {
             events.push(
@@ -3511,6 +3514,8 @@ impl NodeState {
         self.vesting_pending
             .prepare(block_height.saturating_add(1), &self.persisted_accounts);
         self.vesting = vesting;
+        // Later credits of these wallets carry the anchor this block sealed.
+        self.activation_anchors.extend(reanchored);
         self.validator_set.apply_block(&block);
         if self.validator_set.governs(block_height.saturating_add(1)) {
             self.eligible_miners = self.validator_set.validators();

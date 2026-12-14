@@ -460,6 +460,34 @@ impl Ledger {
         Ok(())
     }
 
+    /// Anchors each first credit in `events` that is more than an hour older
+    /// than the block (`MAX_ANCHOR_LEAD_MS`) to the block's start instead. The
+    /// producer anchors a first credit when it reads the backend; if no block
+    /// could seal it within the hour, `check_anchor` would refuse every block
+    /// until a restart. The anchor only moves later, so nothing unlocks
+    /// earlier. Returns each wallet and its new anchor.
+    pub fn reanchor_stale_first_credits(
+        &self,
+        events: &mut [ChainEvent],
+        block_start_ms: i64,
+    ) -> Vec<(String, i64)> {
+        let earliest = block_start_ms.saturating_sub(MAX_ANCHOR_LEAD_MS);
+        let mut moved = Vec::new();
+        for event in events {
+            let Some((address, anchor)) = credit_anchor(event) else {
+                continue;
+            };
+            if anchor >= earliest || self.anchors.contains_key(&address) {
+                continue;
+            }
+            event
+                .attributes
+                .insert("vesting_anchor_ms".to_owned(), block_start_ms.to_string());
+            moved.push((address, block_start_ms));
+        }
+        moved
+    }
+
     /// A credit's vesting anchor is the time of the wallet's first credit:
     /// sealed with that block, at most an hour before its window, and never
     /// moved later. Otherwise a producer could start the unlock clock in the
@@ -1291,6 +1319,39 @@ mod tests {
             total_activated_ants: ants,
             ..account(address, ants, 1_000)
         }
+    }
+
+    #[test]
+    fn a_first_credit_sealed_over_an_hour_late_is_anchored_to_its_block() {
+        let mut chain = Chain::new();
+        let now = ANCHOR + MONTH;
+        chain.activate(now);
+        let at = now + DAY_MS;
+        let start = at - 1_000;
+        let late = vec![credit_at(G, 500_000, start - 2 * 60 * 60 * 1000)];
+        let error = chain
+            .clone()
+            .seal(at, vec![], late.clone(), vec![mined(G, 500_000)])
+            .unwrap_err();
+        assert!(
+            error
+                .to_string()
+                .contains("anchored outside its block's time"),
+            "{error}"
+        );
+
+        // A keeps the anchor its first credit sealed.
+        let mut events = [late, vec![credit(A, 7)]].concat();
+        let moved = chain
+            .ledger
+            .reanchor_stale_first_credits(&mut events, start);
+        assert_eq!(moved, vec![(G.to_owned(), start)]);
+        assert_eq!(credit_anchor(&events[1]), Some((A.to_owned(), ANCHOR)));
+        events.truncate(1);
+        chain
+            .seal(at, vec![], events, vec![mined(G, 500_000)])
+            .unwrap();
+        assert_eq!(chain.ledger.anchors[G], start);
     }
 
     #[test]

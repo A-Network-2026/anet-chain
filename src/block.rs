@@ -165,30 +165,92 @@ struct BlockHashPayloadLegacyTx {
     fee_per_miner: u64,
 }
 
-/// Why PostgreSQL could not store this JSON exactly as sealed, if it could
-/// not: blocks are kept as JSONB, which refuses a NUL character and turns
-/// negative zero into zero. Either would leave a block unstorable, or stored
-/// with a hash that no longer matches, so such input is refused on admission.
-pub fn unstorable_json(value: &serde_json::Value) -> Option<&'static str> {
-    use serde_json::Value;
-    match value {
-        Value::String(text) if text.contains('\0') => Some("text must not contain a NUL character"),
-        Value::Number(number)
-            if number
-                .as_f64()
-                .is_some_and(|n| n == 0.0 && n.is_sign_negative()) =>
-        {
+/// Why PostgreSQL could not store this JSON text exactly as sealed, if it
+/// could not: blocks are kept as JSONB, which refuses a NUL character, turns
+/// negative zero into zero and writes a decimal of 1e16 or more without its
+/// exponent, so it reads back as an integer. Each would leave a block
+/// unstorable, or stored with a hash that no longer matches, so such input is
+/// refused on admission. Checked as the text is read, without building its
+/// JSON tree; `None` when the text is not JSON.
+pub fn unstorable_json(text: &[u8]) -> Option<&'static str> {
+    use serde::de::DeserializeSeed;
+    StorableJson
+        .deserialize(&mut serde_json::Deserializer::from_slice(text))
+        .ok()
+        .flatten()
+}
+
+#[derive(Clone, Copy)]
+struct StorableJson;
+
+impl<'de> serde::de::DeserializeSeed<'de> for StorableJson {
+    type Value = Option<&'static str>;
+
+    fn deserialize<D: serde::Deserializer<'de>>(self, json: D) -> Result<Self::Value, D::Error> {
+        json.deserialize_any(self)
+    }
+}
+
+impl<'de> serde::de::Visitor<'de> for StorableJson {
+    type Value = Option<&'static str>;
+
+    fn expecting(&self, formatter: &mut std::fmt::Formatter) -> std::fmt::Result {
+        formatter.write_str("JSON")
+    }
+
+    fn visit_unit<E: serde::de::Error>(self) -> Result<Self::Value, E> {
+        Ok(None)
+    }
+
+    fn visit_bool<E: serde::de::Error>(self, _: bool) -> Result<Self::Value, E> {
+        Ok(None)
+    }
+
+    fn visit_i64<E: serde::de::Error>(self, _: i64) -> Result<Self::Value, E> {
+        Ok(None)
+    }
+
+    fn visit_u64<E: serde::de::Error>(self, _: u64) -> Result<Self::Value, E> {
+        Ok(None)
+    }
+
+    fn visit_f64<E: serde::de::Error>(self, number: f64) -> Result<Self::Value, E> {
+        Ok(if number == 0.0 && number.is_sign_negative() {
             Some("numbers must not be negative zero")
+        } else if number.abs() >= 1e16 {
+            Some("decimal numbers must be smaller than 1e16")
+        } else {
+            None
+        })
+    }
+
+    fn visit_str<E: serde::de::Error>(self, text: &str) -> Result<Self::Value, E> {
+        Ok(text
+            .contains('\0')
+            .then_some("text must not contain a NUL character"))
+    }
+
+    fn visit_seq<A: serde::de::SeqAccess<'de>>(
+        self,
+        mut items: A,
+    ) -> Result<Self::Value, A::Error> {
+        let mut reason = None;
+        while let Some(found) = items.next_element_seed(self)? {
+            reason = reason.or(found);
         }
-        Value::Array(items) => items.iter().find_map(unstorable_json),
-        Value::Object(map) => map.iter().find_map(|(key, item)| {
-            if key.contains('\0') {
-                Some("text must not contain a NUL character")
-            } else {
-                unstorable_json(item)
-            }
-        }),
-        _ => None,
+        Ok(reason)
+    }
+
+    fn visit_map<A: serde::de::MapAccess<'de>>(
+        self,
+        mut entries: A,
+    ) -> Result<Self::Value, A::Error> {
+        let mut reason = None;
+        while let Some(key) = entries.next_key_seed(self)? {
+            let value = entries.next_value_seed(self)?;
+            reason = reason.or(key).or(value);
+        }
+        Ok(reason)
     }
 }
 
@@ -604,24 +666,30 @@ mod tests {
     #[test]
     fn json_that_jsonb_would_change_or_refuse_is_unstorable() {
         use serde_json::json;
-        for (value, why) in [
-            (json!({"memo": "a\u{0}b"}), "NUL"),
-            (json!({"a\u{0}": 1}), "NUL"),
-            (json!([{"n": -0.0}]), "negative zero"),
-            (
-                serde_json::from_str("{\"n\": -0e5}").unwrap(),
-                "negative zero",
-            ),
+        for (text, why) in [
+            (r#"{"memo": "a\u0000b"}"#, "NUL"),
+            (r#"{"a\u0000": 1}"#, "NUL"),
+            (r#"[{"n": -0.0}]"#, "negative zero"),
+            (r#"{"n": -0e5}"#, "negative zero"),
+            (r#"{"payload": {"n": 1e16}}"#, "1e16"),
+            (r#"[1, [-1.5e17]]"#, "1e16"),
+            (r#"{"n": 18446744073709551616}"#, "1e16"),
         ] {
-            let reason = super::unstorable_json(&value).unwrap_or_default();
-            assert!(reason.contains(why), "{value}: {reason}");
+            let reason = super::unstorable_json(text.as_bytes()).unwrap_or_default();
+            assert!(reason.contains(why), "{text}: {reason}");
         }
         for value in [
             json!({"memo": "ok\n\t"}),
             json!([0, -0, 1.5, -2.25, "\u{1f}"]),
+            json!({"n": 9.999_999_999_999_998e15, "m": 10_000_000_000_000_000_u64, "s": 1e-7}),
         ] {
-            assert_eq!(super::unstorable_json(&value), None, "{value}");
+            assert_eq!(
+                super::unstorable_json(value.to_string().as_bytes()),
+                None,
+                "{value}"
+            );
         }
+        assert_eq!(super::unstorable_json(br#"{"memo": "a\u0000"#), None);
     }
 
     use std::collections::HashMap;

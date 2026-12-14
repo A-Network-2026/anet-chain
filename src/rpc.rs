@@ -8062,10 +8062,8 @@ async fn refuse_unstorable_json(
     let Ok(bytes) = axum::body::to_bytes(body, UNSTORABLE_JSON_BODY_LIMIT).await else {
         return (StatusCode::PAYLOAD_TOO_LARGE, "request body too large").into_response();
     };
-    if let Ok(value) = serde_json::from_slice::<serde_json::Value>(&bytes) {
-        if let Some(reason) = crate::block::unstorable_json(&value) {
-            return bad_request(reason).into_response();
-        }
+    if let Some(reason) = crate::block::unstorable_json(&bytes) {
+        return bad_request(reason).into_response();
     }
     next.run(axum::extract::Request::from_parts(
         parts,
@@ -8074,8 +8072,8 @@ async fn refuse_unstorable_json(
     .await
 }
 
-/// Above every route's own body limit, which still applies.
-const UNSTORABLE_JSON_BODY_LIMIT: usize = 8 * 1024 * 1024;
+/// axum's default body limit, which every route keeps or lowers.
+const UNSTORABLE_JSON_BODY_LIMIT: usize = 2 * 1024 * 1024;
 
 fn bad_request(error: impl ToString) -> (StatusCode, Json<ApiError>) {
     (

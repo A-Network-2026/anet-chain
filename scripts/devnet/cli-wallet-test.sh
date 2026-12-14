@@ -188,7 +188,7 @@ refused "insufficient balance" cli send --from alice --to "$B" --amount 1000 --n
 cli tx sign --from alice --to "$B" --amount 1000 --nonce "$NONCE" --out "$WORK/overdraft.json" --wallet-dir "$PC1" --yes 2>/dev/null
 refused "insufficient ANTS balance" cli tx broadcast "$WORK/overdraft.json" --node "$F1" --yes \
   && pass "the producer refuses an overdraft signed offline" || fail "overdraft accepted"
-for body in '{"memo":"a\u0000b"}:NUL' '{"amount_ants":-0.0}:negative zero'; do
+for body in '{"memo":"a\u0000b"}:NUL' '{"amount_ants":-0.0}:negative zero' '{"payload":{"n":1e16}}:1e16'; do
   code="$(curl -s -o "$WORK/unstorable.out" -w '%{http_code}' -X POST -H 'Content-Type: application/json' \
     --data "${body%:*}" "$PRODUCER/transactions")"
   [ "$code" = 400 ] && grep -q "${body##*:}" "$WORK/unstorable.out" \

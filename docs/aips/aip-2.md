@@ -41,7 +41,9 @@ Installments with `unlock_time ≤ t` are unlocked and dropped. `locked(t)` is t
 **Activation (unchanged schedule).** A wallet's first activation sets its anchor *a* (as today).
 From release 0.8.5 every follower checks it from the activation height: a wallet's first credit must
 be anchored within its block's time (at most one hour before the block's window, never after it), and
-later credits must carry the same anchor, so no block can start the unlock clock in the past.
+later credits must carry the same anchor, so no block can start the unlock clock in the past. A
+producer that could not seal a first credit within the hour anchors it to the block that seals it,
+which only moves the clock later.
 Every activation credit *C* adds four installments of ⌊*C*/4⌋ ANTS (the last takes the remainder)
 unlocking at *a* + 6, 9, 12 and 15 months. This reproduces today's
 `unvested_activated_ants(total_activated, anchor, t)` exactly for coins that never move.
