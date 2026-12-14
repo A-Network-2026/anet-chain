@@ -204,8 +204,9 @@ alam, dahil pipirma iyon ng pangalawa at hiwalay na transfer. Kapag tinanggihan 
 - Public ang memo at kasama ito sa signature.
 
 I-check ang settlement gamit ang `anet-cli tx status HASH --from alice`: "queued" hanggang
-maisama ng producer sa susunod na block (mga bawat 5 minuto), tapos "confirmed in block N,
-verified by your node". Hinahanap nito sa huling 1,024 blocks na na-verify ng node mo;
+maisama ito ng producer sa block (ilang segundo lang), tapos "confirmed in block N, verified
+by your node" kapag na-check na ng node mo ang block na iyon (bawat minuto ito humihingi ng
+bagong block). Hinahanap nito sa huling 1,024 blocks na na-verify ng node mo;
 puwedeng baguhin gamit ang `--blocks`.
 
 ## 7. Mag-sign offline (cold wallet)

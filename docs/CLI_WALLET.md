@@ -190,8 +190,8 @@ A refusal (for example "insufficient balance" or "stale nonce") means nothing wa
 - The memo is public and part of the signature.
 
 Check settlement with `anet-cli tx status HASH --from alice`: "queued" until the producer
-seals the next block (about every 5 minutes), then "confirmed in block N, verified by your
-node". It searches the last 1,024 blocks your node verified; `--blocks` changes that.
+seals it (within seconds), then "confirmed in block N, verified by your node" once your node
+has checked that block (it asks for new blocks every minute). It searches the last 1,024 blocks your node verified; `--blocks` changes that.
 
 ## 7. Sign offline (cold wallet)
 
