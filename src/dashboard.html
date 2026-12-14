@@ -242,6 +242,7 @@ function render(status) {
   const head = (status && status.head) || {};
   const peers = status && Array.isArray(status.peers) ? status.peers : [];
   const inSync = peers.filter((peer) => peer.state === 'in_sync').length;
+  const disagree = peers.find((peer) => peer.state === 'rejected' || peer.state === 'divergent');
   const count = Number(head.block_count) || 0;
   const target = Number(status && status.target_block_count) || 0;
   let label = 'Starting', tone = 'plain', detail = '';
@@ -249,6 +250,8 @@ function render(status) {
     [label, tone, detail] = ['Error', 'bad', 'This page cannot reach the node. It may have stopped: start it again.'];
   } else if (count < target) {
     [label, tone] = ['Syncing ' + Math.min(99, Math.floor((count * 100) / target)) + '%', ''];
+  } else if (disagree) {
+    [label, tone, detail] = ['Error', 'bad', String(disagree.detail || 'A peer served blocks that failed this node\'s checks.')];
   } else if (inSync > 0) {
     [label, tone] = ['Verified', 'good'];
   } else if (status.last_error) {

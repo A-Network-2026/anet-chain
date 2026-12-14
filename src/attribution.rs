@@ -461,7 +461,12 @@ impl<'a> Replay<'a> {
                         pool.token_symbol
                     );
                 }
-                let lp_units = share(pool.total_lp_units)?;
+                // The smaller of the two shares, as the producer mints.
+                let units_share = u128::from(units)
+                    .checked_mul(pool.total_lp_units)
+                    .and_then(|product| product.checked_div(pool.token_reserve_units))
+                    .ok_or_else(|| anyhow!("DEX pool {pair_id} cannot take liquidity"))?;
+                let lp_units = share(pool.total_lp_units)?.min(units_share);
                 if lp_units == 0 || lp_units != minted {
                     bail!("{anet} ANTS of liquidity in DEX pool {pair_id} mint {lp_units} LP units, not {minted}");
                 }
@@ -1377,7 +1382,8 @@ mod tests {
         let added = ANET / 10;
         let required =
             (u128::from(added) * pool.token_reserve_units / pool.anet_reserve_ants) as u64;
-        let minted = u128::from(added) * pool.total_lp_units / pool.anet_reserve_ants;
+        let minted = (u128::from(added) * pool.total_lp_units / pool.anet_reserve_ants)
+            .min(u128::from(required) * pool.total_lp_units / pool.token_reserve_units);
         producer.debit(&a, added);
         producer.move_units(WANET_SYMBOL, Some(&a), Some(&escrow), required);
         let next = producer.wanet_pool();

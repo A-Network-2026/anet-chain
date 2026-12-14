@@ -165,6 +165,33 @@ struct BlockHashPayloadLegacyTx {
     fee_per_miner: u64,
 }
 
+/// Why PostgreSQL could not store this JSON exactly as sealed, if it could
+/// not: blocks are kept as JSONB, which refuses a NUL character and turns
+/// negative zero into zero. Either would leave a block unstorable, or stored
+/// with a hash that no longer matches, so such input is refused on admission.
+pub fn unstorable_json(value: &serde_json::Value) -> Option<&'static str> {
+    use serde_json::Value;
+    match value {
+        Value::String(text) if text.contains('\0') => Some("text must not contain a NUL character"),
+        Value::Number(number)
+            if number
+                .as_f64()
+                .is_some_and(|n| n == 0.0 && n.is_sign_negative()) =>
+        {
+            Some("numbers must not be negative zero")
+        }
+        Value::Array(items) => items.iter().find_map(unstorable_json),
+        Value::Object(map) => map.iter().find_map(|(key, item)| {
+            if key.contains('\0') {
+                Some("text must not contain a NUL character")
+            } else {
+                unstorable_json(item)
+            }
+        }),
+        _ => None,
+    }
+}
+
 impl Block {
     #[allow(clippy::too_many_arguments)]
     pub fn new(
@@ -574,6 +601,29 @@ fn reject_legacy_hashes() -> bool {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn json_that_jsonb_would_change_or_refuse_is_unstorable() {
+        use serde_json::json;
+        for (value, why) in [
+            (json!({"memo": "a\u{0}b"}), "NUL"),
+            (json!({"a\u{0}": 1}), "NUL"),
+            (json!([{"n": -0.0}]), "negative zero"),
+            (
+                serde_json::from_str("{\"n\": -0e5}").unwrap(),
+                "negative zero",
+            ),
+        ] {
+            let reason = super::unstorable_json(&value).unwrap_or_default();
+            assert!(reason.contains(why), "{value}: {reason}");
+        }
+        for value in [
+            json!({"memo": "ok\n\t"}),
+            json!([0, -0, 1.5, -2.25, "\u{1f}"]),
+        ] {
+            assert_eq!(super::unstorable_json(&value), None, "{value}");
+        }
+    }
+
     use std::collections::HashMap;
 
     use chrono::{TimeZone, Utc};

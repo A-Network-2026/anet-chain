@@ -196,6 +196,33 @@ fn merge(into: &mut Installments, from: Installments) {
     }
 }
 
+/// The wallet (upper case) and vesting anchor of a sealed `SessionActivation`
+/// that credits ANTS: its `vesting_anchor_ms`, or the event time for older events.
+fn credit_anchor(event: &ChainEvent) -> Option<(String, i64)> {
+    if event.event_type != "SessionActivation" {
+        return None;
+    }
+    let credited = event
+        .attributes
+        .get("credited_ants")
+        .and_then(|value| value.parse::<u64>().ok())
+        .unwrap_or(0);
+    if credited == 0 {
+        return None;
+    }
+    let address = event.attributes.get("address")?.trim().to_uppercase();
+    let anchor = event
+        .attributes
+        .get("vesting_anchor_ms")
+        .and_then(|value| value.parse::<i64>().ok())
+        .unwrap_or_else(|| event.timestamp.timestamp_millis());
+    Some((address, anchor))
+}
+
+/// How long before its block a first credit may be anchored: the producer
+/// anchors it when it reads the backend, then seals it in its next block.
+const MAX_ANCHOR_LEAD_MS: i64 = 60 * 60 * 1000;
+
 /// Records the anchor of a sealed `SessionActivation` credit: the wallet's
 /// earliest `vesting_anchor_ms` (or event time, for older events). Returns
 /// the wallet, its anchor and the credited ANTS.
@@ -215,13 +242,9 @@ pub fn record_anchor<'a>(
         return None;
     }
     let address = event.attributes.get("address")?;
-    let anchor = event
-        .attributes
-        .get("vesting_anchor_ms")
-        .and_then(|value| value.parse::<i64>().ok())
-        .unwrap_or_else(|| event.timestamp.timestamp_millis());
+    let (key, anchor) = credit_anchor(event)?;
     let anchor = *anchors
-        .entry(address.trim().to_uppercase())
+        .entry(key)
         .and_modify(|existing| *existing = (*existing).min(anchor))
         .or_insert(anchor);
     Some((address, anchor, credited))
@@ -437,6 +460,33 @@ impl Ledger {
         Ok(())
     }
 
+    /// A credit's vesting anchor is the time of the wallet's first credit:
+    /// sealed with that block, at most an hour before its window, and never
+    /// moved later. Otherwise a producer could start the unlock clock in the
+    /// past and unlock mined coins early.
+    fn check_anchor(&self, event: &ChainEvent, block: &Block) -> Result<()> {
+        let Some((address, anchor)) = credit_anchor(event) else {
+            return Ok(());
+        };
+        match self.anchors.get(&address) {
+            Some(&existing) if existing != anchor => {
+                bail!("an activation of {address} moves its vesting anchor")
+            }
+            Some(_) => Ok(()),
+            None => {
+                let end = block.epoch_end.timestamp_millis();
+                let earliest = block
+                    .epoch_start
+                    .timestamp_millis()
+                    .saturating_sub(MAX_ANCHOR_LEAD_MS);
+                if anchor > end || anchor < earliest {
+                    bail!("the first activation of {address} is anchored outside its block's time");
+                }
+                Ok(())
+            }
+        }
+    }
+
     fn check_block(
         &mut self,
         block: &Block,
@@ -464,6 +514,7 @@ impl Ledger {
             for key in ["address", "legacy", "secp"] {
                 touched.extend(event.attributes.get(key).map(String::as_str));
             }
+            self.check_anchor(event, block)?;
             self.apply_event(event, now);
         }
 

@@ -188,6 +188,12 @@ refused "insufficient balance" cli send --from alice --to "$B" --amount 1000 --n
 cli tx sign --from alice --to "$B" --amount 1000 --nonce "$NONCE" --out "$WORK/overdraft.json" --wallet-dir "$PC1" --yes 2>/dev/null
 refused "insufficient ANTS balance" cli tx broadcast "$WORK/overdraft.json" --node "$F1" --yes \
   && pass "the producer refuses an overdraft signed offline" || fail "overdraft accepted"
+for body in '{"memo":"a\u0000b"}:NUL' '{"amount_ants":-0.0}:negative zero'; do
+  code="$(curl -s -o "$WORK/unstorable.out" -w '%{http_code}' -X POST -H 'Content-Type: application/json' \
+    --data "${body%:*}" "$PRODUCER/transactions")"
+  [ "$code" = 400 ] && grep -q "${body##*:}" "$WORK/unstorable.out" \
+    && pass "the producer refuses a request a block could not store (${body##*:})" || fail "unstorable request: $code $(cat "$WORK/unstorable.out")"
+done
 
 # Watch-only, wrong password, and the wallet-only name.
 cli watch add bob "$B" --wallet-dir "$PC1" >/dev/null && [ "$(cli balance bob --node "$F1" --wallet-dir "$PC1" 2>/dev/null | field Address)" = "$B (bob)" ] \

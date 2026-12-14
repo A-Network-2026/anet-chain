@@ -1084,6 +1084,18 @@ impl NodeState {
         if self.pending_mining_proofs.len() >= 10_000 {
             return Err(anyhow!("pending mining proof queue is full"));
         }
+        // One proof per validator per block, so no validator can fill blocks.
+        if self.pending_mining_proofs.iter().any(|proof| {
+            proof
+                .submission
+                .miner
+                .trim()
+                .eq_ignore_ascii_case(&normalized_miner)
+        }) {
+            return Err(anyhow!(
+                "this validator already has a proof waiting for the next block"
+            ));
+        }
 
         self.pending_mining_proofs.push(PendingMiningProof {
             submission,
@@ -1147,7 +1159,13 @@ impl NodeState {
         // independently-replayable on-chain record.
         let mut session_events: Vec<ChainEvent> = Vec::new();
 
-        for activated in activated_accounts {
+        for mut activated in activated_accounts {
+            // A credit can only go to an address a wallet can spend from.
+            activated.address = activated.address.trim().to_uppercase();
+            if !crate::transaction::is_valid_anet_wallet(&activated.address) {
+                tracing::warn!(address = %activated.address, "skipped activation for an invalid wallet address");
+                continue;
+            }
             active_addresses.insert(activated.address.clone());
             let entry = self
                 .accounts
@@ -1306,7 +1324,9 @@ impl NodeState {
         }
 
         if metadata_changed {
-            self.persist_genesis_snapshot()?;
+            // The genesis configuration is never rewritten: a restart replays
+            // the sealed blocks from it, and their account post-states already
+            // hold every activation.
             self.pending_state_commit = true;
             if self.pending_block_event.is_none() {
                 self.pending_block_event = Some("Activation: Account Sync".to_owned());
@@ -1817,12 +1837,15 @@ impl NodeState {
                 .map_err(|reason| anyhow!(reason))
                 .and_then(|claim| self.nft_identities.prepare(&claim, &self.chain_id))
                 .and_then(|event| {
-                    if event.attributes.get("identity_id") == Some(&identity_id) {
-                        Ok(event)
-                    } else {
+                    if event.attributes.get("identity_id") != Some(&identity_id) {
                         Err(anyhow!(
                             "queued identity id does not match the signed claim"
                         ))
+                    } else if event.attributes.values().any(|value| value.contains('\0')) {
+                        // A block holding it could not be stored.
+                        Err(anyhow!("the signed claim contains a NUL character"))
+                    } else {
+                        Ok(event)
                     }
                 });
             match prepared {
@@ -2431,10 +2454,19 @@ impl NodeState {
             ));
         }
 
-        let minted_lp = u128::from(anet_amount_ants)
+        // The smaller of the two shares, so a contribution one token unit
+        // short of the ratio cannot take units from the other providers.
+        let minted_lp = (u128::from(anet_amount_ants)
             .checked_mul(pool_total_lp)
             .ok_or_else(|| anyhow!("LP mint overflowed"))?
-            / pool_anet_reserve;
+            / pool_anet_reserve)
+            .min(
+                provided_token
+                    .checked_mul(pool_total_lp)
+                    .ok_or_else(|| anyhow!("LP mint overflowed"))?
+                    .checked_div(pool_token_reserve)
+                    .ok_or_else(|| anyhow!("pool has no token reserve"))?,
+            );
         if minted_lp == 0 {
             return Err(anyhow!("liquidity contribution is too small"));
         }
@@ -3536,30 +3568,6 @@ impl NodeState {
 
         Ok(block)
     }
-
-    fn persist_genesis_snapshot(&self) -> Result<()> {
-        let mut accounts = self
-            .accounts
-            .values()
-            .filter(|account| account.activated_ants > 0 || account.sessions > 0)
-            .map(|account| crate::activation::GenesisAccount {
-                address: account.address.clone(),
-                ants_balance: account.activated_ants,
-                sessions: account.sessions,
-                total_activated_ants: account.total_activated_ants,
-            })
-            .collect::<Vec<_>>();
-        accounts.sort_by(|left, right| left.address.cmp(&right.address));
-
-        crate::activation::write_genesis(
-            &self.genesis_path,
-            &crate::activation::GenesisConfig {
-                chain_id: self.chain_id.clone(),
-                genesis_time: self.genesis_time,
-                accounts,
-            },
-        )
-    }
 }
 
 pub async fn bootstrap_chain_store(
@@ -4240,6 +4248,11 @@ fn reconcile_replay_sender_balances(
         }
 
         distribute_fees(&mut simulation_accounts, block)?;
+        // The sealed post-states, as the replay itself applies them: an
+        // activation credit lives there, not in the genesis configuration.
+        for (address, account) in &block.account_state_changes {
+            simulation_accounts.insert(address.clone(), account.clone());
+        }
     }
 
     for (address, amount) in sender_topups {
@@ -5158,6 +5171,59 @@ fn execute_bridge_burn(
 #[cfg(test)]
 mod tests {
     use std::collections::HashMap;
+
+    /// The producer's restart replay of a downloaded history from its pinned
+    /// genesis configuration, with a digest of the state it rebuilds, so a
+    /// change to the replay can be shown to leave mainnet's state unchanged:
+    /// `ANET_VERIFY_DIR=dir ANET_PRODUCER_GENESIS=file cargo test --release -- --ignored producer_restart_replay --nocapture`
+    #[test]
+    #[ignore]
+    fn producer_restart_replay_of_downloaded_history() {
+        use sha2::{Digest, Sha256};
+        let dir = std::env::var("ANET_VERIFY_DIR").expect("set ANET_VERIFY_DIR");
+        let file = std::env::var("ANET_PRODUCER_GENESIS").expect("set ANET_PRODUCER_GENESIS");
+        let genesis =
+            crate::activation::load_genesis(std::path::Path::new(&file)).expect("genesis");
+        let (_, blocks) = crate::sync::read_history(std::path::Path::new(&dir)).expect("history");
+        let mut vesting = vesting::Ledger::new(&genesis.chain_id);
+        let mut accounts: HashMap<String, AccountState> = genesis
+            .accounts
+            .into_iter()
+            .map(|account| {
+                let state = AccountState {
+                    address: account.address.clone(),
+                    ants_balance: account.ants_balance,
+                    activated_ants: account.ants_balance,
+                    total_activated_ants: account.total_activated_ants.max(account.ants_balance),
+                    sessions: account.sessions,
+                    asset_balances: HashMap::new(),
+                };
+                (account.address, state)
+            })
+            .collect();
+        replay_blocks(&mut accounts, &blocks, &mut vesting).expect("producer restart replay");
+        let mut rows: Vec<String> = accounts
+            .values()
+            .map(|account| {
+                let mut assets: Vec<_> = account.asset_balances.iter().collect();
+                assets.sort();
+                format!(
+                    "{}:{}:{}:{}:{}:{assets:?}",
+                    account.address,
+                    account.ants_balance,
+                    account.activated_ants,
+                    account.total_activated_ants,
+                    account.sessions
+                )
+            })
+            .collect();
+        rows.sort();
+        let digest = hex::encode(Sha256::digest(rows.join("\n").as_bytes()));
+        println!(
+            "producer restart replay: {} accounts, state digest {digest}",
+            rows.len()
+        );
+    }
 
     use chrono::{TimeZone, Utc};
     use serde_json::Value;

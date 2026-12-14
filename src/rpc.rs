@@ -1174,6 +1174,7 @@ pub async fn run_server(state: SharedState, bind_addr: SocketAddr) -> Result<()>
         .route("/genesis/genesis.pubkey", get(genesis_pubkey))
         .route("/genesis/manifest.txt", get(genesis_manifest))
         .with_state(context)
+        .layer(axum::middleware::from_fn(refuse_unstorable_json))
         .layer(cors)
         .layer(CompressionLayer::new());
 
@@ -8046,6 +8047,35 @@ async fn explorer_account(
         ),
     )))
 }
+
+/// Refuses a JSON request body that a block could not store exactly
+/// (`block::unstorable_json`) before any handler sees it, so no transfer,
+/// signed action or proof can halt block production or change a sealed hash.
+async fn refuse_unstorable_json(
+    request: axum::extract::Request,
+    next: axum::middleware::Next,
+) -> axum::response::Response {
+    if request.method() != Method::POST {
+        return next.run(request).await;
+    }
+    let (parts, body) = request.into_parts();
+    let Ok(bytes) = axum::body::to_bytes(body, UNSTORABLE_JSON_BODY_LIMIT).await else {
+        return (StatusCode::PAYLOAD_TOO_LARGE, "request body too large").into_response();
+    };
+    if let Ok(value) = serde_json::from_slice::<serde_json::Value>(&bytes) {
+        if let Some(reason) = crate::block::unstorable_json(&value) {
+            return bad_request(reason).into_response();
+        }
+    }
+    next.run(axum::extract::Request::from_parts(
+        parts,
+        axum::body::Body::from(bytes),
+    ))
+    .await
+}
+
+/// Above every route's own body limit, which still applies.
+const UNSTORABLE_JSON_BODY_LIMIT: usize = 8 * 1024 * 1024;
 
 fn bad_request(error: impl ToString) -> (StatusCode, Json<ApiError>) {
     (

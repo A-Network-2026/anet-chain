@@ -209,7 +209,7 @@ async fn main() -> Result<()> {
     if cli.bootstrap {
         let loaded = match genesis.clone() {
             Some(genesis) => genesis,
-            None if genesis_path.exists() => activation::load_genesis(&genesis_path)?,
+            None if genesis_path.exists() => load_genesis_config(&genesis_path)?,
             None => activate_new_genesis(&genesis_path).await?,
         };
         let loaded = migrate_genesis_chain_id_if_needed(loaded, &genesis_path)?;
@@ -221,7 +221,7 @@ async fn main() -> Result<()> {
     if cli.start_node {
         let loaded = match genesis {
             Some(genesis) => genesis,
-            None if genesis_path.exists() => activation::load_genesis(&genesis_path)?,
+            None if genesis_path.exists() => load_genesis_config(&genesis_path)?,
             None => activate_new_genesis(&genesis_path).await?,
         };
         let loaded = migrate_genesis_chain_id_if_needed(loaded, &genesis_path)?;
@@ -468,6 +468,27 @@ async fn activate_new_genesis(genesis_path: &Path) -> Result<activation::Genesis
         );
     }
     activation::activate_genesis(genesis_path).await
+}
+
+/// The genesis configuration a producer replays every sealed block from. On
+/// mainnet only the pinned file is accepted: anything else would rebuild other
+/// balances.
+fn load_genesis_config(genesis_path: &Path) -> Result<activation::GenesisConfig> {
+    if desired_chain_id() == authority::MAINNET_CHAIN_ID {
+        use sha2::{Digest, Sha256};
+        let bytes = std::fs::read(genesis_path).with_context(|| {
+            format!("failed to read genesis file at {}", genesis_path.display())
+        })?;
+        let digest = hex::encode(Sha256::digest(&bytes));
+        if digest != authority::MAINNET_GENESIS_CONFIG_SHA256 {
+            anyhow::bail!(
+                "{} is not the mainnet producer's genesis configuration (SHA-256 {digest}, expected {}): restore the pinned file (docs/DEPLOY.md, Recovery)",
+                genesis_path.display(),
+                authority::MAINNET_GENESIS_CONFIG_SHA256
+            );
+        }
+    }
+    activation::load_genesis(genesis_path)
 }
 
 fn migrate_genesis_chain_id_if_needed(

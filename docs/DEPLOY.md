@@ -41,7 +41,7 @@ Everything else is public. The `chain-archive` release of `A-Network-2026/A-Netw
 3. Set `ANET_BLOCK_SIGNING_KEY`; `anet-private-mainnet --print-producer-address` must print the address above.
 4. Start `--bootstrap --start-node` (on the standby: clear the Docker Command and set `ANET_ENABLE_CONSENSUS=true`), then point `explorer.a-network.net` at it.
 
-Safeguards: a mainnet node refuses to start a new chain on an empty database or to generate a new genesis configuration, and a producer without the authorized key refuses to seal blocks. If the key itself is lost or stolen, the chain continues only through a recovery release that hands authority to the designated successor (`docs/AMENDMENT_v5.3_BLOCK_SIGNING_AUTHORITY.md`).
+Safeguards: a mainnet node refuses to start a new chain on an empty database or to generate a new genesis configuration, a mainnet producer refuses to start from any genesis configuration other than the pinned one (0.8.5; it is never rewritten, since a restart replays every block from it), and a producer without the authorized key refuses to seal blocks. If the key itself is lost or stolen, the chain continues only through a recovery release that hands authority to the designated successor (`docs/AMENDMENT_v5.3_BLOCK_SIGNING_AUTHORITY.md`).
 
 ## Rollback
 ```bash

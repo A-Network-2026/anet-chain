@@ -1162,6 +1162,23 @@ fn readiness(status: Option<&Value>, chain_id: &str) -> std::result::Result<Valu
     }
     let count = head["block_count"].as_u64().unwrap_or(0);
     let target = status["target_block_count"].as_u64().unwrap_or(0);
+    let peers = status["peers"]
+        .as_array()
+        .map(Vec::as_slice)
+        .unwrap_or_default();
+    // Not verified while the node disagrees with a peer about the chain.
+    if let Some(peer) = peers
+        .iter()
+        .find(|peer| peer["state"] == "rejected" || peer["state"] == "divergent")
+    {
+        return Err(format!(
+            "does not agree with {} about the chain ({}): wait until its dashboard says Verified",
+            peer["url"].as_str().unwrap_or("a peer"),
+            peer["detail"]
+                .as_str()
+                .unwrap_or("its blocks failed verification")
+        ));
+    }
     if count < target {
         return Err(format!(
             "is still syncing ({}%, {} of {} blocks): wait until its dashboard says Verified",
@@ -1170,11 +1187,7 @@ fn readiness(status: Option<&Value>, chain_id: &str) -> std::result::Result<Valu
             group_digits(target)
         ));
     }
-    let in_sync = status["peers"]
-        .as_array()
-        .into_iter()
-        .flatten()
-        .any(|peer| peer["state"] == "in_sync");
+    let in_sync = peers.iter().any(|peer| peer["state"] == "in_sync");
     if !in_sync {
         return Err(
             "has not matched the latest block with any peer yet: check its internet connection \
@@ -1411,6 +1424,14 @@ mod tests {
             (
                 Some(status("follower", chain, 500, 500, "behind")),
                 "any peer",
+            ),
+            (
+                Some(status("follower", chain, 500, 500, "rejected")),
+                "does not agree",
+            ),
+            (
+                Some(status("follower", chain, 500, 500, "divergent")),
+                "does not agree",
             ),
         ];
         for (status, why) in refused {

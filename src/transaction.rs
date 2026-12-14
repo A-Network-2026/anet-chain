@@ -108,6 +108,15 @@ impl SignedTransactionRequest {
         };
 
         tx.validate_signed_for_chain(&tx.chain_id)?;
+        // Wallets submit transfers only. The other types are the producer's own
+        // legacy records, and a signed one would be sealed into a block that
+        // every node enforcing AIP-2 rejects.
+        if tx.tx_type != "transfer" {
+            return Err(anyhow!(
+                "only transfers can be submitted, not {:?}",
+                tx.tx_type
+            ));
+        }
         Ok(tx)
     }
 
@@ -1248,6 +1257,30 @@ mod tests {
         );
         assert_eq!(signed.signature, "8b07e36c1a3311409bbef468e38e40f023cf1b984f45f6a7b7d1fe3435743d294847dd31c270d908a411cf30a05b3641c8a419d43f87aea494bf2d1c8f5fa77300");
         signed.into_transaction().expect("verifies on the node");
+    }
+
+    #[test]
+    fn a_signed_request_of_a_retired_type_is_refused() {
+        let secret = SecretKey::from_slice(&[7; 32]).unwrap();
+        for tx_type in ["migration_sweep", "pi_settlement", "bridge_credit"] {
+            let signed = SignedTransactionRequest {
+                tx_type: tx_type.to_owned(),
+                from: String::new(),
+                to: "ANETFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFF".to_owned(),
+                amount_ants: 1000,
+                fee_ants: 25_000,
+                nonce: 1,
+                timestamp: Utc::now(),
+                chain_id: "anet-private-mainnet-1".to_owned(),
+                payload: json!({}),
+                signature: String::new(),
+                tx_hash: String::new(),
+            }
+            .sign(&secret)
+            .unwrap();
+            let error = signed.into_transaction().unwrap_err().to_string();
+            assert!(error.contains("only transfers"), "{tx_type}: {error}");
+        }
     }
 
     #[test]

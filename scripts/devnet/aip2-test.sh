@@ -133,6 +133,20 @@ add_sessions "$C" 4
 ops "$PRODUCER" post
 converged && pass "the follower verified the unlocked transfers" || fail "follower did not converge after the first tranche"
 ops "$PRODUCER" compare "after the first tranche"
+
+# B's first activation comes after the AIP-2 height, like mainnet's first Genesis Unlock. The genesis
+# configuration stays untouched, and a restart replays the sealed blocks to the same state.
+genesis_sum="$(shasum -a 256 "$ANET_GENESIS_PATH" | cut -d' ' -f1)"
+add_sessions "$B" 1
+for _ in $(seq 1 30); do [ "$(activated "$B")" = $((1000 * R)) ] && break; sleep 1; done
+[ "$(activated "$B")" = $((1000 * R)) ] && pass "B activated after the AIP-2 height" || fail "B was not activated: $(activated "$B")"
+converged || fail "no convergence after B's activation"
+[ "$(shasum -a 256 "$ANET_GENESIS_PATH" | cut -d' ' -f1)" = "$genesis_sum" ] \
+  && pass "the activation left the genesis configuration untouched" || fail "the genesis configuration was rewritten"
+kill "$PID_producer"; sleep 2
+start_producer && pass "the producer restarts after an activation past the AIP-2 height" \
+  || fail "the producer did not restart after B's activation: $(tail -3 "$WORK/producer.log")"
+ops "$PRODUCER" compare "after a restart that follows an activation past the AIP-2 height"
 report="$(curl -sf "$F1/node/status" | json "(d['ledger'].get('aip2_height'), d['ledger']['native_supply_ants'] == d['ledger']['activation_credited_ants'], d['ledger']['legacy_issuance_ants'])")"
 [ "$report" = "($ANET_TEST_AIP2_HEIGHT, True, 0)" ] \
   && pass "the follower enforces AIP-2 from height $ANET_TEST_AIP2_HEIGHT and all native ANET is sealed activation" \
