@@ -12,15 +12,19 @@
 //! pool, the WANET supply and the balances of WANET and of every pooled
 //! token. While the network fee applies, each fee record pays for exactly
 //! one operation of its route by its payer. Wallet migrations are retired.
+//! Every DEX, wrap, unwrap and export record seals the wallet's signed
+//! request, which must be valid for this chain and the record's route,
+//! signed by its wallet and for exactly what the record does; the ledger
+//! checks that its nonce was not used before.
 //!
 //! Records whose inputs followers cannot see stay bounded by what they can
 //! check (`docs/aips/aip-4.md` §2.4): activation credits and clawbacks come
-//! from the Web2 session data, and DEX, wrap, unwrap and export records do
-//! not seal the signed request.
+//! from the Web2 session data.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 
 use anyhow::{anyhow, bail, Result};
+use serde_json::Value;
 
 use crate::{
     activation::{self, MIN_SESSIONS_FOR_ANET},
@@ -30,8 +34,10 @@ use crate::{
     domain::{self, Payment},
     events::ChainEvent,
     fee,
+    ledger::{payload_str, payload_u64},
     state::{dex_pool_escrow_account, AccountState, SYSTEM_FEE_RESERVE_ADDRESS, WANET_SYMBOL},
     token::Anrc20Token,
+    transaction::{verify_signed_action_authorization, SignedActionAuthorization},
     vesting,
 };
 
@@ -56,8 +62,9 @@ struct Activation {
 const ACTIVATIONS: &[Activation] = &[];
 
 /// AIP-4 on one chain.
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone)]
 pub struct Rule {
+    chain_id: String,
     height: Option<u64>,
     /// First height of the v4.9 network fee.
     fee_height: Option<u64>,
@@ -77,6 +84,7 @@ impl Rule {
                 .and_then(|value| value.trim().parse().ok()),
         };
         Self {
+            chain_id: chain_id.to_owned(),
             height,
             fee_height: fee::amendment_height(chain_id),
         }
@@ -99,9 +107,9 @@ impl Rule {
 
     /// Replays the records of `block` from the state before it: `accounts`
     /// and the previous block's DEX pools and token registry. Checks the
-    /// pools, token balances and fee records the block seals, and returns
-    /// what the accounts must hold after it; `None` below the activation
-    /// height.
+    /// pools, token balances, fee records and signed requests the block
+    /// seals, and returns what the accounts must hold after it; `None` below
+    /// the activation height.
     pub fn expect(
         &self,
         block: &Block,
@@ -115,8 +123,8 @@ impl Rule {
         let fee_active = self
             .fee_height
             .is_some_and(|start| block.block_height >= start);
-        Replay::new(block, accounts, pools, tokens)
-            .run(block, tokens, fee_active)
+        Replay::new(&self.chain_id, fee_active, block, accounts, pools, tokens)
+            .run(block, tokens)
             .map(Some)
             .map_err(|error| anyhow!("block {}: {error:#}", block.block_height))
     }
@@ -162,9 +170,24 @@ impl Funds {
 pub struct Expected {
     height: u64,
     accounts: BTreeMap<String, Funds>,
+    requests: Vec<Request>,
+}
+
+/// A signed request a DEX, wrap, unwrap or export record seals.
+#[derive(Debug)]
+pub struct Request {
+    pub wallet: String,
+    pub route: &'static str,
+    pub nonce: u64,
 }
 
 impl Expected {
+    /// The signed requests the block seals, in order; each nonce must be
+    /// above the last one sealed for its wallet and route.
+    pub fn requests(&self) -> &[Request] {
+        &self.requests
+    }
+
     /// `after` holds the accounts after the block.
     pub fn verify(&self, after: &HashMap<String, AccountState>) -> Result<()> {
         for (address, expected) in &self.accounts {
@@ -192,6 +215,9 @@ impl Expected {
 
 /// The state the block's records leave, built from the state before it.
 struct Replay<'a> {
+    chain_id: &'a str,
+    height: u64,
+    fee_active: bool,
     before: &'a HashMap<String, AccountState>,
     accounts: BTreeMap<String, Funds>,
     pools: HashMap<String, DexPool>,
@@ -201,10 +227,13 @@ struct Replay<'a> {
     wrapped: i128,
     /// Network fee records less operations, by wallet and fee route.
     unpaid: BTreeMap<(String, String), i64>,
+    requests: Vec<Request>,
 }
 
 impl<'a> Replay<'a> {
     fn new(
+        chain_id: &'a str,
+        fee_active: bool,
         block: &Block,
         before: &'a HashMap<String, AccountState>,
         pools: &HashMap<String, DexPool>,
@@ -237,21 +266,20 @@ impl<'a> Replay<'a> {
             })
             .collect();
         Self {
+            chain_id,
+            height: block.block_height,
+            fee_active,
             before,
             accounts: BTreeMap::new(),
             pools: pools.clone(),
             holdings,
             wrapped: 0,
             unpaid: BTreeMap::new(),
+            requests: Vec::new(),
         }
     }
 
-    fn run(
-        mut self,
-        block: &Block,
-        tokens: &HashMap<String, Anrc20Token>,
-        fee_active: bool,
-    ) -> Result<Expected> {
+    fn run(mut self, block: &Block, tokens: &HashMap<String, Anrc20Token>) -> Result<Expected> {
         // The block's other operations, in the order the producer ran them.
         for event in &block.events {
             self.event(event)?;
@@ -282,7 +310,7 @@ impl<'a> Replay<'a> {
 
         self.check_pools(&block.dex_pools)?;
         self.check_tokens(tokens, &block.token_registry)?;
-        if fee_active {
+        if self.fee_active {
             for ((wallet, route), unpaid) in &self.unpaid {
                 if *unpaid > 0 {
                     bail!("{wallet} pays a network fee for {route} without such an operation in the block");
@@ -295,6 +323,7 @@ impl<'a> Replay<'a> {
         Ok(Expected {
             height: block.block_height,
             accounts: self.accounts,
+            requests: self.requests,
         })
     }
 
@@ -374,8 +403,19 @@ impl<'a> Replay<'a> {
                     .or_default() += 1;
             }
             "NativeBurned" => {
-                let address = attr("address")?;
-                self.debit(address, number("amount_ants")?, "an export")?;
+                let (address, amount) = (attr("address")?, number("amount_ants")?);
+                let (route, payload) = self.request(event, "sender", address)?;
+                // A bridge burn also seals where its release goes.
+                let sealed = |key: &str| {
+                    payload_str(&payload, key) == event.attributes.get(key).map(String::as_str)
+                };
+                if payload_u64(&payload, "amount_ants") != Some(amount)
+                    || (route == "bridge_burn"
+                        && !(sealed("bsc_recipient") && sealed("token_symbol")))
+                {
+                    bail!("the export of {amount} ANTS from {address} does not match the request it signed");
+                }
+                self.debit(address, amount, "an export")?;
                 self.operation(address, EXPORT);
             }
             domain::EVENT_TYPE => {
@@ -421,6 +461,16 @@ impl<'a> Replay<'a> {
                 if self.pools.contains_key(pair_id) {
                     bail!("DEX pool {pair_id} already exists");
                 }
+                let (_, payload) = self.request(event, "provider", provider)?;
+                let signed_fee = optional(&payload, "fee_bps")
+                    .map_or(Some(dex::DEFAULT_FEE_BPS.into()), Value::as_u64);
+                if payload_str(&payload, "token_symbol") != Some(symbol)
+                    || payload_u64(&payload, "anet_amount_ants") != Some(anet)
+                    || payload_u64(&payload, "token_amount_units") != Some(units)
+                    || signed_fee != Some(fee_bps.into())
+                {
+                    bail!("the creation of DEX pool {pair_id} does not match the request {provider} signed");
+                }
                 let lp_units = dex::initial_lp_units(anet.into(), units.into())?;
                 self.debit(provider, anet, "DEX liquidity")?;
                 let escrow = dex_pool_escrow_account(pair_id);
@@ -447,7 +497,14 @@ impl<'a> Replay<'a> {
                 let minted: u128 = attr("lp_minted")?
                     .parse()
                     .map_err(|_| anyhow!("LiquidityAdded event has no valid lp_minted"))?;
+                let (_, payload) = self.request(event, "provider", provider)?;
                 let pool = self.pool(pair_id)?;
+                if payload_str(&payload, "token_symbol") != Some(&pool.token_symbol)
+                    || payload_u64(&payload, "anet_amount_ants") != Some(anet)
+                    || payload_u64(&payload, "token_amount_units") != Some(units)
+                {
+                    bail!("the liquidity added to DEX pool {pair_id} does not match the request {provider} signed");
+                }
                 let share = |reserve: u128| {
                     u128::from(anet)
                         .checked_mul(reserve)
@@ -488,7 +545,13 @@ impl<'a> Replay<'a> {
                 let burned: u128 = attr("lp_burned")?
                     .parse()
                     .map_err(|_| anyhow!("LiquidityRemoved event has no valid lp_burned"))?;
+                let (_, payload) = self.request(event, "provider", provider)?;
                 let pool = self.pool(pair_id)?;
+                if payload_str(&payload, "token_symbol") != Some(&pool.token_symbol)
+                    || payload_str(&payload, "lp_units") != Some(&burned.to_string())
+                {
+                    bail!("the liquidity removed from DEX pool {pair_id} does not match the request {provider} signed");
+                }
                 let held = pool.lp_positions.get(provider).copied().unwrap_or(0);
                 if burned == 0 || held < burned {
                     bail!("{provider} cannot burn {burned} of its {held} LP units in DEX pool {pair_id}");
@@ -539,6 +602,8 @@ impl<'a> Replay<'a> {
                 let (pair_id, trader, direction) =
                     (attr("pair_id")?, attr("trader")?, attr("direction")?);
                 let amount_in = number("amount_in")?;
+                let (_, payload) = self.request(event, "trader", trader)?;
+                let height = self.height;
                 let pool = self.pool_mut(pair_id)?;
                 let symbol = pool.token_symbol.clone();
                 let anet_in = if direction == format!("ANET->{symbol}") {
@@ -565,6 +630,21 @@ impl<'a> Replay<'a> {
                         attr("amount_out")?
                     );
                 }
+                // The trader's limits: at least the signed minimum, sealed by
+                // the signed deadline block.
+                let min_out = optional(&payload, "min_amount_out")
+                    .map_or(Some(0), |_| payload_u64(&payload, "min_amount_out"));
+                let deadline =
+                    optional(&payload, "deadline_block").map_or(Some(u64::MAX), Value::as_u64);
+                let within_limits = min_out.is_some_and(|min_out| out >= u128::from(min_out))
+                    && deadline.is_some_and(|deadline| height <= deadline);
+                if payload_str(&payload, "token_symbol") != Some(&symbol)
+                    || payload_u64(&payload, "amount_in") != Some(amount_in)
+                    || payload.get("anet_to_token").and_then(Value::as_bool) != Some(anet_in)
+                    || !within_limits
+                {
+                    bail!("the swap of {amount_in} in DEX pool {pair_id} does not match the request {trader} signed");
+                }
                 *reserve_in = add(*reserve_in, amount_in.into())?;
                 *reserve_out -= out;
                 let out = u64::try_from(out).map_err(|_| anyhow!("swap output overflows"))?;
@@ -580,6 +660,10 @@ impl<'a> Replay<'a> {
             }
             WRAP_EVENT => {
                 let (wallet, anet) = (attr("wallet")?, number("amount_ants")?);
+                let (_, payload) = self.request(event, "wallet", wallet)?;
+                if payload_u64(&payload, "amount_ants") != Some(anet) {
+                    bail!("the wrap of {anet} ANTS does not match the request {wallet} signed");
+                }
                 self.debit(wallet, anet, "a wrap")?;
                 self.move_units(WANET_SYMBOL, None, Some(wallet), anet)?;
                 self.wrapped += i128::from(anet);
@@ -587,6 +671,10 @@ impl<'a> Replay<'a> {
             }
             UNWRAP_EVENT => {
                 let (wallet, anet) = (attr("wallet")?, number("amount_ants")?);
+                let (_, payload) = self.request(event, "wallet", wallet)?;
+                if payload_u64(&payload, "amount_units") != Some(anet) {
+                    bail!("the unwrap of {anet} WANET does not match the request {wallet} signed");
+                }
                 self.move_units(WANET_SYMBOL, Some(wallet), None, anet)?;
                 self.credit(wallet, anet)?;
                 self.wrapped -= i128::from(anet);
@@ -668,6 +756,48 @@ impl<'a> Replay<'a> {
             .unpaid
             .entry((wallet.to_owned(), route.to_owned()))
             .or_default() -= 1;
+    }
+
+    /// The signed request a DEX, wrap, unwrap or export record seals: valid
+    /// on this chain for the record's route, signed by `wallet`, which its
+    /// `field` names too, with the network fee while it applies. Returns the
+    /// route and the signed payload, whose other fields the record must match.
+    fn request(
+        &mut self,
+        event: &ChainEvent,
+        field: &str,
+        wallet: &str,
+    ) -> Result<(&'static str, Value)> {
+        let what = &event.event_type;
+        let auth: SignedActionAuthorization = event
+            .attributes
+            .get("auth")
+            .ok_or_else(|| {
+                anyhow!("a {what} record of {wallet} without the wallet's signed request")
+            })
+            .and_then(|auth| {
+                serde_json::from_str(auth)
+                    .map_err(|_| anyhow!("the signed request of a {what} record is not valid JSON"))
+            })?;
+        let route = request_route(event, &auth)
+            .ok_or_else(|| anyhow!("a {what} record seals a request for another operation"))?;
+        let signer = verify_signed_action_authorization(route, &auth, self.chain_id)
+            .map_err(|error| anyhow!("the signed request of a {route} record: {error}"))?;
+        if signer != wallet {
+            bail!("a {route} record of {wallet} seals a request signed by {signer}");
+        }
+        if payload_str(&auth.payload, "route") != Some(route)
+            || payload_str(&auth.payload, field) != Some(wallet)
+        {
+            bail!("a {route} record of {wallet} seals a request for another route or {field}");
+        }
+        fee::check_payload(route, &auth.payload, self.fee_active)?;
+        self.requests.push(Request {
+            wallet: signer,
+            route,
+            nonce: auth.nonce,
+        });
+        Ok((route, auth.payload))
     }
 
     fn pool(&self, pair_id: &str) -> Result<&DexPool> {
@@ -763,6 +893,31 @@ fn add(left: u128, right: u128) -> Result<u128> {
         .ok_or_else(|| anyhow!("DEX pool reserve overflows"))
 }
 
+/// The route of a DEX, wrap, unwrap or export record that seals the signed
+/// request `auth`; an export's is the one its request names.
+pub fn request_route(event: &ChainEvent, auth: &SignedActionAuthorization) -> Option<&'static str> {
+    Some(match event.event_type.as_str() {
+        "PoolCreated" => "dex_create_pool",
+        "LiquidityAdded" => "dex_add_liquidity",
+        "LiquidityRemoved" => "dex_remove_liquidity",
+        "SwapExecuted" => "dex_swap",
+        WRAP_EVENT => "dex_wrap",
+        UNWRAP_EVENT => "dex_unwrap",
+        "NativeBurned" => match payload_str(&auth.payload, "route")? {
+            "bridge_burn" => "bridge_burn",
+            "portal_lock" => "portal_lock",
+            _ => return None,
+        },
+        _ => return None,
+    })
+}
+
+/// A signed field the route leaves out when it is null (no limit, the
+/// default fee).
+fn optional<'p>(payload: &'p Value, key: &str) -> Option<&'p Value> {
+    payload.get(key).filter(|value| !value.is_null())
+}
+
 /// What a pool's operations decide; `updated_at` is the producer's clock.
 type PoolFields<'p> = (&'p str, u128, u128, u128, u16, &'p HashMap<String, u128>);
 
@@ -803,7 +958,8 @@ mod tests {
         sync::{read_history, verify_block_against_prev},
         token::Anrc20Token,
         transaction::{
-            sign_action_for_test, sign_transfer_for_test, SignedActionAuthorization, Transaction,
+            canonical_json_string, sign_action_for_test, sign_transfer_for_test,
+            SignedActionAuthorization, Transaction,
         },
         vesting,
     };
@@ -828,6 +984,11 @@ mod tests {
             sessions: 0,
             asset_balances: HashMap::new(),
         }
+    }
+
+    /// A signed request as the producer seals it in a record.
+    fn sealed(auth: &SignedActionAuthorization) -> String {
+        canonical_json_string(&serde_json::to_value(auth).unwrap()).unwrap()
     }
 
     /// Seals blocks the way `NodeState` does: operations change `accounts`
@@ -893,8 +1054,8 @@ mod tests {
             );
         }
 
-        /// A signed action with the network fee in its payload, as wallets
-        /// sign it while the fee applies.
+        /// A signed action, with the network fee in its payload while the
+        /// fee applies, as wallets sign it.
         fn sign(
             &mut self,
             key: &str,
@@ -902,7 +1063,9 @@ mod tests {
             mut payload: Value,
         ) -> SignedActionAuthorization {
             payload["route"] = json!(route);
-            payload[fee::PAYLOAD_KEY] = json!(FEE);
+            if fee::is_active(self.chain, self.height) {
+                payload[fee::PAYLOAD_KEY] = json!(FEE);
+            }
             let nonce = self.nonces.entry(format!("{key}{route}")).or_insert(0);
             *nonce += 1;
             let at = Utc.timestamp_millis_opt(1_800_000_000_000).unwrap();
@@ -1042,14 +1205,189 @@ mod tests {
             token_id
         }
 
-        /// A DEX record from `wallet` on `route`, paid as `NodeState` pays it.
-        fn dex(&mut self, key: &str, route: &str, record: ChainEvent) {
-            let auth = self.sign(key, route, json!({}));
-            self.paid(&auth, route, record);
+        /// A DEX or export record from `key` on `route`, sealed and paid as
+        /// `NodeState` seals and pays it: with the wallet's signed request.
+        fn dex(&mut self, key: &str, route: &str, payload: Value, record: ChainEvent) {
+            let auth = self.sign(key, route, payload);
+            self.paid(&auth, route, record.attr("auth", sealed(&auth)));
         }
 
         fn wanet_pool(&mut self) -> &mut DexPool {
             self.pools.get_mut("ANET-WANET").unwrap()
+        }
+
+        /// `NodeState::dex_wrap_anet`.
+        fn wrap(&mut self, key: &str, ants: u64) {
+            let wallet = wallet(key);
+            self.debit(&wallet, ants);
+            self.move_units(WANET_SYMBOL, None, Some(&wallet), ants);
+            let record = ChainEvent::new(WRAP_EVENT)
+                .attr("wallet", &wallet)
+                .attr("amount_ants", ants);
+            let request = json!({"wallet": wallet, "amount_ants": ants});
+            self.dex(key, "dex_wrap", request, record);
+        }
+
+        /// `NodeState::dex_unwrap_wanet`.
+        fn unwrap(&mut self, key: &str, units: u64) {
+            let wallet = wallet(key);
+            self.move_units(WANET_SYMBOL, Some(&wallet), None, units);
+            self.credit(&wallet, units);
+            let record = ChainEvent::new(UNWRAP_EVENT)
+                .attr("wallet", &wallet)
+                .attr("amount_ants", units);
+            let request = json!({"wallet": wallet, "amount_units": units});
+            self.dex(key, "dex_unwrap", request, record);
+        }
+
+        /// `NodeState::dex_create_pool` of the ANET-WANET pool.
+        fn create_pool(&mut self, key: &str, ants: u64, units: u64, fee_bps: Option<u16>) {
+            let provider = wallet(key);
+            let lp_units = dex::initial_lp_units(ants.into(), units.into()).unwrap();
+            let fee = fee_bps.unwrap_or(dex::DEFAULT_FEE_BPS);
+            self.debit(&provider, ants);
+            let escrow = dex_pool_escrow_account("ANET-WANET");
+            self.move_units(WANET_SYMBOL, Some(&provider), Some(&escrow), units);
+            self.pools.insert(
+                "ANET-WANET".to_owned(),
+                DexPool {
+                    pair_id: "ANET-WANET".to_owned(),
+                    token_symbol: WANET_SYMBOL.to_owned(),
+                    anet_reserve_ants: ants.into(),
+                    token_reserve_units: units.into(),
+                    total_lp_units: lp_units,
+                    fee_bps: fee,
+                    lp_positions: HashMap::from([(provider.clone(), lp_units)]),
+                    updated_at: Utc::now(),
+                },
+            );
+            let record = ChainEvent::new("PoolCreated")
+                .attr("pair_id", "ANET-WANET")
+                .attr("provider", &provider)
+                .attr("token_symbol", WANET_SYMBOL)
+                .attr("anet_amount_ants", ants)
+                .attr("token_amount_units", units)
+                .attr("fee_bps", fee);
+            let request = json!({"provider": provider, "token_symbol": WANET_SYMBOL, "anet_amount_ants": ants, "token_amount_units": units, "fee_bps": fee_bps});
+            self.dex(key, "dex_create_pool", request, record);
+        }
+
+        /// `NodeState::dex_add_liquidity` to the ANET-WANET pool, in
+        /// proportion; returns the WANET it takes.
+        fn add_liquidity(&mut self, key: &str, ants: u64) -> u64 {
+            let provider = wallet(key);
+            let pool = self.wanet_pool().clone();
+            let units = u128::from(ants) * pool.token_reserve_units / pool.anet_reserve_ants;
+            let minted = (u128::from(ants) * pool.total_lp_units / pool.anet_reserve_ants)
+                .min(units * pool.total_lp_units / pool.token_reserve_units);
+            let units = units as u64;
+            self.debit(&provider, ants);
+            let escrow = dex_pool_escrow_account("ANET-WANET");
+            self.move_units(WANET_SYMBOL, Some(&provider), Some(&escrow), units);
+            let next = self.wanet_pool();
+            next.anet_reserve_ants += u128::from(ants);
+            next.token_reserve_units += u128::from(units);
+            next.total_lp_units += minted;
+            *next.lp_positions.entry(provider.clone()).or_insert(0) += minted;
+            let record = ChainEvent::new("LiquidityAdded")
+                .attr("pair_id", "ANET-WANET")
+                .attr("provider", &provider)
+                .attr("lp_minted", minted)
+                .attr("anet_amount_ants", ants)
+                .attr("token_amount_units", units);
+            let request = json!({"provider": provider, "token_symbol": WANET_SYMBOL, "anet_amount_ants": ants, "token_amount_units": units});
+            self.dex(key, "dex_add_liquidity", request, record);
+            units
+        }
+
+        /// `NodeState::dex_remove_liquidity` from the ANET-WANET pool, which
+        /// is removed with its last LP units.
+        fn remove_liquidity(&mut self, key: &str, lp_units: u128) {
+            let provider = wallet(key);
+            let pool = self.wanet_pool().clone();
+            let ants = (lp_units * pool.anet_reserve_ants / pool.total_lp_units) as u64;
+            let units = (lp_units * pool.token_reserve_units / pool.total_lp_units) as u64;
+            self.credit(&provider, ants);
+            let escrow = dex_pool_escrow_account("ANET-WANET");
+            self.move_units(WANET_SYMBOL, Some(&escrow), Some(&provider), units);
+            let next = self.wanet_pool();
+            next.anet_reserve_ants -= u128::from(ants);
+            next.token_reserve_units -= u128::from(units);
+            next.total_lp_units -= lp_units;
+            *next.lp_positions.get_mut(&provider).unwrap() -= lp_units;
+            next.lp_positions.retain(|_, held| *held > 0);
+            if next.total_lp_units == 0 {
+                self.pools.remove("ANET-WANET");
+            }
+            let record = ChainEvent::new("LiquidityRemoved")
+                .attr("pair_id", "ANET-WANET")
+                .attr("provider", &provider)
+                .attr("lp_burned", lp_units)
+                .attr("anet_amount_ants", ants)
+                .attr("token_amount_units", units);
+            let request = json!({"provider": provider, "token_symbol": WANET_SYMBOL, "lp_units": lp_units.to_string()});
+            self.dex(key, "dex_remove_liquidity", request, record);
+        }
+
+        /// `NodeState::dex_swap` in the ANET-WANET pool with the trader's
+        /// limits; returns what it pays.
+        fn swap(&mut self, key: &str, amount_in: u64, anet_in: bool, limits: [Value; 2]) -> u64 {
+            let trader = wallet(key);
+            let pool = self.wanet_pool();
+            let (reserve_in, reserve_out) = if anet_in {
+                (&mut pool.anet_reserve_ants, &mut pool.token_reserve_units)
+            } else {
+                (&mut pool.token_reserve_units, &mut pool.anet_reserve_ants)
+            };
+            let (out, _, _) =
+                dex::quote_amount_out(*reserve_in, *reserve_out, amount_in.into(), pool.fee_bps)
+                    .unwrap();
+            *reserve_in += u128::from(amount_in);
+            *reserve_out -= out;
+            let out = out as u64;
+            let escrow = dex_pool_escrow_account("ANET-WANET");
+            let direction = if anet_in {
+                self.debit(&trader, amount_in);
+                self.move_units(WANET_SYMBOL, Some(&escrow), Some(&trader), out);
+                "ANET->WANET"
+            } else {
+                self.move_units(WANET_SYMBOL, Some(&trader), Some(&escrow), amount_in);
+                self.credit(&trader, out);
+                "WANET->ANET"
+            };
+            let record = ChainEvent::new("SwapExecuted")
+                .attr("pair_id", "ANET-WANET")
+                .attr("trader", &trader)
+                .attr("direction", direction)
+                .attr("amount_in", amount_in)
+                .attr("amount_out", out);
+            let [min_amount_out, deadline_block] = limits;
+            let request = json!({"trader": trader, "token_symbol": WANET_SYMBOL, "amount_in": amount_in, "anet_to_token": anet_in, "min_amount_out": min_amount_out, "deadline_block": deadline_block});
+            self.dex(key, "dex_swap", request, record);
+            out
+        }
+
+        /// `NodeState::bridge_burn_anet` for a bridge burn or a portal lock.
+        fn export(&mut self, key: &str, route: &str, ants: u64) {
+            let sender = wallet(key);
+            let recipient = format!("0x{}", "ab".repeat(20));
+            self.debit(&sender, ants);
+            let record = ChainEvent::new("NativeBurned")
+                .attr("address", &sender)
+                .attr("amount_ants", ants)
+                .attr("reason", "export");
+            let (record, request) = if route == "bridge_burn" {
+                (
+                    record
+                        .attr("bsc_recipient", &recipient)
+                        .attr("token_symbol", "ANET"),
+                    json!({"sender": sender, "bsc_recipient": recipient, "amount_ants": ants, "token_symbol": "ANET"}),
+                )
+            } else {
+                let request = json!({"sender": sender, "dst_chain_id": 56, "dst_recipient": recipient, "amount_ants": ants});
+                (record, request)
+            };
+            self.dex(key, route, request, record);
         }
     }
 
@@ -1185,11 +1523,15 @@ mod tests {
         );
         seal(&mut producer, "activation clawback", Vec::new(), &[]);
         producer.debit(&b, 500_000);
+        let recipient = format!("0x{}", "ab".repeat(20));
         let burned = ChainEvent::new("NativeBurned")
             .attr("address", &b)
             .attr("amount_ants", 500_000)
-            .attr("reason", "export");
-        producer.dex(KEY_B, "bridge_burn", burned);
+            .attr("reason", "export")
+            .attr("bsc_recipient", &recipient)
+            .attr("token_symbol", "ANET");
+        let request = json!({"sender": b, "bsc_recipient": recipient, "amount_ants": 500_000, "token_symbol": "ANET"});
+        producer.dex(KEY_B, "bridge_burn", request, burned);
         seal(
             &mut producer,
             "export and its network fee",
@@ -1324,7 +1666,8 @@ mod tests {
         let wrapped = ChainEvent::new(WRAP_EVENT)
             .attr("wallet", &a)
             .attr("amount_ants", ANET);
-        producer.dex(KEY_A, "dex_wrap", wrapped);
+        let request = json!({"wallet": a, "amount_ants": ANET});
+        producer.dex(KEY_A, "dex_wrap", request, wrapped);
         seal(&mut producer, "wrap", Vec::new(), &[&b]);
         let (anet, units) = (ANET / 2, ANET / 2);
         let lp_units = dex::initial_lp_units(anet.into(), units.into()).unwrap();
@@ -1350,7 +1693,9 @@ mod tests {
             .attr("anet_amount_ants", anet)
             .attr("token_amount_units", units)
             .attr("fee_bps", 30);
-        producer.dex(KEY_A, "dex_create_pool", created);
+        // No fee in the request: the default.
+        let request = json!({"provider": a, "token_symbol": WANET_SYMBOL, "anet_amount_ants": anet, "token_amount_units": units, "fee_bps": null});
+        producer.dex(KEY_A, "dex_create_pool", request, created);
         seal(&mut producer, "DEX pool creation", Vec::new(), &[&b]);
         let swap_in = ANET / 10;
         let pool = producer.wanet_pool().clone();
@@ -1376,7 +1721,8 @@ mod tests {
             .attr("direction", "ANET->WANET")
             .attr("amount_in", swap_in)
             .attr("amount_out", out);
-        producer.dex(KEY_B, "dex_swap", swapped);
+        let request = json!({"trader": b, "token_symbol": WANET_SYMBOL, "amount_in": swap_in, "anet_to_token": true, "min_amount_out": null, "deadline_block": null});
+        producer.dex(KEY_B, "dex_swap", request, swapped);
         seal(&mut producer, "DEX swap of ANET", Vec::new(), &[&b]);
         let pool = producer.wanet_pool().clone();
         let added = ANET / 10;
@@ -1397,7 +1743,8 @@ mod tests {
             .attr("lp_minted", minted)
             .attr("anet_amount_ants", added)
             .attr("token_amount_units", required);
-        producer.dex(KEY_A, "dex_add_liquidity", liquidity);
+        let request = json!({"provider": a, "token_symbol": WANET_SYMBOL, "anet_amount_ants": added, "token_amount_units": required});
+        producer.dex(KEY_A, "dex_add_liquidity", request, liquidity);
         seal(&mut producer, "DEX liquidity added", Vec::new(), &[&b]);
         let pool = producer.wanet_pool().clone();
         let back = out as u64 / 2;
@@ -1423,7 +1770,9 @@ mod tests {
             .attr("direction", "WANET->ANET")
             .attr("amount_in", back)
             .attr("amount_out", anet_out);
-        producer.dex(KEY_B, "dex_swap", swapped);
+        // Amounts signed as decimal strings, with the trader's limits.
+        let request = json!({"trader": b, "token_symbol": WANET_SYMBOL, "amount_in": back.to_string(), "anet_to_token": false, "min_amount_out": anet_out.to_string(), "deadline_block": producer.height});
+        producer.dex(KEY_B, "dex_swap", request, swapped);
         seal(&mut producer, "DEX swap into ANET", Vec::new(), &[&b]);
         let pool = producer.wanet_pool().clone();
         let burned = pool.lp_positions[&a] / 2;
@@ -1442,7 +1791,9 @@ mod tests {
             .attr("lp_burned", burned)
             .attr("anet_amount_ants", anet_out)
             .attr("token_amount_units", units_out);
-        producer.dex(KEY_A, "dex_remove_liquidity", removed);
+        let request =
+            json!({"provider": a, "token_symbol": WANET_SYMBOL, "lp_units": burned.to_string()});
+        producer.dex(KEY_A, "dex_remove_liquidity", request, removed);
         seal(&mut producer, "DEX liquidity removed", Vec::new(), &[&b]);
         let held = producer.tokens[WANET_SYMBOL].balances[&b];
         producer.move_units(WANET_SYMBOL, Some(&b), None, held);
@@ -1450,7 +1801,8 @@ mod tests {
         let unwrapped = ChainEvent::new(UNWRAP_EVENT)
             .attr("wallet", &b)
             .attr("amount_ants", held);
-        producer.dex(KEY_B, "dex_unwrap", unwrapped);
+        let request = json!({"wallet": b, "amount_units": held});
+        producer.dex(KEY_B, "dex_unwrap", request, unwrapped);
         seal(&mut producer, "unwrap", Vec::new(), &[&b]);
 
         // A signed ANRC-20 token in a pool: its balances are attributed too.
@@ -1495,7 +1847,8 @@ mod tests {
             .attr("anet_amount_ants", 1_000_000)
             .attr("token_amount_units", 500)
             .attr("fee_bps", 100);
-        producer.dex(KEY_C, "dex_create_pool", pooled);
+        let request = json!({"provider": c, "token_symbol": "TKN", "anet_amount_ants": "1000000", "token_amount_units": 500, "fee_bps": 100});
+        producer.dex(KEY_C, "dex_create_pool", request, pooled);
         seal(
             &mut producer,
             "DEX pool of an ANRC-20 token",
@@ -1681,11 +2034,14 @@ mod tests {
                 let amount = random(balance(&producer, index) / 2);
                 if amount > 0 {
                     producer.debit(&wallets[index], amount);
+                    let request = json!({"sender": wallets[index], "dst_chain_id": 56, "dst_recipient": format!("0x{}", "cd".repeat(20)), "amount_ants": amount});
+                    let auth = producer.sign(keys[index], "portal_lock", request);
                     producer.events.push(
                         ChainEvent::new("NativeBurned")
                             .attr("address", &wallets[index])
                             .attr("amount_ants", amount)
-                            .attr("reason", "export"),
+                            .attr("reason", "export")
+                            .attr("auth", sealed(&auth)),
                     );
                 }
             }
@@ -1799,13 +2155,16 @@ mod tests {
             let pool = producer.wanet_pool();
             pool.anet_reserve_ants += 10_000_000;
             pool.token_reserve_units -= u128::from(paid);
+            let request = json!({"trader": t, "token_symbol": WANET_SYMBOL, "amount_in": 10_000_000, "anet_to_token": true, "min_amount_out": null, "deadline_block": null});
+            let auth = producer.sign(KEY_A, "dex_swap", request);
             producer.events.push(
                 ChainEvent::new("SwapExecuted")
                     .attr("pair_id", "ANET-WANET")
                     .attr("trader", &t)
                     .attr("direction", "ANET->WANET")
                     .attr("amount_in", 10_000_000)
-                    .attr("amount_out", paid),
+                    .attr("amount_out", paid)
+                    .attr("auth", sealed(&auth)),
             );
             producer.seal(Vec::new(), Vec::new())
         };
@@ -1867,10 +2226,13 @@ mod tests {
             &|producer| {
                 producer.debit(&a, ANET);
                 producer.move_units(WANET_SYMBOL, None, Some(&a), ANET);
+                let auth =
+                    producer.sign(KEY_A, "dex_wrap", json!({"wallet": a, "amount_ants": ANET}));
                 producer.events.push(
                     ChainEvent::new(WRAP_EVENT)
                         .attr("wallet", &a)
-                        .attr("amount_ants", ANET),
+                        .attr("amount_ants", ANET)
+                        .attr("auth", sealed(&auth)),
                 );
             },
             &format!("{a} seals a dex_wrap operation without its network fee"),
@@ -1938,6 +2300,216 @@ mod tests {
                 );
             },
             "wallet migrations are retired from the AIP-4 height",
+        );
+    }
+
+    /// `block` seals one DEX or export record with the signed request of
+    /// `key`. The follower rejects it without the request, signed by another
+    /// wallet, on another chain, with each of `mismatches` in the signed
+    /// payload, and, once the wallet has sealed a request of that route, with
+    /// the previous nonce; then it accepts the block.
+    fn requested(
+        ledger: &mut LedgerVerifier,
+        position: u64,
+        block: &Block,
+        key: &str,
+        mismatches: &[(&str, Value)],
+    ) {
+        let auth: SignedActionAuthorization =
+            serde_json::from_str(&block.events[0].attributes["auth"]).unwrap();
+        let route = super::request_route(&block.events[0], &auth).unwrap();
+        let resign = |key: &str, nonce: u64, chain: &str, payload: &Value| {
+            let signed =
+                sign_action_for_test(key, route, nonce, auth.timestamp, chain, payload.clone());
+            Some(signed)
+        };
+        let with = |auth: Option<SignedActionAuthorization>| {
+            let mut block = block.clone();
+            let attributes = &mut block.events[0].attributes;
+            match auth {
+                Some(auth) => attributes.insert("auth".to_owned(), sealed(&auth)),
+                None => attributes.remove("auth"),
+            };
+            block
+        };
+        let (nonce, chain, payload) = (auth.nonce, auth.chain_id.as_str(), &auth.payload);
+        let mut variants = vec![
+            (
+                "without its request",
+                with(None),
+                "without the wallet's signed request".to_owned(),
+            ),
+            (
+                "signed by another wallet",
+                with(resign(KEY_D, nonce, chain, payload)),
+                format!("seals a request signed by {}", wallet(KEY_D)),
+            ),
+            (
+                "on another chain",
+                with(resign(key, nonce, "anet-other-chain", payload)),
+                "action chain_id does not match this node".to_owned(),
+            ),
+        ];
+        for (field, value) in mismatches {
+            let mut other = payload.clone();
+            other[*field] = value.clone();
+            variants.push((
+                *field,
+                with(resign(key, nonce, chain, &other)),
+                "does not match the request".to_owned(),
+            ));
+        }
+        if nonce > 1 {
+            variants.push((
+                "with the nonce of its previous request",
+                with(resign(key, nonce - 1, chain, payload)),
+                format!(
+                    "{route} authorization nonce {} of {} was already used",
+                    nonce - 1,
+                    auth.wallet
+                ),
+            ));
+        }
+        for (what, tampered, expected) in variants {
+            let error = rejected(ledger, position, &tampered);
+            assert!(
+                error.contains("breaks the AIP-4 attribution rule") && error.contains(&expected),
+                "{route} {what}: {error}"
+            );
+        }
+        ledger
+            .apply(position, block)
+            .unwrap_or_else(|error| panic!("{route}: {error:#}"));
+    }
+
+    /// From the activation height every DEX, wrap, unwrap and export record
+    /// carries the wallet's signed request (`docs/aips/aip-4.md` R6): each
+    /// kind passes, twice, and is rejected when its request is missing,
+    /// signed by another wallet or for another chain, does not match what the
+    /// record does or reuses a nonce. Below the height none is needed.
+    #[test]
+    fn dex_and_export_records_carry_the_wallets_signed_request() {
+        let chain = fee::TEST_CHAIN;
+        let (a, b, c) = (wallet(KEY_A), wallet(KEY_B), wallet(KEY_C));
+        let mut producer = Producer::new(chain);
+        for wallet in [&a, &b, &c] {
+            producer.activate(wallet, 1_000, CREDIT);
+        }
+        let height = fee::TEST_HEIGHT + 1;
+        let mut ledger = LedgerVerifier::new(chain).with_aip4_height(Some(height));
+        ledger
+            .apply(0, &producer.seal(Vec::new(), Vec::new()))
+            .unwrap();
+        producer.height = height - 1;
+        producer.wrap(KEY_C, ANET);
+        let mut below = producer.seal(Vec::new(), vec![b.clone()]);
+        below.events[0].attributes.remove("auth");
+        ledger
+            .apply(1, &below)
+            .expect("below the activation height a record needs no signed request");
+
+        let mut position = 1;
+        let mut seal = |producer: &mut Producer| {
+            position += 1;
+            (position, producer.seal(Vec::new(), vec![b.clone()]))
+        };
+        let other = |value: u64| json!(value + 1);
+        producer.wrap(KEY_A, 3 * ANET);
+        let (at, block) = seal(&mut producer);
+        requested(
+            &mut ledger,
+            at,
+            &block,
+            KEY_A,
+            &[("amount_ants", other(3 * ANET))],
+        );
+        producer.wrap(KEY_A, ANET);
+        let (at, block) = seal(&mut producer);
+        requested(
+            &mut ledger,
+            at,
+            &block,
+            KEY_A,
+            &[("amount_ants", other(ANET))],
+        );
+
+        producer.create_pool(KEY_A, ANET, ANET, None);
+        let (at, block) = seal(&mut producer);
+        let mismatches = [
+            ("anet_amount_ants", other(ANET)),
+            ("token_amount_units", other(ANET)),
+            ("fee_bps", json!(dex::DEFAULT_FEE_BPS + 1)),
+        ];
+        requested(&mut ledger, at, &block, KEY_A, &mismatches);
+        for _ in 0..2 {
+            let units = producer.add_liquidity(KEY_A, ANET / 10);
+            let (at, block) = seal(&mut producer);
+            let mismatches = [
+                ("token_symbol", json!("TKN")),
+                ("token_amount_units", other(units)),
+            ];
+            requested(&mut ledger, at, &block, KEY_A, &mismatches);
+        }
+
+        let out = producer.swap(KEY_B, ANET / 10, true, [Value::Null, Value::Null]);
+        let (at, block) = seal(&mut producer);
+        let mismatches = [
+            ("amount_in", other(ANET / 10)),
+            ("anet_to_token", json!(false)),
+        ];
+        requested(&mut ledger, at, &block, KEY_B, &mismatches);
+        // The trader's limits, the minimum signed as a decimal string.
+        let deadline = producer.height;
+        let back = producer.swap(KEY_B, out / 2, false, [json!("1"), json!(deadline)]);
+        let (at, block) = seal(&mut producer);
+        let mismatches = [
+            ("min_amount_out", json!((back + 1).to_string())),
+            ("deadline_block", json!(deadline - 1)),
+        ];
+        requested(&mut ledger, at, &block, KEY_B, &mismatches);
+
+        // All of the pool's LP units in two parts; then the pool again.
+        let held = producer.wanet_pool().lp_positions[&a];
+        for part in [held / 3, held - held / 3] {
+            producer.remove_liquidity(KEY_A, part);
+            let (at, block) = seal(&mut producer);
+            requested(
+                &mut ledger,
+                at,
+                &block,
+                KEY_A,
+                &[("lp_units", json!((part + 1).to_string()))],
+            );
+        }
+        assert!(producer.pools.is_empty());
+        producer.create_pool(KEY_A, ANET, ANET, Some(100));
+        let (at, block) = seal(&mut producer);
+        requested(&mut ledger, at, &block, KEY_A, &[("fee_bps", Value::Null)]);
+
+        let held = producer.tokens[WANET_SYMBOL].balances[&b];
+        for units in [held / 2, held - held / 2] {
+            producer.unwrap(KEY_B, units);
+            let (at, block) = seal(&mut producer);
+            requested(
+                &mut ledger,
+                at,
+                &block,
+                KEY_B,
+                &[("amount_units", other(units))],
+            );
+        }
+        for route in ["bridge_burn", "bridge_burn", "portal_lock", "portal_lock"] {
+            producer.export(KEY_C, route, ANET);
+            let (at, block) = seal(&mut producer);
+            let mut mismatches = vec![("amount_ants", other(ANET))];
+            if route == "bridge_burn" {
+                mismatches.push(("bsc_recipient", json!(format!("0x{}", "cd".repeat(20)))));
+            }
+            requested(&mut ledger, at, &block, KEY_C, &mismatches);
+        }
+        assert_eq!(
+            ledger.account(&c).map(|account| account.ants_balance),
+            producer.sealed.get(&c).map(|account| account.ants_balance)
         );
     }
 

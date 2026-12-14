@@ -26,7 +26,8 @@
 //!   wallet with 1,000 sessions, and every other debit except the network fee
 //!   uses only unlocked coins (`vesting`);
 //! * from the AIP-4 height, every balance change is the effect of one of the
-//!   block's own records (`attribution`).
+//!   block's own records, and every DEX, wrap, unwrap and export record
+//!   carries a valid, non-replayed signature of its wallet (`attribution`).
 //!
 //! Native ANET is the conserved quantity "account balances + DEX pool ANET
 //! reserves + WANET supply": wrapping moves ANET into WANET 1:1.
@@ -195,7 +196,7 @@ impl LedgerVerifier {
             transfer_nonces: self.transfer_nonces.clone(),
             vesting: self.vesting.clone(),
             validators: self.validators.clone(),
-            aip4: self.aip4,
+            aip4: self.aip4.clone(),
             report: self.report.clone(),
         }
     }
@@ -307,6 +308,21 @@ impl LedgerVerifier {
             .aip4
             .expect(block, &self.accounts, &self.pools, &self.tokens)
             .with_context(breaks_aip4)?;
+        for request in attributed.iter().flat_map(|expected| expected.requests()) {
+            let last = self
+                .action_nonces
+                .entry((request.wallet.clone(), request.route))
+                .or_insert(0);
+            if request.nonce <= *last {
+                bail!(
+                    "block at position {position} breaks the AIP-4 attribution rule: {} authorization nonce {} of {} was already used",
+                    request.route,
+                    request.nonce,
+                    request.wallet
+                );
+            }
+            *last = request.nonce;
+        }
         self.vesting.prepare(block.block_height, &self.accounts);
         state::replay_block_incremental(&mut self.accounts, block)
             .with_context(|| format!("block at position {position} failed ledger replay"))?;
@@ -829,12 +845,12 @@ fn attr_u64(event: &ChainEvent, key: &str) -> Result<u64> {
         .ok_or_else(|| anyhow!("{} event has no valid {key}", event.event_type))
 }
 
-fn payload_str<'a>(payload: &'a Value, key: &str) -> Option<&'a str> {
+pub(crate) fn payload_str<'a>(payload: &'a Value, key: &str) -> Option<&'a str> {
     payload.get(key).and_then(Value::as_str)
 }
 
 /// Signed amounts may be JSON numbers or decimal strings (exact u64).
-fn payload_u64(payload: &Value, key: &str) -> Option<u64> {
+pub(crate) fn payload_u64(payload: &Value, key: &str) -> Option<u64> {
     match payload.get(key)? {
         Value::Number(number) => number.as_u64(),
         Value::String(text) => text.trim().parse().ok(),

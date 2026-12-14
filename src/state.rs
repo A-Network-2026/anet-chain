@@ -494,11 +494,12 @@ pub struct DomainHistoryEntry {
 }
 
 /// Highest accepted nonce per (wallet, action) for authorizations sealed in
-/// blocks (ANRC-20, `.ant` and Creator NFT). The database nonce check runs
-/// before the state lock, so two concurrent actions could otherwise be sealed
-/// out of order and every follower (which requires strictly increasing nonces)
-/// would reject the block. Checking and advancing here, under the write lock,
-/// keeps sealed order strictly increasing.
+/// blocks (ANRC-20, `.ant` and Creator NFT, and from the AIP-4 height DEX,
+/// wrap, unwrap, export and portal-lock requests). The database nonce check
+/// runs before the state lock, so two concurrent actions could otherwise be
+/// sealed out of order and every follower (which requires strictly
+/// increasing nonces) would reject the block. Checking and advancing here,
+/// under the write lock, keeps sealed order strictly increasing.
 #[derive(Debug, Default)]
 pub struct SealedActionNonces(HashMap<(String, String), u64>);
 
@@ -506,6 +507,13 @@ impl SealedActionNonces {
     pub fn from_blocks(blocks: &[Block]) -> Self {
         let mut nonces = Self::default();
         for event in blocks.iter().flat_map(|block| &block.events) {
+            let Some(auth) = event
+                .attributes
+                .get("auth")
+                .and_then(|auth| serde_json::from_str::<SignedActionAuthorization>(auth).ok())
+            else {
+                continue;
+            };
             let op = event.attributes.get("op").map(String::as_str).unwrap_or("");
             let action = match event.event_type.as_str() {
                 "TokenTransferred" => format!("anrc20_{op}"),
@@ -513,14 +521,10 @@ impl SealedActionNonces {
                 creator_nft::EVENT_TYPE => creator_nft::action_for_op(op)
                     .unwrap_or_default()
                     .to_owned(),
-                _ => continue,
-            };
-            let Some(auth) = event
-                .attributes
-                .get("auth")
-                .and_then(|auth| serde_json::from_str::<SignedActionAuthorization>(auth).ok())
-            else {
-                continue;
+                _ => match attribution::request_route(event, &auth) {
+                    Some(route) => route.to_owned(),
+                    None => continue,
+                },
             };
             let key = (auth.wallet.trim().to_uppercase(), action);
             let last = nonces.0.entry(key).or_insert(0);
@@ -1756,15 +1760,36 @@ impl NodeState {
         attribution::Rule::new(&self.chain_id).is_active(self.next_block_height())
     }
 
-    /// A DEX record with what it moves (and a new pool's fee), once AIP-4
-    /// applies.
-    fn with_amounts(&self, mut event: ChainEvent, amounts: &[(&str, u64)]) -> ChainEvent {
+    /// A DEX, wrap or unwrap record as it is sealed: from the AIP-4 height
+    /// with what it moves (and a new pool's fee) and the wallet's signed
+    /// request.
+    fn sealed_record(
+        &self,
+        mut event: ChainEvent,
+        amounts: &[(&str, u64)],
+        auth: &SignedActionAuthorization,
+    ) -> Result<ChainEvent> {
         if self.aip4_active() {
             for (key, value) in amounts {
                 event = event.attr(key, value);
             }
+            event = event.attr("auth", sealed_auth(auth)?);
         }
-        event
+        Ok(event)
+    }
+
+    /// From the AIP-4 height a portal lock's export record carries the
+    /// wallet's signed request, as a bridge burn's does at every height.
+    pub fn seal_portal_lock_request(
+        &mut self,
+        address: &str,
+        amount_ants: u64,
+        auth: &SignedActionAuthorization,
+    ) -> Result<()> {
+        if !self.aip4_active() {
+            return Ok(());
+        }
+        self.seal_export_release(address, amount_ants, vec![("auth", sealed_auth(auth)?)])
     }
 
     /// Run a signed action that pays the fixed network fee. The fee is debited
@@ -2292,6 +2317,7 @@ impl NodeState {
         anet_amount_ants: u64,
         token_amount_units: u64,
         fee_bps: Option<u16>,
+        auth: &SignedActionAuthorization,
     ) -> Result<DexLiquidityResult> {
         let provider = provider.trim().to_uppercase();
         if !crate::transaction::is_valid_anet_wallet(&provider) {
@@ -2310,6 +2336,18 @@ impl NodeState {
         let fee_bps = dex::validate_fee_bps(fee_bps.unwrap_or(dex::DEFAULT_FEE_BPS))?;
         let total_lp_units =
             dex::initial_lp_units(u128::from(anet_amount_ants), u128::from(token_amount_units))?;
+        let record = self.sealed_record(
+            ChainEvent::new("PoolCreated")
+                .attr("pair_id", &pair_id)
+                .attr("provider", &provider)
+                .attr("token_symbol", &symbol),
+            &[
+                ("anet_amount_ants", anet_amount_ants),
+                ("token_amount_units", token_amount_units),
+                ("fee_bps", fee_bps.into()),
+            ],
+            auth,
+        )?;
 
         let mut account = self.ensure_eligible_account(&provider)?.clone();
         self.ensure_spendable(&provider, anet_amount_ants)?;
@@ -2340,19 +2378,7 @@ impl NodeState {
         self.accounts.insert(provider.clone(), account);
         self.dex_pools.insert(pair_id.clone(), pool);
         self.pending_block_event = Some("DEX: Create Pool".to_string());
-        self.emit_event(
-            self.with_amounts(
-                ChainEvent::new("PoolCreated")
-                    .attr("pair_id", &pair_id)
-                    .attr("provider", &provider)
-                    .attr("token_symbol", &symbol),
-                &[
-                    ("anet_amount_ants", anet_amount_ants),
-                    ("token_amount_units", token_amount_units),
-                    ("fee_bps", fee_bps.into()),
-                ],
-            ),
-        );
+        self.emit_event(record);
         self.pending_state_commit = true;
 
         Ok(DexLiquidityResult {
@@ -2363,12 +2389,24 @@ impl NodeState {
         })
     }
 
-    pub fn dex_wrap_anet(&mut self, wallet: &str, amount_ants: u64) -> Result<u64> {
+    pub fn dex_wrap_anet(
+        &mut self,
+        wallet: &str,
+        amount_ants: u64,
+        auth: &SignedActionAuthorization,
+    ) -> Result<u64> {
         if amount_ants == 0 {
             return Err(anyhow!("wrap amount must be greater than zero"));
         }
 
         let wallet = wallet.trim().to_uppercase();
+        let record = self.sealed_record(
+            ChainEvent::new(attribution::WRAP_EVENT)
+                .attr("wallet", &wallet)
+                .attr("amount_ants", amount_ants),
+            &[],
+            auth,
+        )?;
         // Wrapping is the on-ramp for swapping mined coins out to wANET, so
         // it honors the mined-coin vesting schedule.
         self.ensure_vested_for_swap_out(&wallet, amount_ants)?;
@@ -2383,11 +2421,7 @@ impl NodeState {
             .copied()
             .unwrap_or(0);
         if self.aip4_active() {
-            self.emit_event(
-                ChainEvent::new(attribution::WRAP_EVENT)
-                    .attr("wallet", &wallet)
-                    .attr("amount_ants", amount_ants),
-            );
+            self.emit_event(record);
         }
         self.accounts.insert(wallet, account);
         self.pending_block_event = Some("DEX: Wrap ANET -> WANET".to_string());
@@ -2396,23 +2430,31 @@ impl NodeState {
         Ok(wanet_balance)
     }
 
-    pub fn dex_unwrap_wanet(&mut self, wallet: &str, amount_units: u64) -> Result<u64> {
+    pub fn dex_unwrap_wanet(
+        &mut self,
+        wallet: &str,
+        amount_units: u64,
+        auth: &SignedActionAuthorization,
+    ) -> Result<u64> {
         if amount_units == 0 {
             return Err(anyhow!("unwrap amount must be greater than zero"));
         }
 
         let wallet = wallet.trim().to_uppercase();
+        let record = self.sealed_record(
+            ChainEvent::new(attribution::UNWRAP_EVENT)
+                .attr("wallet", &wallet)
+                .attr("amount_ants", amount_units),
+            &[],
+            auth,
+        )?;
         let mut account = self.ensure_eligible_account(&wallet)?.clone();
         debit_asset(&mut account, WANET_SYMBOL, amount_units)?;
         debit_wanet_registry_balance(&mut self.token_registry, &wallet, amount_units)?;
         credit_anet(&mut account, amount_units)?;
         let anet_balance = account.ants_balance;
         if self.aip4_active() {
-            self.emit_event(
-                ChainEvent::new(attribution::UNWRAP_EVENT)
-                    .attr("wallet", &wallet)
-                    .attr("amount_ants", amount_units),
-            );
+            self.emit_event(record);
         }
         self.accounts.insert(wallet, account);
         self.pending_block_event = Some("DEX: Unwrap WANET -> ANET".to_string());
@@ -2427,6 +2469,7 @@ impl NodeState {
         token_symbol: &str,
         anet_amount_ants: u64,
         token_amount_units: u64,
+        auth: &SignedActionAuthorization,
     ) -> Result<DexLiquidityResult> {
         let provider = provider.trim().to_uppercase();
         let market_pool = self.require_l1_price_discovery_pool(token_symbol)?;
@@ -2470,6 +2513,17 @@ impl NodeState {
         if minted_lp == 0 {
             return Err(anyhow!("liquidity contribution is too small"));
         }
+        let record = self.sealed_record(
+            ChainEvent::new("LiquidityAdded")
+                .attr("pair_id", &pair_id)
+                .attr("provider", &provider)
+                .attr("lp_minted", minted_lp.to_string()),
+            &[
+                ("anet_amount_ants", anet_amount_ants),
+                ("token_amount_units", token_amount_units),
+            ],
+            auth,
+        )?;
 
         let mut account = self.ensure_eligible_account(&provider)?.clone();
         self.ensure_spendable(&provider, anet_amount_ants)?;
@@ -2514,18 +2568,7 @@ impl NodeState {
         self.dex_pools.insert(pair_id.clone(), pool);
 
         self.pending_block_event = Some("DEX: Add Liquidity".to_string());
-        self.emit_event(
-            self.with_amounts(
-                ChainEvent::new("LiquidityAdded")
-                    .attr("pair_id", &pair_id)
-                    .attr("provider", &provider)
-                    .attr("lp_minted", minted_lp.to_string()),
-                &[
-                    ("anet_amount_ants", anet_amount_ants),
-                    ("token_amount_units", token_amount_units),
-                ],
-            ),
-        );
+        self.emit_event(record);
         self.pending_state_commit = true;
 
         Ok(DexLiquidityResult {
@@ -2541,6 +2584,7 @@ impl NodeState {
         provider: &str,
         token_symbol: &str,
         lp_units: u128,
+        auth: &SignedActionAuthorization,
     ) -> Result<DexRemoveLiquidityResult> {
         if lp_units == 0 {
             return Err(anyhow!("LP units must be greater than zero"));
@@ -2580,6 +2624,16 @@ impl NodeState {
             u64::try_from(anet_out).map_err(|_| anyhow!("ANET withdrawal overflowed"))?;
         let token_out_u64 =
             u64::try_from(token_out).map_err(|_| anyhow!("token withdrawal overflowed"))?;
+        let record = self.sealed_record(
+            ChainEvent::new("LiquidityRemoved")
+                .attr("pair_id", &pair_id)
+                .attr("provider", &provider)
+                .attr("lp_burned", lp_units.to_string())
+                .attr("anet_amount_ants", anet_out.to_string())
+                .attr("token_amount_units", token_out.to_string()),
+            &[],
+            auth,
+        )?;
 
         let mut account = self
             .accounts
@@ -2629,14 +2683,7 @@ impl NodeState {
         }
 
         self.pending_block_event = Some("DEX: Remove Liquidity".to_string());
-        self.emit_event(
-            ChainEvent::new("LiquidityRemoved")
-                .attr("pair_id", &pair_id)
-                .attr("provider", &provider)
-                .attr("lp_burned", lp_units.to_string())
-                .attr("anet_amount_ants", anet_out.to_string())
-                .attr("token_amount_units", token_out.to_string()),
-        );
+        self.emit_event(record);
         self.pending_state_commit = true;
 
         Ok(DexRemoveLiquidityResult {
@@ -2689,6 +2736,7 @@ impl NodeState {
         })
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub fn dex_swap(
         &mut self,
         trader: &str,
@@ -2697,6 +2745,7 @@ impl NodeState {
         anet_to_token: bool,
         min_amount_out: Option<u64>,
         deadline_block: Option<u64>,
+        auth: &SignedActionAuthorization,
     ) -> Result<DexSwapResult> {
         let current_height = self
             .blocks
@@ -2760,6 +2809,16 @@ impl NodeState {
 
         let amount_out_u64 =
             u64::try_from(amount_out).map_err(|_| anyhow!("swap output overflowed"))?;
+        let record = self.sealed_record(
+            ChainEvent::new("SwapExecuted")
+                .attr("pair_id", &pair_id)
+                .attr("trader", &trader)
+                .attr("direction", &direction)
+                .attr("amount_in", amount_in)
+                .attr("amount_out", amount_out),
+            &[],
+            auth,
+        )?;
         let mut account = self.ensure_eligible_account(&trader)?.clone();
         if anet_to_token {
             self.ensure_spendable(&trader, amount_in)?;
@@ -2828,14 +2887,7 @@ impl NodeState {
         self.accounts.insert(trader.clone(), account);
         self.dex_pools.insert(pair_id.clone(), pool);
         self.pending_block_event = Some("DEX: Swap".to_string());
-        self.emit_event(
-            ChainEvent::new("SwapExecuted")
-                .attr("pair_id", &pair_id)
-                .attr("trader", &trader)
-                .attr("direction", &direction)
-                .attr("amount_in", amount_in)
-                .attr("amount_out", amount_out),
-        );
+        self.emit_event(record);
         self.pending_state_commit = true;
 
         Ok(DexSwapResult {
@@ -4989,6 +5041,11 @@ fn credit_asset(account: &mut AccountState, symbol: &str, amount: u64) -> Result
     Ok(())
 }
 
+/// A signed authorization as a record seals it: canonical JSON.
+fn sealed_auth(auth: &SignedActionAuthorization) -> Result<String> {
+    canonical_json_string(&serde_json::to_value(auth)?)
+}
+
 /// ANRC-20 event carrying the holder's signed authorization, so any follower can
 /// re-verify who authorized the operation.
 pub(crate) fn sealed_token_event(
@@ -4999,7 +5056,7 @@ pub(crate) fn sealed_token_event(
     amount: u64,
     auth: &SignedActionAuthorization,
 ) -> Result<ChainEvent> {
-    let auth = canonical_json_string(&serde_json::to_value(auth)?)?;
+    let auth = sealed_auth(auth)?;
     Ok(ChainEvent::new("TokenTransferred")
         .attr("symbol", symbol)
         .attr("from", from)
@@ -5260,7 +5317,8 @@ mod tests {
         let wallet = "ANET7BD9723DB3CE4D6BFF7E02F4DEE5B0DCE36C";
         let at = Utc.timestamp_opt(1_800_000_000, 0).single().unwrap();
         let auth = |action: &str, nonce: u64| {
-            let signed = sign_action_for_test(key, action, nonce, at, "c", serde_json::json!({}));
+            let payload = serde_json::json!({ "route": action });
+            let signed = sign_action_for_test(key, action, nonce, at, "c", payload);
             canonical_json_string(&serde_json::to_value(signed).unwrap()).unwrap()
         };
         let events = vec![
@@ -5271,6 +5329,9 @@ mod tests {
                 .attr("op", "register")
                 .attr("auth", auth("ant_register", 3)),
             ChainEvent::new("TokenTransferred").attr("symbol", "ANET"),
+            // From the AIP-4 height: DEX and export records.
+            ChainEvent::new("SwapExecuted").attr("auth", auth("dex_swap", 4)),
+            ChainEvent::new("NativeBurned").attr("auth", auth("portal_lock", 2)),
         ];
         let block = Block::new(
             0,
@@ -5297,6 +5358,10 @@ mod tests {
         assert!(nonces.check(wallet, "anrc20_transfer", 8).is_ok());
         assert!(nonces.check(wallet, "ant_register", 3).is_err());
         assert!(nonces.check(wallet, "ant_transfer", 1).is_ok());
+        assert!(nonces.check(wallet, "dex_swap", 4).is_err());
+        assert!(nonces.check(wallet, "dex_swap", 5).is_ok());
+        assert!(nonces.check(wallet, "portal_lock", 2).is_err());
+        assert!(nonces.check(wallet, "bridge_burn", 1).is_ok());
         // A request that reaches the state lock after a higher nonce was
         // accepted is refused, so sealed order stays strictly increasing.
         nonces.record(wallet, "ant_register", 10);

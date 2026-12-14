@@ -3340,6 +3340,10 @@ async fn post_bridge_burn(
     // seal the debit, and no other mutation can interleave, before the insert
     // succeeds, so the rollback below restores exactly the pre-burn state.
     let mut state = context.state.write().await;
+    state
+        .sealed_action_nonces
+        .check(&sender_claim, "bridge_burn", request.auth.nonce)
+        .map_err(conflict)?;
     let snapshot = BurnRollback::capture(&state);
     let new_balance = state
         .with_network_fee(&sender_claim, "bridge_burn", &request.auth, |state| {
@@ -3385,6 +3389,9 @@ async fn post_bridge_burn(
             "bridge burn could not be sealed: {error}"
         )));
     }
+    state
+        .sealed_action_nonces
+        .record(&sender_claim, "bridge_burn", request.auth.nonce);
     drop(state);
 
     tracing::info!(
@@ -4377,6 +4384,10 @@ async fn post_dex_create_pool(
     }
 
     let mut state = context.state.write().await;
+    state
+        .sealed_action_nonces
+        .check(&auth_wallet, "dex_create_pool", request.auth.nonce)
+        .map_err(conflict)?;
     let result = state
         .with_network_fee(&auth_wallet, "dex_create_pool", &request.auth, |state| {
             state.dex_create_pool(
@@ -4385,9 +4396,13 @@ async fn post_dex_create_pool(
                 anet_amount_ants,
                 token_amount_units,
                 request.fee_bps,
+                &request.auth,
             )
         })
         .map_err(bad_request)?;
+    state
+        .sealed_action_nonces
+        .record(&auth_wallet, "dex_create_pool", request.auth.nonce);
 
     Ok((StatusCode::CREATED, Json(result)).into_response())
 }
@@ -4430,11 +4445,18 @@ async fn post_dex_wrap(
     }
 
     let mut state = context.state.write().await;
+    state
+        .sealed_action_nonces
+        .check(&auth_wallet, "dex_wrap", request.auth.nonce)
+        .map_err(conflict)?;
     let wanet_balance = state
         .with_network_fee(&auth_wallet, "dex_wrap", &request.auth, |state| {
-            state.dex_wrap_anet(&wallet, amount_ants)
+            state.dex_wrap_anet(&wallet, amount_ants, &request.auth)
         })
         .map_err(bad_request)?;
+    state
+        .sealed_action_nonces
+        .record(&auth_wallet, "dex_wrap", request.auth.nonce);
     let anet_balance = state
         .account_view(&wallet)
         .ok_or_else(|| not_found(format!("account {wallet} not found")))?
@@ -4491,11 +4513,18 @@ async fn post_dex_unwrap(
     }
 
     let mut state = context.state.write().await;
+    state
+        .sealed_action_nonces
+        .check(&auth_wallet, "dex_unwrap", request.auth.nonce)
+        .map_err(conflict)?;
     let anet_raw_balance = state
         .with_network_fee(&auth_wallet, "dex_unwrap", &request.auth, |state| {
-            state.dex_unwrap_wanet(&wallet, amount_units)
+            state.dex_unwrap_wanet(&wallet, amount_units, &request.auth)
         })
         .map_err(bad_request)?;
+    state
+        .sealed_action_nonces
+        .record(&auth_wallet, "dex_unwrap", request.auth.nonce);
     let wanet_balance = state
         .accounts
         .get(&wallet)
@@ -4560,6 +4589,10 @@ async fn post_dex_add_liquidity(
     }
 
     let mut state = context.state.write().await;
+    state
+        .sealed_action_nonces
+        .check(&auth_wallet, "dex_add_liquidity", request.auth.nonce)
+        .map_err(conflict)?;
     let result = state
         .with_network_fee(&auth_wallet, "dex_add_liquidity", &request.auth, |state| {
             state.dex_add_liquidity(
@@ -4567,9 +4600,13 @@ async fn post_dex_add_liquidity(
                 &token_symbol,
                 anet_amount_ants,
                 token_amount_units,
+                &request.auth,
             )
         })
         .map_err(bad_request)?;
+    state
+        .sealed_action_nonces
+        .record(&auth_wallet, "dex_add_liquidity", request.auth.nonce);
 
     Ok((StatusCode::OK, Json(result)).into_response())
 }
@@ -4616,14 +4653,28 @@ async fn post_dex_remove_liquidity(
     }
 
     let mut state = context.state.write().await;
+    state
+        .sealed_action_nonces
+        .check(&auth_wallet, "dex_remove_liquidity", request.auth.nonce)
+        .map_err(conflict)?;
     let result = state
         .with_network_fee(
             &auth_wallet,
             "dex_remove_liquidity",
             &request.auth,
-            |state| state.dex_remove_liquidity(&request.provider, &token_symbol, lp_units),
+            |state| {
+                state.dex_remove_liquidity(
+                    &request.provider,
+                    &token_symbol,
+                    lp_units,
+                    &request.auth,
+                )
+            },
         )
         .map_err(bad_request)?;
+    state
+        .sealed_action_nonces
+        .record(&auth_wallet, "dex_remove_liquidity", request.auth.nonce);
 
     Ok((StatusCode::OK, Json(result)).into_response())
 }
@@ -4692,6 +4743,10 @@ async fn post_dex_swap_execute(
     }
 
     let mut state = context.state.write().await;
+    state
+        .sealed_action_nonces
+        .check(&auth_wallet, "dex_swap", request.auth.nonce)
+        .map_err(conflict)?;
     let result = state
         .with_network_fee(&auth_wallet, "dex_swap", &request.auth, |state| {
             state.dex_swap(
@@ -4701,9 +4756,13 @@ async fn post_dex_swap_execute(
                 request.anet_to_token,
                 min_amount_out,
                 request.deadline_block,
+                &request.auth,
             )
         })
         .map_err(bad_request)?;
+    state
+        .sealed_action_nonces
+        .record(&auth_wallet, "dex_swap", request.auth.nonce);
 
     Ok((StatusCode::OK, Json(result)).into_response())
 }
@@ -5426,12 +5485,23 @@ async fn post_bridge_portal_lock(
     // Burn and persist under one write lock so a failed insert rolls back
     // exactly (see `post_bridge_burn`).
     let mut state = context.state.write().await;
+    state
+        .sealed_action_nonces
+        .check(&sender, "portal_lock", request.auth.nonce)
+        .map_err(conflict)?;
     let snapshot = BurnRollback::capture(&state);
     state
         .with_network_fee(&sender, "portal_lock", &request.auth, |state| {
             state.bridge_burn_anet(&sender, request.amount_ants)
         })
         .map_err(bad_request)?;
+    if let Err(error) = state.seal_portal_lock_request(&sender, request.amount_ants, &request.auth)
+    {
+        snapshot.restore(&mut state);
+        return Err(service_unavailable(format!(
+            "portal lock could not be sealed: {error}"
+        )));
+    }
     let row = match db::insert_portal_lock(
         chain_db.as_ref(),
         &sender,
@@ -5450,6 +5520,9 @@ async fn post_bridge_portal_lock(
             )));
         }
     };
+    state
+        .sealed_action_nonces
+        .record(&sender, "portal_lock", request.auth.nonce);
     drop(state);
 
     Ok((StatusCode::OK, Json(portal_lock_view(&row))))
