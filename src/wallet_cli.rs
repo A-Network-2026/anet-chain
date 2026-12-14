@@ -523,17 +523,28 @@ async fn balance(target: &str, opts: &Options) -> Result<()> {
         None => println!("Locked:       none reported (AIP-2 is not active on this node)"),
     }
 
-    // No block holds these yet: queued transfers, the next nonce and the unlock status.
-    let activity = producer
-        .get(&format!("/accounts/{address}/activity?limit=100"))
+    // No block holds these yet: queued transfers, the next nonce and the unlock
+    // status. They count only from a producer on the same chain.
+    let same_chain = producer
+        .sync_head()
         .await
-        .ok()
-        .flatten();
-    let unlock = producer
-        .get(&format!("/accounts/{address}/unlock-status"))
-        .await
-        .ok()
-        .flatten();
+        .is_ok_and(|head| head["chain_id"] == opts.chain_id.as_str());
+    let (activity, unlock) = if same_chain {
+        (
+            producer
+                .get(&format!("/accounts/{address}/activity?limit=100"))
+                .await
+                .ok()
+                .flatten(),
+            producer
+                .get(&format!("/accounts/{address}/unlock-status"))
+                .await
+                .ok()
+                .flatten(),
+        )
+    } else {
+        (None, None)
+    };
     let queued: u64 = activity
         .iter()
         .flat_map(|activity| activity["history"].as_array().into_iter().flatten())
@@ -546,10 +557,14 @@ async fn balance(target: &str, opts: &Options) -> Result<()> {
             .and_then(|unlock| unlock["p2p_enabled"].as_bool())
             .unwrap_or(sessions >= MIN_SESSIONS_FOR_ANET);
     if can_send {
-        let fee = producer
-            .transfer_fee()
-            .await
-            .unwrap_or(FIXED_NETWORK_FEE_ANTS);
+        let fee = if same_chain {
+            producer
+                .transfer_fee()
+                .await
+                .unwrap_or(FIXED_NETWORK_FEE_ANTS)
+        } else {
+            FIXED_NETWORK_FEE_ANTS
+        };
         let available = unlocked.unwrap_or(total).saturating_sub(queued);
         println!(
             "Spendable:    {} in one transfer, after the {} ANET fee",
@@ -594,8 +609,8 @@ async fn balance(target: &str, opts: &Options) -> Result<()> {
     {
         Some(nonce) => println!("Next nonce:   {nonce}"),
         None => eprintln!(
-            "The producer ({}) did not answer: queued transfers and the next nonce are unknown.",
-            producer.url
+            "The producer ({}) did not answer on chain {}: queued transfers and the next nonce are unknown.",
+            producer.url, opts.chain_id
         ),
     }
     Ok(())
@@ -778,6 +793,15 @@ async fn broadcast(file: &Path, opts: &Options) -> Result<()> {
         .clone()
         .into_transaction()
         .with_context(|| format!("{} does not verify; nothing was sent", file.display()))?;
+    if signed.chain_id != opts.chain_id {
+        bail!(
+            "{} is signed for chain {:?}, and your node is checked for {:?}: pass --chain-id {} with a node on that chain. Nothing was sent.",
+            file.display(),
+            signed.chain_id,
+            opts.chain_id,
+            signed.chain_id
+        );
+    }
     let (node, _) = verified_node(opts).await?;
     let producer = Node::producer(opts)?;
     show(&signed, None, Some(producer.url.as_str()));
@@ -795,7 +819,12 @@ async fn submit(
     signed: &SignedTransactionRequest,
     file: &Path,
 ) -> Result<()> {
-    let flags = format!("{}{}", node.flag, producer.flag);
+    let chain = if signed.chain_id == MAINNET_CHAIN_ID {
+        String::new()
+    } else {
+        format!(" --chain-id {}", signed.chain_id)
+    };
+    let flags = format!("{chain}{}{}", node.flag, producer.flag);
     let check = format!(
         "{} tx status {} --from {}{flags}",
         program(),
@@ -1190,7 +1219,13 @@ impl Node {
         if !url.starts_with("https://") && !url.starts_with("http://") {
             bail!("the --{option} URL must start with https:// or http:// (got {url})");
         }
-        let flag = if url == default {
+        // What a printed command without the option would reach again.
+        let rerun = env::var(env_name)
+            .ok()
+            .map(|url| url.trim().trim_end_matches('/').to_owned())
+            .filter(|url| !url.is_empty())
+            .unwrap_or_else(|| default.to_owned());
+        let flag = if url == rerun {
             String::new()
         } else {
             format!(" --{option} {url}")

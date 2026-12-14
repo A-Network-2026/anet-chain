@@ -121,6 +121,9 @@ refused "not a node that verifies blocks" cli balance "$A" --node "$PRODUCER" \
   && pass "the wallet refuses to read balances from the producer instead of your own node" || fail "balance through the producer"
 refused "none answers" cli balance "$A" --node http://127.0.0.1:9 \
   && pass "the wallet refuses to work while your own node is not running" || fail "balance with no node"
+out="$("$NODE" balance "$A" --chain-id "$CHAIN" --node "$F1" --producer http://127.0.0.1:9 2>&1)" \
+  && echo "$out" | grep -q "^Total: *2.62144000 ANET" && echo "$out" | grep -q "did not answer on chain $CHAIN" && ! echo "$out" | grep -q "^Next nonce" \
+  && pass "with the producer down, balance still shows what your node verified and says what is unknown" || fail "balance without producer: $out"
 
 # Computer 2 restores A from the phrase alone.
 restored="$(printf '%s\n' "$SECRET" | cli wallet restore alice --wallet-dir "$PC2" 2>/dev/null | field Address)"
@@ -142,7 +145,8 @@ cli send --from alice --to "$B" --amount 1.25 --memo "cli devnet" --node "$F1" -
 HASH="$(field Transaction <"$WORK/send.out")"
 grep -q "Chain id:  $CHAIN" "$WORK/send.err" && grep -q "Fee:       0.00025000 ANET (25,000 ANTS)" "$WORK/send.err" \
   && grep -q "Nonce:     1" "$WORK/send.err" && grep -q "To:        $B" "$WORK/send.err" && [ ${#HASH} = 64 ] \
-  && pass "send showed recipient, amount, fee, nonce and chain id, then the producer accepted $HASH" \
+  && grep -q -- "tx status $HASH --from $A --chain-id $CHAIN --node $F1 --producer $PRODUCER" "$WORK/send.err" \
+  && pass "send showed recipient, amount, fee, nonce and chain id, the producer accepted $HASH, and the check command keeps the chain, node and producer" \
   || fail "send: $(cat "$WORK/send.out" "$WORK/send.err")"
 [ "$(json "d['tx_hash']" <"$PC2/sent/$HASH.json" 2>/dev/null)" = "$HASH" ] \
   && pass "send saved the signed transfer before broadcasting it, for a safe resend" || fail "no saved copy of the sent transfer"
@@ -175,8 +179,10 @@ refused "is on chain" "$NODE" send --from alice --to "$B" --amount 0.1 --node "$
   && pass "send refuses before signing when your node is on another chain" || fail "send on the wrong chain"
 NONCE="$(cli balance alice --node "$F1" --wallet-dir "$PC1" 2>/dev/null | field 'Next nonce')"
 "$NODE" tx sign --from alice --to "$B" --amount 0.1 --nonce "$NONCE" --out "$WORK/wrong-chain.json" --wallet-dir "$PC1" --yes --chain-id anet-wrong-1 2>/dev/null
-refused "chain_id does not match this node" cli tx broadcast "$WORK/wrong-chain.json" --node "$F1" --yes \
-  && pass "the producer refuses a transfer signed for another chain id" || fail "wrong chain id accepted"
+refused 'signed for chain "anet-wrong-1"' cli tx broadcast "$WORK/wrong-chain.json" --node "$F1" --yes \
+  && pass "broadcast refuses, before sending, a transfer signed for a chain your node does not follow" || fail "wrong-chain file broadcast"
+curl -s -X POST -H 'Content-Type: application/json' --data @"$WORK/wrong-chain.json" "$PRODUCER/transactions" | grep -q "chain_id does not match this node" \
+  && pass "the producer refuses a transfer signed for another chain id" || fail "wrong chain id accepted by the producer"
 refused "insufficient balance" cli send --from alice --to "$B" --amount 1000 --node "$F1" --wallet-dir "$PC1" --yes \
   && pass "send refuses an amount above the balance before signing" || fail "overdraft send"
 cli tx sign --from alice --to "$B" --amount 1000 --nonce "$NONCE" --out "$WORK/overdraft.json" --wallet-dir "$PC1" --yes 2>/dev/null
