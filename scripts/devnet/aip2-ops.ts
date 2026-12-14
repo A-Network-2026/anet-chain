@@ -187,7 +187,8 @@ if (phase === "post") {
 
 if (phase === "aip4") {
   // AIP-4 mode (docs/aips/aip-4.md): the DEX and export records the other
-  // phases do not seal, each attributed by the follower from its record.
+  // phases do not seal, each attributed by the follower from its record and
+  // checked against the wallet's signed request it seals (R6).
   type Pool = { anet_reserve_ants: string; token_reserve_units: string; lp_positions: Record<string, string> };
   type Assets = { asset_balances?: Record<string, number> };
   const pool = () => producer.get<Pool>("/dex/pools/WANET");
@@ -213,6 +214,9 @@ if (phase === "aip4") {
   check("WANET can be unwrapped", rest > 0 && unwrapped === "", { rest, unwrapped });
   const exported = await refusal(() => burn(KEY_C, ANET / 100));
   check("unlocked coins can be bridged out", exported === "", exported);
+  const lock = { sender: C, dst_chain_id: 56, dst_recipient: `0x${"cd".repeat(20)}`, amount_ants: ANET / 100 };
+  const locked = await refusal(() => action(KEY_C, "portal_lock", "/bridge/x/lock", lock));
+  check("unlocked coins can be locked in the portal", locked === "", locked);
   await sealed();
 }
 

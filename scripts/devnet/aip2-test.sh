@@ -10,7 +10,8 @@
 #
 # DEVNET_AIP4=1 also activates AIP-4 (docs/aips/aip-4.md) at the AIP-2 height
 # (ANET_TEST_AIP4_HEIGHT): the producer checks every block before sealing it,
-# the remaining DEX and export records are sealed too, and a peer serving a
+# the remaining DEX, export and portal-lock records are sealed too, each with
+# the wallet's signed request, which the follower checks, and a peer serving a
 # copy of the chain with 1 ANTS moved between two accounts is rejected by an
 # AIP-4 follower and accepted by a follower without it (a soft fork).
 #
@@ -154,7 +155,7 @@ report="$(curl -sf "$F1/node/status" | json "(d['ledger'].get('aip2_height'), d[
 
 if [ "${DEVNET_AIP4:-0}" = 1 ]; then
   ops "$PRODUCER" aip4
-  converged && pass "the follower attributed every DEX, wrap, unwrap and export record (AIP-4)" || fail "follower did not converge after the AIP-4 operations"
+  converged && pass "the follower attributed every DEX, wrap, unwrap and export record and checked its signed request (AIP-4)" || fail "follower did not converge after the AIP-4 operations"
   ops "$PRODUCER" compare "after the AIP-4 operations"
   aip4="$(curl -sf "$F1/node/status" | json "d['ledger']['aip4_height']")"
   [ "$aip4" = "$ANET_TEST_AIP4_HEIGHT" ] && pass "the follower reports aip4_height $aip4" || fail "follower aip4_height $aip4"
