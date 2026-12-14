@@ -87,11 +87,12 @@ h1 { margin: 0; font-size: clamp(28px, 7.4vw, 36px); line-height: 1.15; font-wei
       <li><span class="row-label">Verified blocks <button type="button" class="tip-btn" aria-label="About verified blocks" aria-expanded="false" aria-controls="tip-blocks"></button></span><span id="blocks" class="row-value">–</span></li>
       <li><span class="row-label">Latest block <button type="button" class="tip-btn" aria-label="About the latest block" aria-expanded="false" aria-controls="tip-latest"></button></span><span id="latest" class="row-value">–</span></li>
       <li><span class="row-label">Peers in sync <button type="button" class="tip-btn" aria-label="About peers" aria-expanded="false" aria-controls="tip-peers"></button></span><span id="peers" class="row-value">–</span></li>
+      <li><span class="row-label">Wallet <button type="button" class="tip-btn" aria-label="About the wallet" aria-expanded="false" aria-controls="tip-wallet"></button></span><span id="wallet" class="row-value">–</span></li>
       <li><span class="row-label">Version <button type="button" class="tip-btn" aria-label="About the version" aria-expanded="false" aria-controls="tip-version"></button></span><span id="version" class="row-value">–</span></li>
       <li><span class="row-label">Update <button type="button" class="tip-btn" aria-label="About updates" aria-expanded="false" aria-controls="tip-update"></button></span><span id="update" class="row-value">–</span></li>
     </ul>
   </section>
-  <p class="foot"><a href="https://a-network.net" target="_blank" rel="noopener noreferrer">a-network.net</a> · <a href="https://github.com/A-Network-2026/anet-chain/blob/main/docs/NODE_OPERATOR_GUIDE.md" target="_blank" rel="noopener noreferrer">Node guide</a></p>
+  <p class="foot"><a href="https://a-network.net" target="_blank" rel="noopener noreferrer">a-network.net</a> · <a href="https://a-network.net/guide/" target="_blank" rel="noopener noreferrer">Guide</a> · <a href="https://github.com/A-Network-2026/anet-chain/blob/main/docs/NODE_OPERATOR_GUIDE.md" target="_blank" rel="noopener noreferrer">Node guide</a></p>
 </main>
 
 <div id="backdrop" class="tip-backdrop" hidden></div>
@@ -102,7 +103,7 @@ h1 { margin: 0; font-size: clamp(28px, 7.4vw, 36px); line-height: 1.15; font-wei
   <ul>
     <li>This program is an A Network node (ANET Core). It downloads the A Network blockchain, checks every block itself and keeps the verified copy on this device.</li>
     <li>It never mines and never earns ANET or anything else. Mining stays the 6-hour session in the A Network app. Running a node and mining are free.</li>
-    <li>It holds no keys and no wallet and needs no account. It only reads from other nodes and cannot create, move or change ANET.</li>
+    <li>It holds no keys and needs no account. It only reads from other nodes and cannot create, move or change ANET.</li>
     <li>The first sync downloads the public chain archive (about 12 MB, from GitHub) and checks every block in it exactly as it checks blocks from other nodes. After that it asks other nodes for new blocks every minute.</li>
     <li>This page reads the node's own status every 5 seconds. Closing the page does not stop the node, and the verified copy stays on this device for the next start.</li>
   </ul>
@@ -147,6 +148,18 @@ h1 { margin: 0; font-size: clamp(28px, 7.4vw, 36px); line-height: 1.15; font-wei
     <li>The other nodes this node asks for new blocks, and how many of them report the same newest block as this node.</li>
     <li>Their data is never trusted: every block is checked here before it is stored.</li>
     <li>A node that does not answer is asked again later, less often the longer it stays down, so an offline node does not slow this one down.</li>
+  </ul>
+</div>
+
+<div id="tip-wallet" class="tip" role="dialog" aria-labelledby="tip-wallet-title" tabindex="-1" hidden>
+  <button type="button" class="tip-close" aria-label="Close">×</button>
+  <h3 id="tip-wallet-title">Wallet</h3>
+  <ul>
+    <li><strong>Ready</strong>: this node shows Verified, so the ANET wallet commands work. <strong>Waits for Verified</strong>: they refuse until then and say why.</li>
+    <li>The wallet works only through your own node: every balance and confirmation it shows comes from blocks this node checked itself, never from a server's word.</li>
+    <li>The block producer only receives your signed transfers and tells the next nonce and fee. Each transfer is recorded in a block, and this node checks that block too.</li>
+    <li>Keys stay encrypted in your wallet folder on this computer; this node never holds them. Start in a terminal with <span class="mono">anet-node wallet new NAME</span>, then <span class="mono">anet-node balance NAME</span>.</li>
+    <li>Step-by-step for every level: <a href="https://a-network.net/guide/#core" target="_blank" rel="noopener noreferrer">a-network.net/guide</a>.</li>
   </ul>
 </div>
 
@@ -247,6 +260,8 @@ function render(status) {
   $('status-detail').textContent = detail;
   $('status-detail').hidden = !detail;
   document.title = label + ' · A Network node';
+  $('wallet').textContent = label === 'Verified' ? 'Ready' : 'Waits for Verified';
+  $('wallet').className = 'row-value ' + (label === 'Verified' ? 'good' : '');
   if (!status) return;
   $('blocks').textContent = number(count);
   $('latest').textContent = head.tip_hash ? number(head.tip_height) + ' · ' + String(head.tip_hash).slice(0, 12) + '…' : '–';

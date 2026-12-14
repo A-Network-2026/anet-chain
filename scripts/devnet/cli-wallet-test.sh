@@ -1,7 +1,8 @@
 #!/usr/bin/env bash
 # Command-line wallet devnet test (docs/CLI_WALLET.md): a producer on a
 # throwaway PostgreSQL and one follower, driven only through the wallet
-# commands of the node binary. Wallet A is created with the CLI and funded the
+# commands of the node binary. The follower plays the user's own node: the
+# wallet reads only from it and refuses the producer or a node that is down. Wallet A is created with the CLI and funded the
 # way the backend credits mining; a copy restored from A's recovery phrase in
 # another wallet directory ("another computer") sends ANET and the follower
 # verifies the settlement; a transfer signed offline in one directory is
@@ -33,7 +34,7 @@ pass() { echo "PASS $*"; }
 fail() { echo "FAIL $*"; FAILED=$((FAILED + 1)); }
 json() { python3 -c "import json,sys; d=json.load(sys.stdin); print($1)"; }
 head_of() { curl -sf --max-time 3 "$1/sync/head" | json "d['block_count'], d['tip_hash']" 2>/dev/null; }
-cli() { "$NODE" "$@" --chain-id "$CHAIN"; }
+cli() { "$NODE" "$@" --chain-id "$CHAIN" --producer "$PRODUCER"; }
 field() { sed -n "s/^$1: *//p"; } # value of a "Label: value" line of CLI output
 balance_on() { curl -sf "$1/accounts/$2" | json "d['ants_balance']" 2>/dev/null || echo 0; }
 
@@ -112,10 +113,14 @@ converged && pass "the follower verified the activation of A and B" || fail "no 
 cli balance alice --node "$F1" --wallet-dir "$PC1" >"$WORK/balance-f1.out" 2>&1
 grep -q "^Total: *2.62144000 ANET (262,144,000 ANTS)" "$WORK/balance-f1.out" \
   && pass "balance through the follower: $(field Total <"$WORK/balance-f1.out")" || fail "follower balance: $(cat "$WORK/balance-f1.out")"
-cli balance "$A" --node "$PRODUCER" >"$WORK/balance-producer.out" 2>&1
-[ "$(field 'Next nonce' <"$WORK/balance-producer.out")" = 1 ] && grep -q '^Spendable: *2.62119000 ANET' "$WORK/balance-producer.out" \
-  && pass "balance through the producer shows the spendable amount after the fee and the next nonce" \
-  || fail "producer balance: $(cat "$WORK/balance-producer.out")"
+[ "$(field 'Next nonce' <"$WORK/balance-f1.out")" = 1 ] && grep -q '^Spendable: *2.62119000 ANET' "$WORK/balance-f1.out" \
+  && grep -q "^Verified: *by your node $F1" "$WORK/balance-f1.out" \
+  && pass "balance: verified by your node, with the spendable amount after the fee and the next nonce from the producer" \
+  || fail "balance details: $(cat "$WORK/balance-f1.out")"
+refused "not a node that verifies blocks" cli balance "$A" --node "$PRODUCER" \
+  && pass "the wallet refuses to read balances from the producer instead of your own node" || fail "balance through the producer"
+refused "none answers" cli balance "$A" --node http://127.0.0.1:9 \
+  && pass "the wallet refuses to work while your own node is not running" || fail "balance with no node"
 
 # Computer 2 restores A from the phrase alone.
 restored="$(printf '%s\n' "$SECRET" | cli wallet restore alice --wallet-dir "$PC2" 2>/dev/null | field Address)"
@@ -132,7 +137,7 @@ refused "single word" sh -c "printf 'legal\\n' | '$NODE' wallet restore one --wa
 
 # Computer 2 sends from the restored copy; the follower verifies the settlement.
 a_before="$(balance_on "$F1" "$A")" b_before="$(balance_on "$F1" "$B")"
-cli send --from alice --to "$B" --amount 1.25 --memo "cli devnet" --node "$PRODUCER" --wallet-dir "$PC2" --yes \
+cli send --from alice --to "$B" --amount 1.25 --memo "cli devnet" --node "$F1" --wallet-dir "$PC2" --yes \
   >"$WORK/send.out" 2>"$WORK/send.err"
 HASH="$(field Transaction <"$WORK/send.out")"
 grep -q "Chain id:  $CHAIN" "$WORK/send.err" && grep -q "Fee:       0.00025000 ANET (25,000 ANTS)" "$WORK/send.err" \
@@ -150,31 +155,32 @@ a_paid=$((a_before - $(balance_on "$F1" "$A"))) b_got=$(($(balance_on "$F1" "$B"
   || fail "balances moved by A -$a_paid, B +$b_got"
 
 # Computer 1 signs offline; computer 3 broadcasts.
-NONCE="$(cli balance alice --node "$PRODUCER" --wallet-dir "$PC1" 2>/dev/null | field 'Next nonce')"
+NONCE="$(cli balance alice --node "$F1" --wallet-dir "$PC1" 2>/dev/null | field 'Next nonce')"
 cli tx sign --from alice --to "$B" --amount 0.5 --nonce "$NONCE" --out "$WORK/offline.json" --node http://127.0.0.1:9 \
   --wallet-dir "$PC1" --yes 2>"$WORK/sign.err" && [ "$NONCE" = 2 ] \
   && pass "tx sign signed nonce $NONCE with no node reachable" || fail "offline signing: $(cat "$WORK/sign.err")"
 OFFLINE="$(json "d['tx_hash']" <"$WORK/offline.json" 2>/dev/null)"
-cli tx broadcast "$WORK/offline.json" --node "$PRODUCER" --wallet-dir "$PC3" --yes >"$WORK/broadcast.out" 2>&1 \
+cli tx broadcast "$WORK/offline.json" --node "$F1" --wallet-dir "$PC3" --yes >"$WORK/broadcast.out" 2>&1 \
   && [ "$(field Transaction <"$WORK/broadcast.out")" = "$OFFLINE" ] \
   && pass "a transfer signed in one wallet directory was broadcast from another" || fail "broadcast: $(cat "$WORK/broadcast.out")"
-refused "duplicate|stale nonce" cli tx broadcast "$WORK/offline.json" --node "$PRODUCER" --yes \
+refused "duplicate|stale nonce" cli tx broadcast "$WORK/offline.json" --node "$F1" --yes \
   && pass "broadcasting the same signed transfer again right away is refused" || fail "duplicate accepted"
-confirmed_on "$PRODUCER" "$OFFLINE" "$A" && pass "tx status --from finds the offline transfer confirmed" || fail "offline transfer not confirmed"
-refused "stale nonce" cli tx broadcast "$WORK/offline.json" --node "$PRODUCER" --yes \
+confirmed_on "$F1" "$OFFLINE" "$A" && pass "tx status --from finds the offline transfer confirmed" || fail "offline transfer not confirmed"
+converged || fail "no convergence after the offline transfer"
+refused "stale nonce" cli tx broadcast "$WORK/offline.json" --node "$F1" --yes \
   && pass "broadcasting it again after it was sealed is refused (stale nonce)" || fail "sealed duplicate accepted"
 
 # Wrong chain and overdraft.
-refused "is on chain" "$NODE" send --from alice --to "$B" --amount 0.1 --node "$PRODUCER" --wallet-dir "$PC1" --yes --chain-id anet-wrong-1 \
-  && pass "send refuses before signing when the node is on another chain" || fail "send on the wrong chain"
-NONCE="$(cli balance alice --node "$PRODUCER" --wallet-dir "$PC1" 2>/dev/null | field 'Next nonce')"
+refused "is on chain" "$NODE" send --from alice --to "$B" --amount 0.1 --node "$F1" --wallet-dir "$PC1" --yes --chain-id anet-wrong-1 \
+  && pass "send refuses before signing when your node is on another chain" || fail "send on the wrong chain"
+NONCE="$(cli balance alice --node "$F1" --wallet-dir "$PC1" 2>/dev/null | field 'Next nonce')"
 "$NODE" tx sign --from alice --to "$B" --amount 0.1 --nonce "$NONCE" --out "$WORK/wrong-chain.json" --wallet-dir "$PC1" --yes --chain-id anet-wrong-1 2>/dev/null
-refused "chain_id does not match this node" cli tx broadcast "$WORK/wrong-chain.json" --node "$PRODUCER" --yes \
+refused "chain_id does not match this node" cli tx broadcast "$WORK/wrong-chain.json" --node "$F1" --yes \
   && pass "the producer refuses a transfer signed for another chain id" || fail "wrong chain id accepted"
-refused "insufficient balance" cli send --from alice --to "$B" --amount 1000 --node "$PRODUCER" --wallet-dir "$PC1" --yes \
+refused "insufficient balance" cli send --from alice --to "$B" --amount 1000 --node "$F1" --wallet-dir "$PC1" --yes \
   && pass "send refuses an amount above the balance before signing" || fail "overdraft send"
 cli tx sign --from alice --to "$B" --amount 1000 --nonce "$NONCE" --out "$WORK/overdraft.json" --wallet-dir "$PC1" --yes 2>/dev/null
-refused "insufficient ANTS balance" cli tx broadcast "$WORK/overdraft.json" --node "$PRODUCER" --yes \
+refused "insufficient ANTS balance" cli tx broadcast "$WORK/overdraft.json" --node "$F1" --yes \
   && pass "the producer refuses an overdraft signed offline" || fail "overdraft accepted"
 
 # Watch-only, wrong password, and the wallet-only name.

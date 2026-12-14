@@ -6,10 +6,16 @@ service is involved in handling your keys. The wallet is part of the node binary
 (`anet-node`, `anet-private-mainnet`), so the same verified download runs a node and holds a
 wallet.
 
-One honest limit first: a transfer settles only when the network's single block producer
-(`https://explorer.a-network.net`) seals it in a block. Your keys, signatures, balances
-checked on your own follower node and the recovery of your wallet do not depend on anyone,
-but settlement still does (section 11).
+Run your node first. The wallet works only through your own node (ANET Core, section 1):
+every balance and confirmation it shows comes from blocks your node verified itself, never
+from a server's word. Until your node's dashboard says **Verified**, `balance`, `send` and
+`tx` refuse with the reason (not running, still syncing, no peer matched, another chain).
+Every transfer is recorded in a block, and your node checks that block too.
+
+One honest limit: a transfer settles only when the network's single block producer
+(`https://explorer.a-network.net`) seals it in a block. Your keys, signatures, verified
+balances and the recovery of your wallet do not depend on anyone, but settlement still does
+(section 11).
 
 | Task | Command |
 |---|---|
@@ -26,8 +32,8 @@ but settlement still does (section 11).
 
 ## 1. Install
 
-The wallet commands ship in ANET Core 0.7.0 and later; `anet-node wallet --help` shows
-whether yours has them.
+The wallet commands ship in ANET Core 0.7.0 and later; from 0.8.3 they work only through
+your own node. `anet-node wallet --help` shows whether yours has them.
 
 1. Download `anet-core-<tag>-<platform>.tar.gz` and `SHA256SUMS` from
    <https://github.com/A-Network-2026/anet-chain/releases> (only there).
@@ -37,6 +43,14 @@ whether yours has them.
    in `packaging/` install the same binary as `anet-node`.
 
 Or build it yourself: `cargo build --release --locked` gives `target/release/anet-private-mainnet`.
+
+Start your node: run the binary with no arguments (or double-click it). It verifies the
+whole chain from the first block, serves its dashboard at <http://127.0.0.1:9090/> and keeps
+following the network while it runs. Wait until the dashboard says **Verified**; the first
+sync takes a few minutes. The wallet finds it at `http://127.0.0.1:9090` by default. A node on
+another of your computers, or one started with `--follow-peer` (Termux, servers), works too:
+start it with `--rpc-bind` and pass its address with `--node`
+(`docs/NODE_OPERATOR_GUIDE.md`).
 
 Optional, a wallet-only name: when the binary is started as `anet-cli`, it offers only the
 wallet commands and its help shows nothing else.
@@ -124,23 +138,22 @@ address.
 
 ```bash
 anet-cli balance alice
-anet-cli balance ANET... --node http://127.0.0.1:9090     # your own follower node
+anet-cli balance ANET... --node http://192.168.1.20:9090  # your node on another computer
 ```
 
 | Line | Meaning |
 |---|---|
+| Verified | Your node and the latest block it verified: the lines up to Unlocked and Next unlock come from it |
 | Total | All ANET in the wallet (1 ANET = 100,000,000 ANTS) |
-| Locked / Unlocked | Shown when the node reports them (AIP-2, a draft that is not active): locked ANET still vests and goes only to wallets with 1,000 sessions. Today the line says "none reported" |
-| Spendable | The largest single transfer now: total (or unlocked) minus queued transfers and the 0.00025 ANET fee. 0 when the wallet may not send yet |
-| Swap vesting | How much mined ANET has vested for wANET swaps, the DEX and the bridge, and how much has not. P2P transfers are not affected |
-| Vesting from | When the vesting schedule started (first mining activation) |
-| Sessions | Completed mining sessions; today a wallet needs 1,000 to send or receive transfers unless it is bridge-funded |
+| Locked / Unlocked | AIP-2, active since block 48,000: unlocked ANET can go to any address; locked ANET still vests and moves only to wallets with 1,000 sessions, keeping its unlock dates. Locked ANET cannot be swapped, bridged or used on the DEX |
+| Spendable | The largest single transfer now: unlocked minus queued transfers and the 0.00025 ANET fee |
+| Next unlock | The next vesting installment your node computed from the blocks, and when it unlocks |
+| Sessions | Completed mining sessions recorded on chain |
 | Unlock | The producer's explanation of what the wallet may do |
 | Next nonce | The nonce the next transfer must use (needed for offline signing) |
 
-The producer reports everything. A follower node reports only the balances it verified
-itself (Total, Locked/Unlocked, Sessions); ask the producer for vesting, queued transfers and
-nonces.
+Queued transfers, the next nonce and the Unlock line come from the producer, because no block
+holds them yet. If it does not answer, the verified lines still show.
 
 ## 6. Send
 
@@ -149,14 +162,16 @@ anet-cli send --from alice --to ANET... --amount 1.5
 anet-cli send --from alice --to bob --ants 2500000 --memo "invoice 42"
 ```
 
-`send` checks that the node is on the chain you sign for (`--chain-id`, mainnet by default),
-reads the fee rule, the balance and the next nonce, then shows exactly what will be signed:
-sender, recipient, amount, fee, total, nonce, chain id, memo and node. Only after you confirm
+`send` checks that your node shows Verified on the chain you sign for (`--chain-id`, mainnet
+by default) and that the producer is on it too. It checks the amount against the balance your
+node verified, reads the fee rule and the next nonce from the producer, then shows exactly
+what will be signed: sender, recipient, amount, fee, total, nonce, chain id, memo and the
+producer it goes to. Only after you confirm
 and type the password does it sign, on your computer, check the signature with the node's own
 verifier, and broadcast it. It prints the transaction hash.
 
 The signed transfer is saved in the wallet directory (`sent/HASH.json`) before it is
-broadcast. If the node does not answer, times out or reports a server error, the outcome is
+broadcast. If the producer does not answer, times out or reports a server error, the outcome is
 unknown: the producer may have queued the transfer. Check with `anet-cli tx status HASH --from
 alice` and, if it is not there, resend the same file with `anet-cli tx broadcast
 ~/.anet/wallets/sent/HASH.json`: its nonce means it can never be paid twice. Do not run `send`
@@ -167,17 +182,16 @@ A refusal (for example "insufficient balance" or "stale nonce") means nothing wa
   Negative numbers, more than 8 decimals and amounts that overflow are refused; the wallet
   uses integer arithmetic only.
 - Fee: exactly 25,000 ANTS (0.00025 ANET) per transfer on mainnet.
-- Today the producer accepts a transfer only when both sender and recipient have 1,000
-  sessions (or are bridge-funded); AIP-2 may change that.
+- Since AIP-2 (block 48,000) unlocked ANET can go to any valid address and the sender needs
+  no session count; locked ANET moves only to wallets with 1,000 sessions.
 - `--to` takes an address or one of your wallet or watch-only names.
 - ANET addresses have no checksum: paste them, compare the first and last characters with
   the recipient, and send a small amount first.
 - The memo is public and part of the signature.
 
 Check settlement with `anet-cli tx status HASH --from alice`: "queued" until the producer
-seals the next block, then "confirmed in block N". Add `--node http://127.0.0.1:9090` to see
-it confirmed by your own follower (it searches the last 1,024 blocks; `--blocks` changes
-that).
+seals the next block (about every 5 minutes), then "confirmed in block N, verified by your
+node". It searches the last 1,024 blocks your node verified; `--blocks` changes that.
 
 ## 7. Sign offline (cold wallet)
 
@@ -189,8 +203,9 @@ The computer that holds the keys never needs a network:
    It shows the summary, asks for confirmation and the password, and writes the signed
    transfer. The fee defaults to 25,000 ANTS (`--fee` to change it) and the chain id to
    mainnet. Without `--out` the JSON goes to stdout.
-3. Carry `transfer.json` to any online computer and run `anet-cli tx broadcast transfer.json`.
-   It verifies the file, shows the summary and asks before sending.
+3. Carry `transfer.json` to an online computer that runs your node and run
+   `anet-cli tx broadcast transfer.json`. It verifies the file, shows the summary and asks
+   before sending it to the producer.
 
 A signed transfer contains no secret, but it does not expire: anyone holding the file can
 broadcast it (it can only pay the recipient you chose). To cancel one that was not broadcast,
@@ -214,7 +229,8 @@ Watch-only entries hold no key; `watch remove` never deletes a wallet that has k
 
 | Option | Environment | Default |
 |---|---|---|
-| `--node URL` | `ANET_NODE` | `https://explorer.a-network.net` (the producer) |
+| `--node URL` | `ANET_NODE` | `http://127.0.0.1:9090`, your own node (ANET Core) |
+| `--producer URL` | `ANET_PRODUCER` | `https://explorer.a-network.net`: fee, next nonce, queued transfers, broadcast |
 | `--chain-id ID` | none | `anet-private-mainnet-1`; shown in every confirmation |
 | `--wallet-dir DIR` | `ANET_WALLET_DIR` | `~/.anet/wallets`, on Windows `%APPDATA%\ANET\wallets` |
 | `--yes` | none | ask; `--yes` skips confirmations in scripts |
@@ -241,20 +257,21 @@ environment.
 - The wallet prints a secret only on `wallet export --show-secret`, and wipes secrets from
   memory after use where Rust allows it. Your terminal may keep what was shown: clear the
   scrollback after an export.
-- Nodes never see your keys and cannot sign for you, but a node could report wrong balances
-  or nonces. Check important balances on your own follower node
-  (`docs/NODE_OPERATOR_GUIDE.md`) and compare with the producer.
+- Nodes never see your keys and cannot sign for you. Balances and confirmations come only
+  from your own node, which checks every block's signature, links and rules itself, so a
+  server cannot show you coins that are not in the chain. The producer can only refuse or
+  delay a transfer, or report a wrong nonce, which makes the transfer fail, never pay twice.
 
 ## 11. Current limits
 
 - Settlement needs the single block producer. Followers verify every block independently
   but do not produce blocks. If the producer is down, keep the signed transfer: it does not
   expire and can be broadcast later.
-- Nonces, queued transfers and broadcasting come from the producer; followers serve verified
+- Nonces, queued transfers and broadcasting come from the producer; your node serves verified
   balances and blocks only.
-- Nodes have no lookup by transaction hash: `tx status` searches the sender's history on the
-  producer and recent blocks on any node.
-- Today's 1,000-session rule for senders and recipients (AIP-2 is a draft).
+- Nodes have no lookup by transaction hash: `tx status` searches recent blocks your node
+  verified, then the sender's queue on the producer.
+- Locked ANET (AIP-2) moves only to wallets with 1,000 sessions.
 - One key per wallet, no hardware wallets, no tokens, `.ant` names or DEX commands (the
   TypeScript SDK covers those), and no `.ant` name as `--to`.
 

@@ -24,7 +24,10 @@ use crate::{
     wallet::{self, format_amount, group_digits, Keystore, WalletDir, WalletFile},
 };
 
-const DEFAULT_NODE: &str = "https://explorer.a-network.net";
+/// The user's own node: ANET Core (`anet-node` with no arguments) serves it here.
+const DEFAULT_NODE: &str = "http://127.0.0.1:9090";
+const DEFAULT_PRODUCER: &str = "https://explorer.a-network.net";
+const GUIDE: &str = "https://a-network.net/guide/#core";
 
 /// `anet-cli`: this binary under a wallet-only name (a copy or a link).
 #[derive(Debug, Parser)]
@@ -89,10 +92,13 @@ pub enum Command {
 
 #[derive(Debug, Args)]
 pub struct Options {
-    /// Node to read from and broadcast to [env: ANET_NODE] [default: https://explorer.a-network.net]
+    /// Your own node, which verifies every block; the wallet works only once it shows Verified [env: ANET_NODE] [default: http://127.0.0.1:9090]
     #[arg(long, global = true, value_name = "URL")]
     node: Option<String>,
-    /// Chain to sign for; `send` checks that the node is on it
+    /// Block producer: fee, next nonce and queued transfers, and where transfers are broadcast [env: ANET_PRODUCER] [default: https://explorer.a-network.net]
+    #[arg(long, global = true, value_name = "URL")]
+    producer: Option<String>,
+    /// Chain to sign for; your node and the producer must be on it
     #[arg(long, global = true, value_name = "ID", default_value = MAINNET_CHAIN_ID)]
     chain_id: String,
     /// Wallet directory [env: ANET_WALLET_DIR] [default: ~/.anet/wallets, on Windows %APPDATA%\ANET\wallets]
@@ -158,14 +164,14 @@ pub enum TxAction {
     },
     /// Broadcast a signed transfer file
     Broadcast { file: PathBuf },
-    /// Look up a transaction: queued, or confirmed in which block
+    /// Look up a transaction: confirmed in a block your node verified, or queued
     Status {
         /// Transaction hash (tx_hash)
         hash: String,
         /// Sender address or name: also searches the producer's queue
         #[arg(long)]
         from: Option<String>,
-        /// How many recent blocks to search
+        /// How many recent blocks of your node to search
         #[arg(long, default_value_t = 1024)]
         blocks: u64,
     },
@@ -481,22 +487,15 @@ fn watch_command(action: WatchAction, opts: &Options) -> Result<()> {
 
 async fn balance(target: &str, opts: &Options) -> Result<()> {
     let (address, name) = resolve(opts, target)?;
-    let node = Node::new(opts)?;
-    let head = node.sync_head().await?;
-    let chain = head["chain_id"].as_str().unwrap_or_default();
-    if chain != opts.chain_id {
-        eprintln!(
-            "Warning: {} is on chain {chain}, not {}",
-            node.url, opts.chain_id
-        );
-    }
+    let (node, head) = verified_node(opts).await?;
+    let producer = Node::producer(opts)?;
     let label = name.map(|name| format!(" ({name})")).unwrap_or_default();
     println!("Address:      {address}{label}");
     let tip = head["tip_height"]
         .as_u64()
         .map(group_digits)
         .unwrap_or_default();
-    println!("Node:         {} ({chain}, block {tip})", node.url);
+    println!("Verified:     by your node {} up to block {tip}", node.url);
     let Some(account) = node.get(&format!("/accounts/{address}")).await? else {
         println!(
             "Total:        0 ANET: no account on this chain yet (it appears with its first credit)"
@@ -524,13 +523,13 @@ async fn balance(target: &str, opts: &Options) -> Result<()> {
         None => println!("Locked:       none reported (AIP-2 is not active on this node)"),
     }
 
-    // Producer only: queued transfers, the next nonce and the unlock status.
-    let activity = node
+    // No block holds these yet: queued transfers, the next nonce and the unlock status.
+    let activity = producer
         .get(&format!("/accounts/{address}/activity?limit=100"))
         .await
         .ok()
         .flatten();
-    let unlock = node
+    let unlock = producer
         .get(&format!("/accounts/{address}/unlock-status"))
         .await
         .ok()
@@ -547,7 +546,10 @@ async fn balance(target: &str, opts: &Options) -> Result<()> {
             .and_then(|unlock| unlock["p2p_enabled"].as_bool())
             .unwrap_or(sessions >= MIN_SESSIONS_FOR_ANET);
     if can_send {
-        let fee = node.transfer_fee().await.unwrap_or(FIXED_NETWORK_FEE_ANTS);
+        let fee = producer
+            .transfer_fee()
+            .await
+            .unwrap_or(FIXED_NETWORK_FEE_ANTS);
         let available = unlocked.unwrap_or(total).saturating_sub(queued);
         println!(
             "Spendable:    {} in one transfer, after the {} ANET fee",
@@ -567,31 +569,33 @@ async fn balance(target: &str, opts: &Options) -> Result<()> {
             format_amount(queued)
         );
     }
-    if let (Some(bps), Some(swap_locked)) = (
-        account["swap_vested_bps"].as_u64(),
-        account["swap_locked_ants"].as_u64(),
-    ) {
-        println!(
-            "Swap vesting: {}.{:02}% vested; {} not yet available for wANET, DEX or bridge (P2P transfers unaffected)",
-            bps / 100,
-            bps % 100,
-            format_amount(swap_locked)
-        );
-    }
-    if let Some(anchor) = account["vesting_anchor_ms"]
-        .as_i64()
-        .and_then(|ms| Utc.timestamp_millis_opt(ms).single())
-    {
-        println!("Vesting from: {}", anchor.format("%Y-%m-%d %H:%M UTC"));
+    let next_unlock = account["unlocks"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|unlock| Some((unlock["unlock_ms"].as_i64()?, unlock["ants"].as_u64()?)))
+        .min();
+    if let Some((ms, ants)) = next_unlock {
+        if let Some(when) = Utc.timestamp_millis_opt(ms).single() {
+            println!(
+                "Next unlock:  {} on {}",
+                format_amount(ants),
+                when.format("%Y-%m-%d %H:%M UTC")
+            );
+        }
     }
     println!("Sessions:     {}", group_digits(sessions));
     if let Some(reason) = unlock.as_ref().and_then(|unlock| unlock["reason"].as_str()) {
         println!("Unlock:       {reason}");
     }
-    match activity.as_ref().and_then(|activity| activity["next_nonce"].as_u64()) {
+    match activity
+        .as_ref()
+        .and_then(|activity| activity["next_nonce"].as_u64())
+    {
         Some(nonce) => println!("Next nonce:   {nonce}"),
         None => eprintln!(
-            "This node reports only verified balances (a follower): ask the producer for vesting, queued transfers and nonces."
+            "The producer ({}) did not answer: queued transfers and the next nonce are unknown.",
+            producer.url
         ),
     }
     Ok(())
@@ -600,23 +604,25 @@ async fn balance(target: &str, opts: &Options) -> Result<()> {
 async fn send(transfer: &Transfer, opts: &Options) -> Result<()> {
     let wallets = opts.wallets()?;
     let from = keystore(&wallets, &transfer.from)?.address;
-    let node = Node::new(opts)?;
-    let chain = node.sync_head().await?["chain_id"]
+    let (node, _) = verified_node(opts).await?;
+    let producer = Node::producer(opts)?;
+    let chain = producer.sync_head().await?["chain_id"]
         .as_str()
         .unwrap_or_default()
         .to_owned();
     if chain != opts.chain_id {
         bail!(
-            "{} is on chain {chain:?}, not {:?}: nothing was signed. Pass the matching --chain-id or --node.",
-            node.url,
+            "the producer {} is on chain {chain:?}, not {:?}: nothing was signed. Pass the matching --chain-id or --producer.",
+            producer.url,
             opts.chain_id
         );
     }
-    let fee = node.transfer_fee().await?;
+    let fee = producer.transfer_fee().await?;
     let needed = transfer
         .amount_ants()?
         .checked_add(fee)
         .ok_or_else(|| anyhow!("the amount is too large"))?;
+    // The balance your own node verified, not one a server reports.
     let balance = node
         .get(&format!("/accounts/{from}"))
         .await?
@@ -624,19 +630,19 @@ async fn send(transfer: &Transfer, opts: &Options) -> Result<()> {
         .unwrap_or(0);
     if needed > balance {
         bail!(
-            "insufficient balance: this transfer needs {} (amount plus fee) and {from} holds {}",
+            "insufficient balance: this transfer needs {} (amount plus fee) and your node verified {} in {from}",
             format_amount(needed),
             format_amount(balance)
         );
     }
-    let nonce = node
+    let nonce = producer
         .get(&format!("/accounts/{from}/activity?limit=1"))
         .await?
         .and_then(|activity| activity["next_nonce"].as_u64())
         .ok_or_else(|| {
             anyhow!(
-                "{} does not report nonces (followers do not): send through the producer, or sign offline with `tx sign --nonce`",
-                node.url
+                "{} does not report nonces: pass the block producer with --producer, or sign offline with `tx sign --nonce`",
+                producer.url
             )
         })?;
     let signed = sign_transfer(
@@ -645,10 +651,10 @@ async fn send(transfer: &Transfer, opts: &Options) -> Result<()> {
         nonce,
         fee,
         opts,
-        Some(node.url.as_str()),
+        Some(producer.url.as_str()),
     )?;
     let file = save_signed(&wallets, &signed)?;
-    submit(&node, &signed, &file).await
+    submit(&producer, &node, &signed, &file).await
 }
 
 /// Keeps the signed transfer before it is broadcast, so an unknown outcome
@@ -772,28 +778,31 @@ async fn broadcast(file: &Path, opts: &Options) -> Result<()> {
         .clone()
         .into_transaction()
         .with_context(|| format!("{} does not verify; nothing was sent", file.display()))?;
-    let node = Node::new(opts)?;
-    show(&signed, None, Some(node.url.as_str()));
+    let (node, _) = verified_node(opts).await?;
+    let producer = Node::producer(opts)?;
+    show(&signed, None, Some(producer.url.as_str()));
     confirm("Broadcast this signed transfer?", opts.yes)?;
-    submit(&node, &signed, file).await
+    submit(&producer, &node, &signed, file).await
 }
 
-/// Broadcasts a signed transfer saved at `file`. When the outcome is unknown
-/// (no answer, a timeout, a server error) the user is told to check and to
-/// resend this same transfer, which its nonce makes impossible to pay twice.
-async fn submit(node: &Node, signed: &SignedTransactionRequest, file: &Path) -> Result<()> {
-    let node_flag = if node.url == DEFAULT_NODE {
-        String::new()
-    } else {
-        format!(" --node {}", node.url)
-    };
+/// Broadcasts a signed transfer saved at `file` to the producer. When the
+/// outcome is unknown (no answer, a timeout, a server error) the user is told
+/// to check and to resend this same transfer, which its nonce makes
+/// impossible to pay twice.
+async fn submit(
+    producer: &Node,
+    node: &Node,
+    signed: &SignedTransactionRequest,
+    file: &Path,
+) -> Result<()> {
+    let flags = format!("{}{}", node.flag, producer.flag);
     let check = format!(
-        "{} tx status {} --from {}{node_flag}",
+        "{} tx status {} --from {}{flags}",
         program(),
         signed.tx_hash,
         signed.from
     );
-    let answer = match node.post_transfer(signed).await {
+    let answer = match producer.post_transfer(signed).await {
         Ok(Ok(answer)) => answer,
         Ok(Err(refusal)) => bail!(
             "{refusal}\nNothing was queued: transfer {} was not sent.",
@@ -801,18 +810,20 @@ async fn submit(node: &Node, signed: &SignedTransactionRequest, file: &Path) -> 
         ),
         Err(error) => bail!(
             "{error:#}\nThe outcome is unknown: {} may have queued transfer {}. Check first:\n  {check}\n\
-             If it is not there, resend this same signed transfer, which can never be paid twice:\n  {} tx broadcast {}{node_flag}\n\
+             If it is not there, resend this same signed transfer, which can never be paid twice:\n  {} tx broadcast {}{flags}\n\
              Do not run `send` again for this payment until you know: that would sign a second transfer.",
-            node.url,
+            producer.url,
             signed.tx_hash,
             program(),
             file.display()
         ),
     };
     let status = answer["status"].as_str().unwrap_or("queued");
-    println!("Broadcast:    accepted by {} ({status})", node.url);
+    println!("Broadcast:    accepted by {} ({status})", producer.url);
     println!("Transaction:  {}", signed.tx_hash);
-    eprintln!("It settles when the block producer seals its next block. Check with:\n  {check}");
+    eprintln!(
+        "It is recorded when the producer seals its next block, and your node verifies that block. Check with:\n  {check}"
+    );
     Ok(())
 }
 
@@ -821,38 +832,8 @@ async fn status(hash: &str, from: Option<&str>, blocks: u64, opts: &Options) -> 
     if hash.len() != 64 || !hash.bytes().all(|byte| byte.is_ascii_hexdigit()) {
         bail!("a transaction hash has 64 hex characters");
     }
-    let node = Node::new(opts)?;
-    // The sender's history on the producer includes its queued transfers.
-    if let Some(from) = from {
-        let (address, _) = resolve(opts, from)?;
-        let activity = node
-            .get(&format!("/accounts/{address}/activity?limit=500"))
-            .await?;
-        let history = activity
-            .as_ref()
-            .and_then(|activity| activity["history"].as_array());
-        if let Some(item) = history
-            .into_iter()
-            .flatten()
-            .find(|item| item["tx_hash"] == hash.as_str())
-        {
-            let state = match item["block_number"].as_u64() {
-                Some(height) => confirmed(height, item["confirmations"].as_u64().unwrap_or(0)),
-                None => "queued: the block producer seals it in its next block".to_owned(),
-            };
-            print_transaction(
-                &hash,
-                &state,
-                &item["from_address"],
-                &item["to_address"],
-                &item["amount"],
-                &item["fee_ants"],
-            );
-            return Ok(());
-        }
-    }
-    // Recent blocks, which every node serves.
-    let head = node.sync_head().await?;
+    let (node, head) = verified_node(opts).await?;
+    // Recent blocks your own node verified.
     let (count, tip) = (
         head["block_count"].as_u64().unwrap_or(0),
         head["tip_height"].as_u64().unwrap_or(0),
@@ -872,7 +853,10 @@ async fn status(hash: &str, from: Option<&str>, blocks: u64, opts: &Options) -> 
             let mut transactions = block["transactions"].as_array().into_iter().flatten();
             if let Some(tx) = transactions.find(|tx| tx["tx_hash"] == hash.as_str()) {
                 let height = block["block_height"].as_u64().unwrap_or(0);
-                let state = confirmed(height, tip.saturating_sub(height) + 1);
+                let state = format!(
+                    "{}, verified by your node",
+                    confirmed(height, tip.saturating_sub(height) + 1)
+                );
                 print_transaction(
                     &hash,
                     &state,
@@ -886,13 +870,46 @@ async fn status(hash: &str, from: Option<&str>, blocks: u64, opts: &Options) -> 
         }
         end = start;
     }
+    // Not in those blocks: the sender's history on the producer holds its queue.
+    if let Some(from) = from {
+        let (address, _) = resolve(opts, from)?;
+        let producer = Node::producer(opts)?;
+        let activity = producer
+            .get(&format!("/accounts/{address}/activity?limit=500"))
+            .await?;
+        let history = activity
+            .as_ref()
+            .and_then(|activity| activity["history"].as_array());
+        if let Some(item) = history
+            .into_iter()
+            .flatten()
+            .find(|item| item["tx_hash"] == hash.as_str())
+        {
+            let state = match item["block_number"].as_u64() {
+                Some(height) => format!(
+                    "the producer reports block {}, which is not in the last {blocks} blocks your node verified: search more with --blocks",
+                    group_digits(height)
+                ),
+                None => "queued: the producer seals it in its next block, then your node verifies it".to_owned(),
+            };
+            print_transaction(
+                &hash,
+                &state,
+                &item["from_address"],
+                &item["to_address"],
+                &item["amount"],
+                &item["fee_ants"],
+            );
+            return Ok(());
+        }
+    }
     let hint = if from.is_none() {
         "; if it was just sent it may still be queued: add --from <sender> to search the producer's queue"
     } else {
         ""
     };
     bail!(
-        "{hash} is not in the last {blocks} blocks of {}{hint}",
+        "{hash} is not in the last {blocks} blocks your node {} verified{hint}",
         node.url
     )
 }
@@ -943,7 +960,7 @@ fn show(tx: &SignedTransactionRequest, from_name: Option<&str>, node: Option<&st
     if let Some(memo) = tx.payload.get("memo").and_then(Value::as_str) {
         eprintln!("  Memo:      {memo}");
     }
-    eprintln!("  Node:      {}", node.unwrap_or("none (signing offline)"));
+    eprintln!("  Producer:  {}", node.unwrap_or("none (signing offline)"));
 }
 
 impl Options {
@@ -1079,29 +1096,110 @@ fn reason(text: &str) -> String {
     reason.trim().chars().take(400).collect()
 }
 
+/// The user's own node, once it shows Verified: it has checked every block
+/// up to the network's tip itself. Balances and confirmations come from it
+/// alone; the producer is asked only for what no block holds yet.
+async fn verified_node(opts: &Options) -> Result<(Node, Value)> {
+    let node = Node::own(opts)?;
+    let status = node.get("/node/status").await.with_context(|| {
+        format!(
+            "the wallet works through your own node, and none answers at {}. Start ANET Core \
+             (run anet-node with no arguments) and wait until its dashboard says Verified. Guide: {GUIDE}",
+            node.url
+        )
+    })?;
+    let head = readiness(status.as_ref(), &opts.chain_id)
+        .map_err(|why| anyhow!("{} {why}. Nothing was done. Guide: {GUIDE}", node.url))?;
+    Ok((node, head))
+}
+
+/// The head of a node whose `/node/status` shows Verified on `chain_id`, as
+/// its dashboard does: a follower holding every block its peers have and
+/// matching at least one of them. Otherwise why the wallet must wait.
+fn readiness(status: Option<&Value>, chain_id: &str) -> std::result::Result<Value, String> {
+    let Some(status) = status.filter(|status| status["role"] == "follower") else {
+        return Err(
+            "is not a node that verifies blocks itself: the wallet works only through your own \
+             node (ANET Core, or anet-node --follow-peer with --rpc-bind)"
+                .to_owned(),
+        );
+    };
+    let head = &status["head"];
+    let chain = head["chain_id"].as_str().unwrap_or_default();
+    if chain != chain_id {
+        return Err(format!(
+            "is on chain {chain:?}, not {chain_id:?}: pass the matching --chain-id or --node"
+        ));
+    }
+    let count = head["block_count"].as_u64().unwrap_or(0);
+    let target = status["target_block_count"].as_u64().unwrap_or(0);
+    if count < target {
+        return Err(format!(
+            "is still syncing ({}%, {} of {} blocks): wait until its dashboard says Verified",
+            count.saturating_mul(100) / target,
+            group_digits(count),
+            group_digits(target)
+        ));
+    }
+    let in_sync = status["peers"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .any(|peer| peer["state"] == "in_sync");
+    if !in_sync {
+        return Err(
+            "has not matched the latest block with any peer yet: check its internet connection \
+             and wait until its dashboard says Verified"
+                .to_owned(),
+        );
+    }
+    Ok(head.clone())
+}
+
 /// A read-only JSON client for one node.
 struct Node {
     url: String,
+    /// The option that reaches this node again in a printed command, empty
+    /// for the default.
+    flag: String,
     http: reqwest::Client,
 }
 
 impl Node {
-    fn new(opts: &Options) -> Result<Self> {
-        let url = opts
-            .node
-            .clone()
-            .or_else(|| env::var("ANET_NODE").ok())
+    /// The user's own node; use it through `verified_node`.
+    fn own(opts: &Options) -> Result<Self> {
+        Self::new(opts.node.as_deref(), "node", "ANET_NODE", DEFAULT_NODE)
+    }
+
+    fn producer(opts: &Options) -> Result<Self> {
+        Self::new(
+            opts.producer.as_deref(),
+            "producer",
+            "ANET_PRODUCER",
+            DEFAULT_PRODUCER,
+        )
+    }
+
+    fn new(url: Option<&str>, option: &str, env_name: &str, default: &str) -> Result<Self> {
+        let url = url
+            .map(str::to_owned)
+            .or_else(|| env::var(env_name).ok())
             .filter(|url| !url.trim().is_empty())
-            .unwrap_or_else(|| DEFAULT_NODE.to_owned());
+            .unwrap_or_else(|| default.to_owned());
         let url = url.trim().trim_end_matches('/').to_owned();
         if !url.starts_with("https://") && !url.starts_with("http://") {
-            bail!("the node URL must start with https:// or http:// (got {url})");
+            bail!("the --{option} URL must start with https:// or http:// (got {url})");
         }
+        let flag = if url == default {
+            String::new()
+        } else {
+            format!(" --{option} {url}")
+        };
         let http = reqwest::Client::builder()
             .timeout(Duration::from_secs(60))
             .user_agent(concat!("anet-cli/", env!("CARGO_PKG_VERSION")))
             .build()?;
-        Ok(Self { url, http })
+        Ok(Self { url, flag, http })
     }
 
     /// The document at `path`, or `None` when this node has none (404).
@@ -1242,6 +1340,47 @@ mod tests {
         for one in ["legal", " legal\n", "Legalwinnerthank"] {
             let error = super::refuse_single_word(one).unwrap_err();
             assert!(error.to_string().contains("single word"), "{error}");
+        }
+    }
+
+    #[test]
+    fn the_wallet_waits_until_your_own_node_shows_verified() {
+        let chain = "anet-devnet-1";
+        let status = |role: &str, chain: &str, count: u64, target: u64, peer: &str| {
+            serde_json::json!({
+                "role": role,
+                "head": { "chain_id": chain, "block_count": count, "tip_height": count - 1 },
+                "target_block_count": target,
+                "peers": [{ "state": "unreachable" }, { "state": peer }],
+            })
+        };
+        let verified = status("follower", chain, 500, 500, "in_sync");
+        assert_eq!(
+            readiness(Some(&verified), chain).unwrap()["block_count"],
+            500
+        );
+        let refused = [
+            (None, "not a node that verifies"),
+            (
+                Some(status("producer", chain, 500, 500, "in_sync")),
+                "not a node that verifies",
+            ),
+            (
+                Some(status("follower", "anet-other-1", 500, 500, "in_sync")),
+                "is on chain",
+            ),
+            (
+                Some(status("follower", chain, 250, 500, "in_sync")),
+                "still syncing (50%",
+            ),
+            (
+                Some(status("follower", chain, 500, 500, "behind")),
+                "any peer",
+            ),
+        ];
+        for (status, why) in refused {
+            let error = readiness(status.as_ref(), chain).unwrap_err();
+            assert!(error.contains(why), "{error}");
         }
     }
 }

@@ -6,11 +6,17 @@ walang web service ng founders na humahawak ng iyong mga key. Kasama ang wallet 
 binary (`anet-node`, `anet-private-mainnet`), kaya iisang verified download ang pang-node at
 pang-wallet.
 
-Tapat muna tayo sa isang limitasyon: nase-settle lang ang transfer kapag isinama na ito sa
-block ng nag-iisang block producer ng network (`https://explorer.a-network.net`). Ang iyong
-mga key, signature, ang balance na chine-check mo sa sarili mong follower node, at ang pag-
-recover ng wallet mo ay hindi umaasa kaninuman, pero ang settlement ay umaasa pa rin sa
-producer (section 11).
+Patakbuhin muna ang node mo. Gumagana lang ang wallet sa pamamagitan ng sarili mong node
+(ANET Core, section 1): bawat balance at confirmation na ipinapakita nito ay galing sa mga block
+na ang node mo mismo ang nag-verify, hindi sa salita ng isang server. Hangga't hindi
+**Verified** ang nakasulat sa dashboard ng node mo, tatanggi ang `balance`, `send` at `tx` at
+sasabihin kung bakit (hindi tumatakbo, nagsi-sync pa, walang peer na tumugma, ibang chain).
+Nakatala sa block ang bawat transfer, at iche-check din ng node mo ang block na iyon.
+
+Isang tapat na limitasyon: nase-settle lang ang transfer kapag isinama na ito sa block ng
+nag-iisang block producer ng network (`https://explorer.a-network.net`). Ang iyong mga key,
+signature, verified na balance at ang pag-recover ng wallet mo ay hindi umaasa kaninuman, pero
+ang settlement ay umaasa pa rin sa producer (section 11).
 
 English version: `docs/CLI_WALLET.md`.
 
@@ -29,8 +35,9 @@ English version: `docs/CLI_WALLET.md`.
 
 ## 1. Pag-install
 
-Kasama ang wallet commands sa ANET Core 0.7.0 pataas. Patakbuhin ang
-`anet-node wallet --help` para malaman kung meron na ang sa iyo.
+Kasama ang wallet commands sa ANET Core 0.7.0 pataas; mula 0.8.3, gumagana lang ang mga ito
+sa pamamagitan ng sarili mong node. Patakbuhin ang `anet-node wallet --help` para malaman kung
+meron na ang sa iyo.
 
 1. I-download ang `anet-core-<tag>-<platform>.tar.gz` at `SHA256SUMS` mula lang sa
    <https://github.com/A-Network-2026/anet-chain/releases>.
@@ -41,6 +48,14 @@ Kasama ang wallet commands sa ANET Core 0.7.0 pataas. Patakbuhin ang
 
 Puwede ring i-build mo mismo: `cargo build --release --locked`, at lalabas ang
 `target/release/anet-private-mainnet`.
+
+Simulan ang node mo: patakbuhin ang binary nang walang argument (o i-double-click). Bine-verify
+nito ang buong chain mula sa unang block, ipinapakita ang dashboard sa
+<http://127.0.0.1:9090/> at patuloy na sumusunod sa network habang tumatakbo. Hintaying
+**Verified** ang nakasulat sa dashboard; ilang minuto ang unang sync. Sa
+`http://127.0.0.1:9090` ito hinahanap ng wallet bilang default. Puwede rin ang node sa iba mong
+computer, o ang sinimulan gamit ang `--follow-peer` (Termux, server): simulan ito na may
+`--rpc-bind` at ibigay ang address nito gamit ang `--node` (`docs/NODE_OPERATOR_GUIDE.md`).
 
 Optional na wallet-only na pangalan: kapag pinatakbo ang binary bilang `anet-cli`, wallet
 commands lang ang lalabas at iyon lang ang nasa help.
@@ -133,23 +148,23 @@ Ipinapakita ng `anet-cli wallet list` ang mga pangalan at address; ang
 
 ```bash
 anet-cli balance alice
-anet-cli balance ANET... --node http://127.0.0.1:9090     # sarili mong follower node
+anet-cli balance ANET... --node http://192.168.1.20:9090  # node mo sa ibang computer
 ```
 
 | Linya | Ibig sabihin |
 |---|---|
+| Verified | Ang node mo at ang pinakahuling block na na-verify nito: galing dito ang mga linya hanggang Unlocked at ang Next unlock |
 | Total | Lahat ng ANET sa wallet (1 ANET = 100,000,000 ANTS) |
-| Locked / Unlocked | Lumalabas kapag nire-report ng node (AIP-2, isang draft na hindi pa active): ang locked na ANET ay nagve-vest pa at mapupunta lang sa wallet na may 1,000 sessions. Sa ngayon "none reported" ang nakasulat |
-| Spendable | Ang pinakamalaking isang transfer na puwede ngayon: total (o unlocked) bawas ang naka-queue na transfers at ang 0.00025 ANET na fee. 0 kapag hindi pa puwedeng magpadala ang wallet |
-| Swap vesting | Gaano karami sa na-mine na ANET ang vested na para sa wANET swaps, DEX at bridge, at gaano karami ang hindi pa. Hindi apektado ang P2P transfers |
-| Vesting from | Kailan nagsimula ang vesting schedule (unang mining activation) |
-| Sessions | Mga natapos na mining session; sa ngayon kailangan ng 1,000 para makapagpadala o makatanggap ng transfer, maliban kung bridge-funded |
+| Locked / Unlocked | AIP-2, active mula block 48,000: puwedeng ipadala sa kahit anong address ang unlocked na ANET; ang locked na ANET ay nagve-vest pa at mapupunta lang sa wallet na may 1,000 sessions, dala ang mga unlock date nito. Hindi puwedeng i-swap, i-bridge o gamitin sa DEX ang locked na ANET |
+| Spendable | Ang pinakamalaking isang transfer na puwede ngayon: unlocked bawas ang naka-queue na transfers at ang 0.00025 ANET na fee |
+| Next unlock | Ang susunod na vesting installment na kinompyut ng node mo mula sa mga block, at kung kailan ito mag-u-unlock |
+| Sessions | Mga natapos na mining session na nakatala sa chain |
 | Unlock | Paliwanag ng producer kung ano ang puwedeng gawin ng wallet |
 | Next nonce | Ang nonce na dapat gamitin ng susunod na transfer (kailangan sa offline signing) |
 
-Lahat ay nire-report ng producer. Ang follower node ay nagre-report lang ng mga balance na
-siya mismo ang nag-verify (Total, Locked/Unlocked, Sessions); sa producer itanong ang vesting,
-naka-queue na transfers at nonce.
+Sa producer galing ang naka-queue na transfers, ang next nonce at ang linyang Unlock, dahil wala
+pang block na may hawak ng mga ito. Kapag hindi ito sumagot, lalabas pa rin ang mga verified na
+linya.
 
 ## 6. Magpadala
 
@@ -158,15 +173,17 @@ anet-cli send --from alice --to ANET... --amount 1.5
 anet-cli send --from alice --to bob --ants 2500000 --memo "invoice 42"
 ```
 
-Chine-check ng `send` na nasa chain na pinagsa-sign-an mo ang node (`--chain-id`, mainnet ang
-default), binabasa ang fee rule, ang balance at ang next nonce, saka ipinapakita nang eksakto
-ang isa-sign: sender, recipient, amount, fee, total, nonce, chain id, memo at node. Kapag
+Chine-check ng `send` na Verified ang node mo sa chain na pinagsa-sign-an mo (`--chain-id`,
+mainnet ang default) at nasa chain din na iyon ang producer. Ikinukumpara nito ang amount sa
+balance na na-verify ng node mo, binabasa sa producer ang fee rule at ang next nonce, saka
+ipinapakita nang eksakto ang isa-sign: sender, recipient, amount, fee, total, nonce, chain id,
+memo at ang producer na padadalhan. Kapag
 nag-confirm ka at nag-type ng password, saka lang ito magsa-sign sa computer mo, iche-check ang
 signature gamit ang sariling verifier ng node, at ibo-broadcast. Ipi-print nito ang
 transaction hash.
 
 Bago i-broadcast, sine-save ang signed transfer sa wallet directory (`sent/HASH.json`). Kapag
-hindi sumagot ang node, nag-timeout, o server error ang sagot, hindi alam ang resulta: baka
+hindi sumagot ang producer, nag-timeout, o server error ang sagot, hindi alam ang resulta: baka
 na-queue na ito ng producer. I-check gamit ang `anet-cli tx status HASH --from alice` at kung
 wala roon, i-send ulit ang parehong file gamit ang `anet-cli tx broadcast
 ~/.anet/wallets/sent/HASH.json`: dahil sa nonce nito, hindi ito kailanman mababayaran nang
@@ -178,17 +195,18 @@ alam, dahil pipirma iyon ng pangalawa at hiwalay na transfer. Kapag tinanggihan 
   Tinatanggihan ang negative, sobra sa 8 decimals at sobrang laki; integer math lang ang gamit
   ng wallet.
 - Fee: eksaktong 25,000 ANTS (0.00025 ANET) bawat transfer sa mainnet.
-- Sa ngayon, tinatanggap lang ng producer ang transfer kapag parehong may 1,000 sessions ang
-  sender at recipient (o bridge-funded sila); puwedeng baguhin ito ng AIP-2.
+- Mula AIP-2 (block 48,000), puwedeng ipadala ang unlocked na ANET sa kahit anong valid na
+  address at hindi kailangan ng session count ang sender; ang locked na ANET ay mapupunta lang
+  sa wallet na may 1,000 sessions.
 - Ang `--to` ay puwedeng address o isa sa mga pangalan ng wallet o watch-only mo.
 - Walang checksum ang ANET address: i-paste ito, ikumpara ang unang at huling mga character sa
   recipient, at magpadala muna ng maliit na halaga.
 - Public ang memo at kasama ito sa signature.
 
 I-check ang settlement gamit ang `anet-cli tx status HASH --from alice`: "queued" hanggang
-maisama ng producer sa susunod na block, tapos "confirmed in block N". Idagdag ang
-`--node http://127.0.0.1:9090` para makita itong confirmed ng sarili mong follower (hinahanap
-nito sa huling 1,024 blocks; puwedeng baguhin gamit ang `--blocks`).
+maisama ng producer sa susunod na block (mga bawat 5 minuto), tapos "confirmed in block N,
+verified by your node". Hinahanap nito sa huling 1,024 blocks na na-verify ng node mo;
+puwedeng baguhin gamit ang `--blocks`.
 
 ## 7. Mag-sign offline (cold wallet)
 
@@ -200,9 +218,9 @@ Hindi kailangan ng network ang computer na may hawak ng mga key:
    Ipapakita nito ang summary, hihingi ng kumpirmasyon at password, at isusulat ang signed
    transfer. Default ang fee na 25,000 ANTS (`--fee` para palitan) at mainnet ang chain id.
    Kapag walang `--out`, sa stdout lalabas ang JSON.
-3. Dalhin ang `transfer.json` sa kahit anong online na computer at patakbuhin ang
-   `anet-cli tx broadcast transfer.json`. Iche-check nito ang file, ipapakita ang summary at
-   magtatanong bago magpadala.
+3. Dalhin ang `transfer.json` sa online na computer na nagpapatakbo ng node mo at patakbuhin
+   ang `anet-cli tx broadcast transfer.json`. Iche-check nito ang file, ipapakita ang summary
+   at magtatanong bago ipadala sa producer.
 
 Walang secret sa signed transfer, pero hindi ito nag-e-expire: kahit sino na may hawak ng file
 ay puwedeng mag-broadcast nito (pero sa recipient lang na pinili mo ito makakapagbayad). Para
@@ -227,7 +245,8 @@ Walang key ang watch-only; hindi kailanman binubura ng `watch remove` ang wallet
 
 | Option | Environment | Default |
 |---|---|---|
-| `--node URL` | `ANET_NODE` | `https://explorer.a-network.net` (ang producer) |
+| `--node URL` | `ANET_NODE` | `http://127.0.0.1:9090`, ang sarili mong node (ANET Core) |
+| `--producer URL` | `ANET_PRODUCER` | `https://explorer.a-network.net`: fee, next nonce, naka-queue na transfers, broadcast |
 | `--chain-id ID` | wala | `anet-private-mainnet-1`; nakikita sa bawat kumpirmasyon |
 | `--wallet-dir DIR` | `ANET_WALLET_DIR` | `~/.anet/wallets`, sa Windows `%APPDATA%\ANET\wallets` |
 | `--yes` | wala | nagtatanong; nilalaktawan ng `--yes` ang kumpirmasyon sa scripts |
@@ -257,9 +276,11 @@ user ang environment.
 - Nagpi-print lang ng secret ang wallet sa `wallet export --show-secret`, at binubura nito ang
   secrets sa memory pagkatapos gamitin hangga't kaya ng Rust. Puwedeng matandaan ng terminal mo
   ang ipinakita: i-clear ang scrollback pagkatapos ng export.
-- Hindi nakikita ng mga node ang mga key mo at hindi sila makakapag-sign para sa iyo, pero
-  puwedeng mali ang i-report na balance o nonce ng isang node. I-check ang mahahalagang balance
-  sa sarili mong follower node (`docs/NODE_OPERATOR_GUIDE.md`) at ikumpara sa producer.
+- Hindi nakikita ng mga node ang mga key mo at hindi sila makakapag-sign para sa iyo. Sa sarili
+  mong node lang galing ang balance at confirmation, at ito mismo ang nagche-check ng signature,
+  link at rules ng bawat block, kaya hindi ka maipapakitaan ng server ng coins na wala sa chain.
+  Ang kaya lang ng producer ay tumanggi o mag-antala ng transfer, o mag-report ng maling nonce,
+  na magpapa-fail sa transfer at hindi kailanman magbabayad nang dalawang beses.
 
 ## 11. Mga limitasyon ngayon
 
@@ -267,10 +288,10 @@ user ang environment.
   block nang independent, pero hindi sila gumagawa ng block. Kapag down ang producer, itago ang
   signed transfer: hindi ito nag-e-expire at puwedeng i-broadcast mamaya.
 - Sa producer galing ang nonce, ang naka-queue na transfers at ang pag-broadcast; verified na
-  balance at blocks lang ang sine-serve ng followers.
-- Walang lookup by transaction hash ang mga node: hinahanap ng `tx status` sa history ng sender
-  sa producer at sa mga recent block sa kahit anong node.
-- Ang 1,000-session rule para sa sender at recipient ngayon (draft pa ang AIP-2).
+  balance at blocks lang ang sine-serve ng node mo.
+- Walang lookup by transaction hash ang mga node: hinahanap ng `tx status` sa mga recent block
+  na na-verify ng node mo, tapos sa queue ng sender sa producer.
+- Ang locked na ANET (AIP-2) ay mapupunta lang sa wallet na may 1,000 sessions.
 - Isang key bawat wallet, walang hardware wallet, walang token, `.ant` name o DEX commands (nasa
   TypeScript SDK ang mga iyon), at hindi puwedeng `.ant` name ang `--to`.
 
