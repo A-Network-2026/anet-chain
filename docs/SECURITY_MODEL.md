@@ -1,11 +1,11 @@
 # Security model: double spending, replay, cloning and finality
 
 What protects ANET balances today, who is trusted for what, and what an exchange or node operator
-should rely on. Status: release 0.7.1. Release 0.7.0 added the follower hardening H1 and H2 (deployed
-10 December 2026); 0.7.1 retires the unsigned system transactions of H3 and publishes the AIP-2
-activation height (48,000). AIP-3 (H4) and AIP-4 (H5) were released inactive in 0.7.3; release 0.9.0
-sets their mainnet heights, 53,000 and 58,000. Rules that are implemented but not yet active on
-mainnet are marked.
+should rely on. Status: release 0.9.0. Release 0.7.0 added the follower hardening H1 and H2
+(deployed 10 December 2026); 0.7.1 retires the unsigned system transactions of H3 and publishes the
+AIP-2 activation height (48,000), active since 13 December 2026. AIP-3 (H4) and AIP-4 (H5) were
+released inactive in 0.7.3; release 0.9.0 sets their mainnet heights, 53,000 and 58,000. Rules that
+are implemented but not yet active on mainnet are marked.
 
 ## 1. Who does what
 
@@ -25,7 +25,7 @@ mainnet are marked.
 | Nonce: each sender's transfers carry 1, 2, 3, … with no gaps or repeats | yes, under one state lock, counting queued transfers | yes (H1, 8 Dec 2026) |
 | Balance covers amount plus fee, counting the sender's queued transfers | yes | yes (ledger replay rejects any overdraft) |
 | No amount plus fee above 21,000,000 ANET (amendment 5.2) | yes | yes |
-| Vesting: coins still locked move only as AIP-2 allows (inactive on mainnet) | yes | yes |
+| Vesting: coins still locked move only as AIP-2 allows (active since height 48,000) | yes | yes |
 | Supply: native ANET grows only through sealed mining activation, never above 21,000,000 ANET | yes | yes |
 
 Concurrency: the producer admits transfers one at a time under a single write lock and counts
@@ -106,8 +106,8 @@ its only unsigned transfers are before the issuance checkpoint (block position 4
 | H2 | Followers reject bridge credits after the issuance checkpoint (one-way bridge) | in 0.7.0 (deployed 10 Dec 2026); no mainnet block affected |
 | H3 | Migration sweeps and Pi settlement markers: retire them | in 0.7.1: the producer no longer creates them (both routes answer 410); followers refuse them from height 48,000. History: 4 sweeps (heights 4,768 to 4,770), no Pi settlement |
 | H4 | Followers derive the validator set from on-chain session counts and check `miners` against it | [AIP-3](aips/aip-3.md), released inactive in 0.7.3; active from height 53,000 (release 0.9.0). Every mainnet block passes; rehearsals from heights 1,862 and 48,000 pass |
-| H5 | Followers attribute every balance change in `account_state_changes` to an operation (transfer, fee share, activation, DEX, escrow) and reject any other | [AIP-4](aips/aip-4.md), released inactive in 0.7.3; active from height 58,000 (release 0.9.0), DEX, wrap, unwrap and export records carrying the wallet's signed request (R6). Mainnet rehearsal: every block from height 44,542 passes; the 16 earlier blocks that fail are legacy issuance, DEX records without amounts or signed requests and unsigned token records |
-| T1 | AIP-2 blocks dated more than 2 hours ahead of a follower's clock wait until the clock catches up | implemented, inactive with AIP-2 |
+| H5 | Followers attribute every balance change in `account_state_changes` to an operation (transfer, fee share, activation, DEX, escrow) and reject any other | [AIP-4](aips/aip-4.md), released inactive in 0.7.3; active from height 58,000 (release 0.9.0), DEX, wrap, unwrap and export records carrying the wallet's signed request (R6). Mainnet rehearsal (14 December 2026): every block from height 48,405 passes; the 17 earlier blocks that fail are legacy issuance, DEX records without amounts or signed requests and unsigned token records |
+| T1 | AIP-2 blocks dated more than 2 hours ahead of a follower's clock wait until the clock catches up | active with AIP-2 (from height 48,000) |
 
 ## 8. For exchanges
 

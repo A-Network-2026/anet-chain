@@ -296,7 +296,8 @@ compiled seats and the activation height), with narrow hooks in `src/ledger.rs` 
   passes with AIP-3 inactive. Rehearsals with a test-only height (`ANET_REHEARSE_AIP3_HEIGHT`, read
   only by the replay test): with *H* = 1,862 every later block passes; with *H* = 85 the replay
   stops at height 85 (position 87), whose miners are the two seats before any count was sealed.
-- **0.9.0, with mainnet's height** (archive of 15 December 2026, 48,144 blocks, tip height 48,136):
+- **0.9.0, with mainnet's height** (the chain up to 14 December 2026, 23:12 UTC: 48,439 blocks, tip
+  height 48,431):
   every block passes with AIP-3 at 53,000 and AIP-4 at 58,000, and so does the rehearsal from
   48,000, AIP-2's height.
 
