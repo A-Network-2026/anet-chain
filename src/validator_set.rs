@@ -29,9 +29,10 @@ struct Activation {
 }
 
 /// Published activation heights. Changing an entry is a consensus change.
-/// None is published: mainnet's comes at least 14 days after AIP-2 (height
-/// 48,000) has been active and stable (`docs/aips/aip-3.md` §4).
-const ACTIVATIONS: &[Activation] = &[];
+const ACTIVATIONS: &[Activation] = &[Activation {
+    chain_id: activation::CHAIN_ID,
+    height: 53_000,
+}];
 
 struct Seats {
     chain_id: &'static str,
@@ -835,10 +836,11 @@ mod tests {
     }
 
     #[test]
-    fn mainnet_compiles_its_seats_and_publishes_no_height() {
+    fn mainnet_compiles_its_seats_and_its_height() {
         let mainnet = Ledger::new(activation::CHAIN_ID);
-        assert_eq!(mainnet.activation_height(), None);
-        assert!(!mainnet.governs(u64::MAX));
+        assert_eq!(mainnet.activation_height(), Some(53_000));
+        assert!(!mainnet.governs(52_999));
+        assert!(mainnet.governs(53_000));
         assert_eq!(
             bootstrap_seats(activation::CHAIN_ID),
             [
@@ -849,9 +851,9 @@ mod tests {
         // A published chain never reads devnet settings (PATH is always set).
         assert!(devnet_setting(activation::CHAIN_ID, "PATH").is_none());
         assert!(devnet_setting("anet-devnet-1", "PATH").is_some());
-        // Followers report the height as null until one is published.
         let report =
             serde_json::to_value(LedgerVerifier::new(activation::CHAIN_ID).report()).unwrap();
-        assert_eq!(report.get("aip3_height"), Some(&serde_json::Value::Null));
+        assert_eq!(report.get("aip3_height"), Some(&serde_json::json!(53_000)));
+        assert_eq!(report.get("aip4_height"), Some(&serde_json::json!(58_000)));
     }
 }

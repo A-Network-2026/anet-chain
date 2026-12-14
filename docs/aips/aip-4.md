@@ -3,11 +3,11 @@
 | Field | Value |
 |---|---|
 | Kind | Consensus (what followers accept); soft fork for followers |
-| Status | Draft (not approved; no activation height) |
+| Status | Accepted: owner answers to §8 (questions 1, 2 and 5) and the activation height recorded on 2026-12-15. Active from block 58,000 on mainnet (ANET Core 0.9.0) |
 | Addresses | Finding H5 of `docs/SECURITY_MODEL.md` (§6, §7); `docs/aips/aip-3.md` §5 (last row) and §8 question 5; `docs/ANT_DOMAINS_SPEC.md` §8 |
-| Activation | A block height set at approval by the implementing release; only after AIP-2 (height 48,000) and AIP-3 are active and stable (§4) |
-| Changes to supply, issuance, fees or vesting | None. From the activation height two DEX records also seal their amounts, wraps and unwraps get a record, and wallet migrations and unsigned ANRC-20 records are refused (§2) |
-| Implementation | `src/attribution.rs`, inactive: no chain publishes a height (devnets: `ANET_TEST_AIP4_HEIGHT`) |
+| Activation | Mainnet (`anet-private-mainnet-1`): block 58,000, about 11 January 2027, 5,000 blocks after AIP-3 (block 53,000) (§4) |
+| Changes to supply, issuance, fees or vesting | None. From the activation height two DEX records also seal their amounts, wraps and unwraps get a record, every DEX, wrap, unwrap, export and portal-lock record seals the wallet's signed request, and wallet migrations and unsigned ANRC-20 records are refused (§2) |
+| Implementation | `src/attribution.rs`; mainnet's height is compiled into ANET Core 0.9.0 (devnets: `ANET_TEST_AIP4_HEIGHT`) |
 
 ## 1. Motivation
 
@@ -39,16 +39,16 @@ token registry).
 | 3 | Network fee (v4.9) | `with_network_fee` | `NetworkFee` (payer, route, nonce, hash, fee) | Amount yes; authorization only where the operation seals it (rows 7, 8, 10) | Debit; pays for one operation (R4) |
 | 4 | Activation credit | `sync_activated_accounts` (Web2), `apply_session_oracle` (counts only) | `SessionActivation` | Amount yes; its input, the session data, no | Credit; stated total checked (§2.4) |
 | 5 | Activation clawback | `sync_activated_accounts` | `SessionActivationClawback` | Amount yes; its cause, lost eligibility, no | Below 1,000 sessions only (§2.4) |
-| 6 | Export (bridge burn, portal lock) | `bridge_burn_anet` | `NativeBurned` and `NetworkFee` | Amount yes; the signed request is not sealed | Debit (§2.4) |
+| 6 | Export (bridge burn, portal lock) | `bridge_burn_anet` | `NativeBurned` and `NetworkFee` | Amount yes; the signed request is sealed only for a bridge burn (0.8.2) | Debit; signed request (R6) |
 | 7 | `.ant` payments (buy, bid and refund, settle) | `domain_action`, `stage_payments` | `AntDomain`, signed and replayed (`domain::apply_sealed`) | Yes | Payments of the verified record |
 | 8 | Creator NFT purchase (proceeds, royalty) | `creator_nft_action`, `stage_creator_nft_payments` | `CreatorNft`, signed and replayed | Yes | Payments of the verified record |
 | 9 | NFT Identity | `queue_nft_identity_claims` | `NftIdentity` | No ANET moves on Layer 1 (the service payment is off-chain) | None |
 | 10 | ANRC-20 create, mint, transfer | `anrc20_*` | `TokenTransferred` with `auth` (since 0.2.0) | Yes | Fee only; token balances (R3); must be signed |
-| 11 | DEX pool creation | `dex_create_pool` | `PoolCreated` (pair, provider, token) | No: amounts and fee not sealed | Seals them; pool math |
-| 12 | DEX liquidity added | `dex_add_liquidity` | `LiquidityAdded` (LP minted) | No: amounts not sealed (LP units are rounded) | Seals them; pool math |
-| 13 | DEX liquidity removed | `dex_remove_liquidity` | `LiquidityRemoved` (LP burned, amounts) | Yes, from the pool before the block | Pool math |
-| 14 | DEX swap | `dex_swap` | `SwapExecuted` (direction, in, out) | Yes, from the pool before the block | Pool math |
-| 15 | Wrap, unwrap (ANET ↔ WANET) | `dex_wrap_anet`, `dex_unwrap_wanet` | None: only the account and the WANET registry change | No | New records `AnetWrapped`, `WanetUnwrapped` |
+| 11 | DEX pool creation | `dex_create_pool` | `PoolCreated` (pair, provider, token) | No: amounts and fee not sealed | Seals them; pool math; signed request (R6) |
+| 12 | DEX liquidity added | `dex_add_liquidity` | `LiquidityAdded` (LP minted) | No: amounts not sealed (LP units are rounded) | Seals them; pool math; signed request (R6) |
+| 13 | DEX liquidity removed | `dex_remove_liquidity` | `LiquidityRemoved` (LP burned, amounts) | Yes, from the pool before the block | Pool math; signed request (R6) |
+| 14 | DEX swap | `dex_swap` | `SwapExecuted` (direction, in, out) | Yes, from the pool before the block | Pool math; signed request (R6) |
+| 15 | Wrap, unwrap (ANET ↔ WANET) | `dex_wrap_anet`, `dex_unwrap_wanet` | None: only the account and the WANET registry change | No | New records `AnetWrapped`, `WanetUnwrapped`; signed request (R6) |
 | 16 | Legacy wallet migration | `migrate_legacy_to_secp` (refused in production by `validate_production_safety_flags`) | `WalletMigration` (only once AIP-2 is active) | Effect yes; its authorization, a reveal of the legacy key, is never sealed | Refused (R5) |
 | 17 | Bridge credit | `queue_bridge_credit` (refused: one-way bridge) | unsigned `bridge_credit` transfer | No (treasury funded off chain) | Refused after the issuance checkpoint (H2) |
 | 18 | Pi settlement marker, migration re-sweep | retired in 0.7.1 (H3) | unsigned transfers | Funded off chain | Refused from 48,000 (H3) |
@@ -56,11 +56,12 @@ token registry).
 | 20 | Fee share of AIP-2 locked coins | `vesting::Ledger::share_locked_fees` | derived from the fee split | Yes | Balances as row 2; locks unchanged |
 
 Data only the producer has: the Web2 session counts (rows 4, 5), the signed requests of DEX, wrap,
-unwrap, export and portal-lock actions, which the producer verifies but does not seal (rows 3, 6,
-11 to 15), the migration reveal (row 16), the bootstrap seat list (AIP-3), its genesis configuration
-(5,371 accounts and no balances on mainnet, `MAINNET_GENESIS_CONFIG_SHA256`), and request fields such
-as swap slippage limits and deadlines. No other code changes a balance: session counts, seats,
-validator lists, proofs, session roots and milestones, app activity and protocol updates do not.
+unwrap, export and portal-lock actions, which the producer verifies but, except a bridge burn's,
+does not seal before *H* (rows 3, 6, 11 to 15; from *H* it seals them, R6), the migration reveal
+(row 16), the bootstrap seat list (AIP-3), its genesis configuration (5,371 accounts and no balances
+on mainnet, `MAINNET_GENESIS_CONFIG_SHA256`), and, before *H*, request fields such as swap slippage
+limits and deadlines. No other code changes a balance: session counts, seats, validator lists,
+proofs, session roots and milestones, app activity and protocol updates do not.
 
 ### 1.3 Mainnet history
 
@@ -70,8 +71,11 @@ re-sweeps, heights 1 to 4,770) and no signed one, 9 blocks with fees, no activat
 fee, 1 wrap, 1 pool creation and 4 swaps (heights 19,577 to 44,541), 3 ANRC-20 creations (heights
 33,753 to 33,757) and 378 NFT Identity records; no `.ant` or Creator NFT operation.
 
-Rehearsal (`rehearse_aip4_on_downloaded_history`, §6): 12 blocks break the rule and every later block
-passes, so the lowest height AIP-4 could apply from is **33,758**.
+Rehearsal (`rehearse_aip4_on_downloaded_history`, §6): 12 blocks break R1 to R5 and every later block
+passes, so without R6 the lowest height AIP-4 could apply from is 33,758. With R6 (owner answer 1),
+the four swaps break it too: their records carry no signed request. On the archive of 15 December 2026
+(48,144 blocks, tip height 48,136) 16 blocks break the rule and every later block passes, so the
+lowest height is **44,542**, far below the activation height 58,000.
 
 | Height (position) | Date | Block | Why it fails |
 |---|---|---|---|
@@ -80,7 +84,9 @@ passes, so the lowest height AIP-4 could apply from is **33,758**.
 | 165, 1,802, 1,806, 1,809 (169, 1,809, 1,813, 1,816) | 31 May to 11 Jun 2026 | EVM bridge credits | the treasury sender is funded by a replay top-up |
 | 19,577 (19,584) | 30 Aug 2026 | DEX wrap | no record: 1 ANET leaves the wallet, 1 WANET appears |
 | 19,582 (19,589) | 30 Aug 2026 | DEX pool creation | the record seals no amounts |
+| 19,584, 19,623, 19,626 (19,591, 19,630, 19,633) | 30 Aug 2026 | DEX swaps | no signed request (R6) |
 | 33,753, 33,756, 33,757 (33,760, 33,763, 33,764) | 22 Oct 2026 | ANRC-20 creations | token records without a signed authorization (before 0.2.0) |
+| 44,541 (44,548) | 2 Dec 2026 | DEX swap | no signed request (R6) |
 
 The first seven are the legacy issuance followers already itemize (251.89 ANET, before the issuance
 checkpoint at position 4,777). There is no exposure yet: no wallet has an activation credit, and that
@@ -127,7 +133,9 @@ credit changes only ANTS; any overdraft or overflow fails the block.
 
 Transactions debit `amount + fee` from the sender and credit `amount` to the recipient. The fee split
 credits `fee_per_miner` to each miner and the rest of `total_fees_ants` to the fee reserve
-(`__tpow_fee_reserve__`), all of it when `miners` is empty.
+(`__tpow_fee_reserve__`), all of it when `miners` is empty. Each `PoolCreated`, `LiquidityAdded`,
+`LiquidityRemoved`, `SwapExecuted`, `AnetWrapped`, `WanetUnwrapped` and `NativeBurned` record also
+seals `auth`, the wallet's signed request (R6).
 
 ### 2.3 Rules
 
@@ -146,6 +154,27 @@ block:
   both seal `NativeBurned`), and each such operation has one.
 - **R5. Retired records.** `WalletMigration`, and `TokenTransferred` records of tokens other than ANET
   without a signed authorization.
+- **R6. Signed requests.** Every DEX, wrap, unwrap and export record carries `auth`, the wallet's
+  signed request (a `SignedActionAuthorization`, as ANRC-20 records seal it), and:
+  - its signature is valid for this chain and the record's route, the one its request names for an
+    export (`bridge_burn` or `portal_lock`), and the request's `route` is that route;
+  - it is signed by the record's wallet, which the request names too;
+  - every field the route binds equals the record or is honoured by it (table below), and the
+    request declares the network fee while it applies;
+  - its nonce is above the last one sealed for that wallet and route.
+
+  Amounts may be signed as JSON numbers or decimal strings, as the routes accept them.
+
+  | Route | Record | Signed fields the record must match |
+  |---|---|---|
+  | `dex_create_pool` | `PoolCreated` | `provider`, `token_symbol`, `anet_amount_ants`, `token_amount_units`, `fee_bps` (null: the default, 30) |
+  | `dex_add_liquidity` | `LiquidityAdded` | `provider`, `token_symbol` (the pool's), `anet_amount_ants`, `token_amount_units` |
+  | `dex_remove_liquidity` | `LiquidityRemoved` | `provider`, `token_symbol`, `lp_units` (`lp_burned`) |
+  | `dex_swap` | `SwapExecuted` | `trader`, `token_symbol`, `amount_in`, `anet_to_token` (the direction); `amount_out` at least `min_amount_out` and the block's height at most `deadline_block` (null: no limit) |
+  | `dex_wrap` | `AnetWrapped` | `wallet`, `amount_ants` |
+  | `dex_unwrap` | `WanetUnwrapped` | `wallet`, `amount_units` (`amount_ants`) |
+  | `bridge_burn` | `NativeBurned` | `sender` (`address`), `amount_ants`, `bsc_recipient`, `token_symbol` |
+  | `portal_lock` | `NativeBurned` | `sender` (`address`), `amount_ants`; the destination (`dst_chain_id`, `dst_recipient`) is read from the sealed request |
 
 The existing checks (signatures, nonces, fee totals, escrow, supply, AIP-2 locks) are unchanged.
 
@@ -157,19 +186,27 @@ These stay explicit, capped exceptions: followers check every cap below, not the
 |---|---|---|
 | Activation credit | session counts (Web2) | at least 1,000 sessions in the receipt; total activated ≤ sessions × 4,882,812 ANTS, now cumulative because the total is attributed; block total = `activated_supply_ants`; 21,000,000 ANET cap; credited only to the named wallet; AIP-2 lock |
 | Clawback | that the wallet lost eligibility | only a wallet below 1,000 sealed sessions; exactly its activated ANTS; the coins leave supply. With AIP-3 R2 (counts never lowered) no wallet activated on chain can be clawed back |
-| DEX, wrap and unwrap records | the signed request | the wallet's own funds; the pool's price and LP shares; sealed amounts; its 25,000 ANTS fee (R4) |
-| Export (`NativeBurned`) | the signed request and the release on BSC | the wallet's own funds (AIP-2: unlocked only); the coins leave supply; its fee (R4) |
-| Network fee of those routes | the signed request | exactly 25,000 ANTS, one per operation record (R4) |
+| DEX, wrap and unwrap records | none: the signed request is sealed (R6) | the wallet's signature, nonce, amounts and limits (R6); the wallet's own funds; the pool's price and LP shares; sealed amounts; its 25,000 ANTS fee (R4) |
+| Export (`NativeBurned`) | the release on BSC or on the portal's chain | the wallet's signature, nonce, amount and, for a bridge burn, recipient (R6); the wallet's own funds (AIP-2: unlocked only); the coins leave supply; its fee (R4) |
+| Network fee of those routes | none | exactly 25,000 ANTS, one per operation record (R4), declared in the signed request (R6) |
 
-So a dishonest producer can still seal, without the wallet's signature, a trade at the pool's price,
-a wrap or unwrap, or an export of the wallet's unlocked ANET (question 1). It can no longer set a
+Before *H* a dishonest producer could seal, without the wallet's signature, a trade at the pool's
+price, a wrap or unwrap, or an export of the wallet's unlocked ANET. From *H* it can no longer: each
+of these records carries the wallet's signed request for exactly that operation, sealed once (R6;
+question 1). It can still delay or leave out a signed request, and order the requests of a block,
+which moves a swap's price within the trader's signed minimum and deadline. It can no longer set a
 price, pay itself from another account, or move a balance with no record.
 
 ### 2.5 Producer
 
-From *H* the producer seals the new fields and records and refuses wallet migrations. It runs the
-same check before it signs a block (`NodeState::create_block`, against its sealed accounts and the
-previous block's pools and tokens), as it does for AIP-2: it never seals a block followers reject.
+From *H* the producer seals the new fields and records and refuses wallet migrations. Each DEX, wrap
+and unwrap operation seals the signed request its route verified, and a portal lock seals it in its
+export record as a bridge burn does (since 0.8.2, at every height). Under its state lock the producer
+refuses a request whose nonce is not above the last one it accepted for that wallet and route
+(`SealedActionNonces`, as for ANRC-20, `.ant` and Creator NFT requests), so it never seals two out of
+order. It runs the same check before it signs a block (`NodeState::create_block`, against its sealed
+accounts and the previous block's pools and tokens), as it does for AIP-2: it never seals a block
+followers reject.
 At every height (the fixes of §3), it lists in `account_state_changes` every account the block's
 transfers and fee split touch, changed or not (`state::post_states`), since followers' replay applies
 those before the post-states, and it seals only the transfers that the balances before the block
@@ -184,15 +221,17 @@ today's.
 
 ## 3. Compatibility
 
-**Soft fork.** R1 to R5 only narrow what followers accept. Older followers ignore the new records and
+**Soft fork.** R1 to R6 only narrow what followers accept. Older followers ignore the new records and
 fields, so they accept every block valid under AIP-4 and keep following. No RPC response changes,
 except the new `aip4_height` in `/node/status`.
 
-AIP-4 cannot apply to the whole history: 12 blocks fail (§1.3).
+AIP-4 cannot apply to the whole history: 16 blocks fail (§1.3).
 
-- **Must upgrade before *H*: the producer and the standby.** A 0.7.x producer seals wraps without a
-  record and pool creations without amounts, which R1 to R3 reject.
-- **Should upgrade:** followers whose answers others rely on (exchanges, independent verifiers).
+- **Must upgrade before *H*: the producer and the standby.** A producer before 0.9.0 seals wraps
+  without a record, pool creations without amounts and DEX records without the signed request, which
+  R1 to R3 and R6 reject.
+- **Followers:** release 0.9.0 asks every follower to upgrade before block 53,000 (AIP-3's height), so
+  it enforces AIP-3 and AIP-4. One that does not keeps following without enforcing them.
 
 Two related findings in the 0.7.2 producer, fixed independently of AIP-4, at every height, in its
 next release (question 3). 0.7.x followers accept the fixed producer's blocks: the extra post-states
@@ -220,6 +259,10 @@ are the accounts' true states, as every listed post-state is, and a block seals 
 
 ## 4. Activation
 
+- **Mainnet: *H* = 58,000**, about 11 January 2027 (owner decision of 15 December 2026), compiled into
+  ANET Core 0.9.0 (`ACTIVATIONS`, `src/attribution.rs`) after the full-history replay passed (§6).
+  It comes 5,000 blocks, about 14 days, after AIP-3's height, 53,000 (about 28 December 2026); the
+  same release sets both.
 - *H* is chosen when the owner approves, written into the implementing release, and at least one day
   after that release is live (`docs/AIP.md`).
 - Only after AIP-2 (height 48,000) and AIP-3 are active and stable. Proposed: at least 14 days of
@@ -243,7 +286,11 @@ are the accounts' true states, as every listed post-state is, and a block seals 
 | It moves a wallet's balance with a `WalletMigration` | Rejected (R5) |
 | It lowers a wallet's total activated ANTS in a post-state to credit it again | Rejected (R1, and the receipt's stated total) |
 | It claws back a wallet with 1,000 sessions | Rejected (§2.2) |
-| It seals a trade, wrap, unwrap or export the wallet did not sign | Not prevented: the request is not sealed. Bounded by the wallet's own funds and the pool's price (§2.4; question 1) |
+| It seals a trade, wrap, unwrap or export the wallet did not sign | Rejected (R6): the record must carry the wallet's signed request for exactly that operation (question 1) |
+| It seals one signed request twice, or another amount, token, pool fee or recipient than the wallet signed | Rejected (R6: nonce and signed fields) |
+| It seals a swap below the trader's signed minimum or after its signed deadline block | Rejected (R6) |
+| It seals again, after *H*, a request signed before *H* | Not prevented until the wallet's first request of that route after *H*: followers count nonces from *H*, where requests are first sealed. Bounded by the request's own terms (amounts, minimum, deadline) and the wallet's funds |
+| It delays or leaves out a signed request, or orders a block's requests | Not prevented: the producer chooses what it seals, as for transfers. A swap's price then stays within the trader's signed minimum and deadline |
 | It seals false activation credits | Not prevented beyond the existing caps: session counts come from the Web2 database (`docs/SECURITY_MODEL.md` §6) |
 | An honest producer seals a block AIP-4 rejects | Prevented: it runs the check first and refuses to seal, as for AIP-2 |
 
@@ -271,19 +318,27 @@ are the accounts' true states, as every listed post-state is, and a block seals 
   - `records_that_cannot_be_attributed_are_rejected`: a fee without its operation, a wrap without its
     fee, a clawback of a wallet with 1,000 sessions, a receipt with a false total, an unsigned token
     record and a wallet migration.
+  - `dex_and_export_records_carry_the_wallets_signed_request` (R6): below *H* a wrap without its
+    request passes. From *H* two of each record (wraps, pool creations, liquidity added and removed,
+    swaps both ways with a minimum signed as a decimal string and a deadline, unwraps, bridge burns,
+    portal locks) pass, and each is rejected without its request, signed by another wallet, signed
+    for another chain, with any signed field changed (amount, token, pool fee, direction, LP units,
+    BSC recipient, a minimum above the amount out, a deadline below the block) and, the second time,
+    with the first request's nonce.
   - `a_fee_share_that_offsets_a_network_fee_is_listed`: the producer's listing (§2.5) passes with and
     without AIP-4; without it the block fails both.
   - `.ant` and Creator NFT tests: the payments read from a sealed record equal the rule engine's.
-- **Full-history replay** (`docs/AIP.md`): `verify_downloaded_history` passes with AIP-4 inactive.
+- **Full-history replay** (`docs/AIP.md`): `verify_downloaded_history` passes with mainnet's height.
   Rehearsal: `ANET_VERIFY_DIR=<dir> cargo test --release -- --ignored rehearse_aip4_on_downloaded_history`
-  lists the blocks that break the rule, verifies every block with *H* = 33,758 and rejects block
-  33,757 with *H* = 33,757 (§1.3).
+  lists the blocks that break the rule, verifies every block with *H* = 44,542 and rejects block
+  44,541 with *H* = 44,541 (§1.3; without R6, 33,758 and 33,757).
 - **Devnet:** `scripts/devnet/multinode-test.sh` and `scripts/devnet/aip2-test.sh` with AIP-4
   inactive; `ANET_TEST_AIP4_HEIGHT=0 scripts/devnet/multinode-test.sh` (`.ant`, Creator NFTs, ANRC-20,
   fees and activation under AIP-4 from genesis); `DEVNET_AIP4=1 scripts/devnet/aip2-test.sh` (AIP-4
   from the AIP-2 height: locked fee shares, wrap, unwrap, pool creation, liquidity added and removed,
-  swaps both ways and an export, then a peer serving the chain with 1 ANTS moved between two accounts
-  is rejected by an AIP-4 follower and accepted by a follower without it).
+  swaps both ways, an export and a portal lock, each sealed with its signed request, then a peer
+  serving the chain with 1 ANTS moved between two accounts is rejected by an AIP-4 follower and
+  accepted by a follower without it).
 - **Results** (11 December 2026, implementation on `wt-aip4`, rebased on AIP-3, with the producer
   fixes of §3): 223 unit tests pass (203 at 0.7.2, 213 with AIP-3, 220 with AIP-4); the replay of all
   46,943 archived blocks (tip 46,935) passes with AIP-3 and AIP-4 inactive; the rehearsal gives §1.3,
@@ -292,26 +347,40 @@ are the accounts' true states, as every listed post-state is, and a block seals 
   (in the AIP-4 run of `aip2-test.sh` the producer refused no block and its follower rejected none),
   `aip3-test.sh` 11/11, and `sealing-test.sh` 7/7 for the fixes of §3 (a 0.7.2 or 0.7.1 follower
   accepts every block).
+- **Results of ANET Core 0.9.0** (15 December 2026, R6 and mainnet's height): 234 unit tests pass
+  (233 at 0.8.5); the replay of the 15 December archive (48,144 blocks, tip 48,136) passes with AIP-3
+  at 53,000 and AIP-4 at 58,000, and so does AIP-3's rehearsal from 48,000; the AIP-4 rehearsal gives
+  §1.3 (every block from 44,542 passes); the producer's restart replay rebuilds the same state
+  (5,381 accounts, digest `bfa62757…6b72`); devnets: `DEVNET_AIP4=1 aip2-test.sh` 50/50 (every DEX,
+  wrap, unwrap, export and portal-lock record sealed its request and the follower checked it; the
+  producer refused no block), `aip2-test.sh` 39/39, `cli-wallet-test.sh` 34/34.
 
 ## 7. Alternatives considered
 
 - **Followers compute every post-state and ignore `account_state_changes`.** Same result with a larger
   change; the sealed post-states remain the producer's commitment (`state_root`), and AIP-4 checks it.
 - **Seal the signed request of DEX, wrap, unwrap and export records.** Closes the §2.4 exception for
-  them; it touches eight RPC routes and their payload formats, so it is proposed separately
-  (question 1).
+  them. First proposed separately because it touches eight RPC routes (question 1); adopted from *H*
+  (R6) without changing their payload formats, since every route already verifies the request.
 - **Trust the amounts in DEX records and check only that pool reserves move by them.** Leaves a
   self-consistent swap at a false price, which drains a pool.
 - **Keep wallet migrations as an uncapped exception.** Any wallet could be emptied into another.
 - **Check conservation per record.** Does not catch a move between two accounts.
 
-## 8. Open questions for the owner
+## 8. Questions for the owner, and answers
+
+The owner answered questions 1, 2 and 5 on 2026-12-15; question 4 stays open.
 
 1. **Signed DEX and export records.** Seal the signed request (`auth`) in DEX, wrap, unwrap, export and
    portal-lock records from a later height, as `.ant` and Creator NFT records already do, so followers
    check the wallet's signature and nonce and the §2.4 exception closes?
+   *Answer: yes, from H.* The eight routes (`dex_create_pool`, `dex_add_liquidity`,
+   `dex_remove_liquidity`, `dex_swap`, `dex_wrap`, `dex_unwrap`, `bridge_burn`, `portal_lock`) seal
+   the wallet's signed request in the record they produce, and followers check it (R6). Records sealed
+   before *H* stay valid without it.
 2. **Wallet migrations.** Refuse them from *H* (proposed; the route is already disabled in
    production), or allow them later with a sealed proof (a new AIP)?
+   *Answer: refused from H* (R5; the producer refuses them too, §2.5).
 3. **The two related findings** (§3). In the producer's next release, independent of AIP-4: list
    every account the transfers and fee split touch from now on, and seal only transfers that the
    balances before the block fund?
@@ -319,3 +388,5 @@ are the accounts' true states, as every listed post-state is, and a block seals 
 4. **Token balances in accounts.** `asset_balances` repeats the token registry for the producer's own
    use. Attribute them too, or leave them out of what followers verify (today)?
 5. **Timing.** Activate AIP-4 after AIP-3 as proposed, or in the same release with a later height?
+   *Answer: the same release, ANET Core 0.9.0, with a later height:* AIP-3 at block 53,000 and AIP-4
+   at block 58,000 (§4), set only after the full mainnet-history replay passed.

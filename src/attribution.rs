@@ -58,8 +58,10 @@ struct Activation {
 }
 
 /// Published activation heights. Changing an entry is a consensus change.
-/// None yet: AIP-4 is a draft without an activation height.
-const ACTIVATIONS: &[Activation] = &[];
+const ACTIVATIONS: &[Activation] = &[Activation {
+    chain_id: activation::CHAIN_ID,
+    height: 58_000,
+}];
 
 /// AIP-4 on one chain.
 #[derive(Debug, Clone)]

@@ -3,9 +3,9 @@
 | Field | Value |
 |---|---|
 | Kind | Consensus (who receives network fees); soft fork for followers |
-| Status | Owner answers to §8 recorded on 2026-12-11. Implemented in ANET Core behind an activation height (§9); inactive: no height is set |
+| Status | Owner answers to §8 recorded on 2026-12-11; activation height set on 2026-12-15. Active from block 53,000 on mainnet (ANET Core 0.9.0, §9) |
 | Addresses | Finding H4 of `docs/SECURITY_MODEL.md` (§6, §7) |
-| Activation | A block height set at approval by the implementing release; never before AIP-2 has been active and stable (§4). Not set: mainnet's height needs a separate owner approval, at least 14 days of blocks past 48,000 |
+| Activation | Mainnet (`anet-private-mainnet-1`): block 53,000, about 28 December 2026, about 14 days after AIP-2 (block 48,000) (§4) |
 | Changes to supply, issuance, the fee or vesting | None. Who is paid stays today's published rule (§2.2), read from sealed blocks (§8, answers 1 and 2) |
 
 ## 1. Motivation
@@ -147,7 +147,7 @@ Devnets set *H* with `ANET_TEST_AIP3_HEIGHT`.
 | `MAX_VALIDATORS` | 2,100 | Existing cap (`src/activation.rs`); far above the 916 activations projected by 1 February 2027 |
 | `BOOTSTRAP_SUNSET_ORGANIC_QUORUM` | 21 | Existing retirement of the seats (`src/state.rs`) |
 | *B* (mainnet) | the two seats of §1.4 | Takes an environment variable out of consensus |
-| *H* | set at approval | §4 |
+| *H* | mainnet: 53,000 | §4 |
 
 No new parameter: no heartbeat window and no new cap, so the rule pays the same wallets as today.
 
@@ -163,11 +163,14 @@ miners without sealed counts.
 - **Must upgrade before *H*: the producer and the standby.** A 0.7.x producer pays a wallet in the
   same block that seals its 1,000th session, which R1 rejects (it uses counts before the block), and
   it still reads the seats from its environment.
-- **Should upgrade:** followers whose answers others rely on, such as exchanges and independent
-  verifiers. Older followers keep following but do not enforce the rule.
+- **Followers:** release 0.9.0 asks every follower to upgrade before block 53,000, so it enforces
+  AIP-3 (and AIP-4 from 58,000). Older followers keep following but do not enforce the rule.
 
 ## 4. Activation
 
+- **Mainnet: *H* = 53,000**, about 28 December 2026 (owner decision of 15 December 2026), compiled
+  into ANET Core 0.9.0 (`ACTIVATIONS`, `src/validator_set.rs`) after the full-history replay and the
+  rehearsal from 48,000 passed (§9). The same release sets AIP-4's height, 58,000.
 - *H* is chosen when the owner approves, written into the implementing release, and at least one day
   after that release is live (`docs/AIP.md`).
 - Not before AIP-2 (height 48,000) has been active and stable. Proposed: at least 14 days of blocks
@@ -250,18 +253,20 @@ The owner answered on 2026-12-11; the implementation (§9) follows the answers.
    48,000) is active and stable, so the implementing release sets none and AIP-3 stays inactive on
    mainnet, as AIP-2 was in 0.6.9. Devnets set it with `ANET_TEST_AIP3_HEIGHT`; `/node/status`
    reports `ledger.aip3_height`, `null` while no height is set.
+   *Height set on 2026-12-15:* block 53,000, about 28 December 2026, in ANET Core 0.9.0, after the
+   full mainnet-history replay passed (§9).
 5. **Balance attribution.** Should a separate AIP make followers attribute every balance change to an
    operation (§5)? Without it, AIP-3 fixes who must be paid, not who is credited.
    *Answer: yes, as a separate AIP* (AIP-4, finding H5), not part of AIP-3.
 
 ## 9. Implementation status
 
-Implemented in ANET Core (committed, unreleased; version unchanged at 0.7.2) behind an activation
-height. No height is set, so AIP-3 is inactive on `anet-private-mainnet-1`: every block, response and
-page is unchanged, except the new `aip3_height` (`null`) in a follower's `/node/status`. A devnet
-enables it with `ANET_TEST_AIP3_HEIGHT`, which mainnet ignores. Code: `src/validator_set.rs` (the
-set, R1, R2, the compiled seats and the activation height), with narrow hooks in `src/ledger.rs`
-(followers, `--restore-from`), `src/state.rs` (producer) and `src/main.rs` (seat list).
+Implemented in ANET Core behind an activation height, released inactive in 0.7.3. ANET Core 0.9.0
+sets mainnet's height, 53,000 (`ACTIVATIONS`): until that block every block, response and page is
+unchanged, except `aip3_height` (53000) in a follower's `/node/status`. A devnet enables it with
+`ANET_TEST_AIP3_HEIGHT`, which mainnet ignores. Code: `src/validator_set.rs` (the set, R1, R2, the
+compiled seats and the activation height), with narrow hooks in `src/ledger.rs` (followers,
+`--restore-from`), `src/state.rs` (producer) and `src/main.rs` (seat list).
 
 - **Seats.** *B* is compiled per chain (`BOOTSTRAP_SEATS`); mainnet's is the two seats of §1.4. A
   chain with a compiled list, an AIP-3 height or a published amendment ignores
@@ -284,12 +289,15 @@ set, R1, R2, the compiled seats and the activation height), with narrow hooks in
   below 1,000, the empty set and the reserve, R2 and the migration exception, the producer's list
   after a restart without the Web2 database and after a migration, the pre-seal check and the startup
   replay, random sealed histories on the producer and on followers, mainnet's compiled seats and
-  unset height. `scripts/devnet/aip3-test.sh` runs the devnet of §6 (`rogue-peer.py pay` serves the
+  height. `scripts/devnet/aip3-test.sh` runs the devnet of §6 (`rogue-peer.py pay` serves the
   rogue chain) and passes 11/11, also with the 0.7.1 release binary as the old-rules follower;
   `multinode-test.sh` passes 97/97 and `aip2-test.sh` 35/35.
 - **Full-history replay** of the public archive (46,943 blocks, tip height 46,935): every block
   passes with AIP-3 inactive. Rehearsals with a test-only height (`ANET_REHEARSE_AIP3_HEIGHT`, read
   only by the replay test): with *H* = 1,862 every later block passes; with *H* = 85 the replay
   stops at height 85 (position 87), whose miners are the two seats before any count was sealed.
+- **0.9.0, with mainnet's height** (archive of 15 December 2026, 48,144 blocks, tip height 48,136):
+  every block passes with AIP-3 at 53,000 and AIP-4 at 58,000, and so does the rehearsal from
+  48,000, AIP-2's height.
 
-Not done: no activation height (answer 4), and no `ProtocolUpdate` record yet (§4).
+Not done: the `ProtocolUpdate` record (§4).

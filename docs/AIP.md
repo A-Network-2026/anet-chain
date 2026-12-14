@@ -55,5 +55,9 @@ that changes what a node accepts never ships without an accepted AIP.
 | 5.1 | Creator NFTs | 0.5.0 | Consensus | height 45,000 |
 | 5.2 | Value range (Bitcoin block 74,638) | 0.5.1 | Consensus, soft fork | whole history |
 | 5.3 | Block signing authority and designated successor | 0.6.0 | Consensus, soft fork | whole history |
+| AIP-2 | Vesting follows the coins | 0.7.1 | Consensus, soft fork | height 48,000 |
+| AIP-3 | Followers derive the fee-recipient validator set | 0.9.0 | Consensus, soft fork | height 53,000 |
+| AIP-4 | Followers attribute every balance change; signed DEX and export records | 0.9.0 | Consensus, soft fork | height 58,000 |
 
-The texts are in `docs/AMENDMENT_v*.md`; the post-quantum roadmap is `docs/QUANTUM_PLAN.md`.
+The texts are in `docs/AMENDMENT_v*.md` and `docs/aips/`; the post-quantum roadmap is
+`docs/QUANTUM_PLAN.md`.
