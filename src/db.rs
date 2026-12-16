@@ -463,10 +463,11 @@ pub async fn load_dashboard_metrics(client: &Client) -> Result<DashboardMetrics>
                       AND COALESCE(successful_sessions, 0) > 0
                       AND COALESCE(last_seen_at, NOW() - INTERVAL '100 years') > NOW() - INTERVAL '5 minutes'
                 )::bigint AS users_online,
+                -- Mining now: a session started within 8 hours (sessions run 6) and not stopped;
+                -- the mining flow does not write session_end_time.
                 COUNT(*) FILTER (
                     WHERE COALESCE(email_verified, FALSE) = TRUE
                       AND COALESCE(is_mining, FALSE) = TRUE
-                      AND COALESCE(session_end_time, NOW() - INTERVAL '1 second') > NOW()
                       AND COALESCE(last_mining_start, NOW() - INTERVAL '100 years') > NOW() - INTERVAL '8 hours'
                 )::bigint AS total_active_miners,
                 COUNT(*) FILTER (
@@ -505,10 +506,12 @@ pub async fn load_dashboard_metrics(client: &Client) -> Result<DashboardMetrics>
     let real_miners = client
         .query_one(
             r#"
-            SELECT COUNT(DISTINCT user_id)::bigint AS total_real_miners
-            FROM mining_sessions
-            WHERE is_completed = TRUE
-              AND COALESCE(status, '') = 'completed'
+            -- Accounts with at least one completed session, as api.a-network.net/stats/network counts
+            -- them; a scan of users instead of COUNT(DISTINCT) over every completed session.
+            SELECT COUNT(*)::bigint AS total_real_miners
+            FROM users
+            WHERE COALESCE(is_deleted, FALSE) = FALSE
+              AND COALESCE(successful_sessions, 0) > 0
             "#,
             &[],
         )
@@ -591,12 +594,8 @@ pub async fn load_dashboard_metrics(client: &Client) -> Result<DashboardMetrics>
         .unwrap_or(false);
 
     let total_real_miners = real_miners.get::<_, i64>(0).max(0) as u64;
-    let active_miners_strict = user_stats.get::<_, i64>(2).max(0) as u64;
-    let total_active_miners = if active_miners_strict == 0 && total_real_miners > 0 {
-        total_real_miners
-    } else {
-        active_miners_strict
-    };
+    // Workers in a running session; never the all-time miner count.
+    let total_active_miners = user_stats.get::<_, i64>(2).max(0) as u64;
 
     Ok(DashboardMetrics {
         total_accumulated_ants,
@@ -770,19 +769,35 @@ pub async fn load_territory_colony_usage(
     let rows = client
         .query(
             r#"
-            WITH owner_room_stats AS (
+            WITH rooms AS (
                 SELECT
+                    r.room_key,
                     COALESCE(NULLIF(TRIM(r.room_name), ''), 'Worker Ants') AS room_name,
                     r.owner_user_id,
-                    COALESCE(NULLIF(TRIM(u.referral_code), ''), SPLIT_PART(u.email, '@', 1), 'User ' || r.owner_user_id::text) AS owner_label,
-                    COUNT(DISTINCT m.user_id)::bigint AS active_chat_ants,
-                    COUNT(m.id)::bigint AS message_count
+                    COALESCE(NULLIF(TRIM(u.referral_code), ''), SPLIT_PART(u.email, '@', 1), 'User ' || r.owner_user_id::text) AS owner_label
                 FROM referral_chat_rooms r
-                LEFT JOIN referral_group_messages m
-                    ON m.room_key = r.room_key
                 LEFT JOIN users u
                     ON u.id = r.owner_user_id
                 WHERE COALESCE(NULLIF(TRIM(u.country), ''), 'Unknown') = $1
+            ),
+            -- One pass over the territory's messages: one row per room and sender.
+            senders AS (
+                SELECT m.room_key, m.user_id, COUNT(*)::bigint AS messages
+                FROM referral_group_messages m
+                JOIN rooms
+                    ON rooms.room_key = m.room_key
+                GROUP BY m.room_key, m.user_id
+            ),
+            owner_room_stats AS (
+                SELECT
+                    rooms.room_name,
+                    rooms.owner_user_id,
+                    rooms.owner_label,
+                    COUNT(DISTINCT s.user_id)::bigint AS active_chat_ants,
+                    COALESCE(SUM(s.messages), 0)::bigint AS message_count
+                FROM rooms
+                LEFT JOIN senders s
+                    ON s.room_key = rooms.room_key
                 GROUP BY 1, 2, 3
             ),
             top_owners AS (
@@ -796,22 +811,18 @@ pub async fn load_territory_colony_usage(
                 FROM owner_room_stats
             )
             SELECT
-                COALESCE(NULLIF(TRIM(r.room_name), ''), 'Worker Ants') AS room_name,
-                COUNT(DISTINCT r.room_key)::bigint AS room_count,
-                COUNT(DISTINCT m.user_id)::bigint AS active_chat_ants,
-                COUNT(m.id)::bigint AS message_count,
+                rooms.room_name,
+                COUNT(DISTINCT rooms.room_key)::bigint AS room_count,
+                COUNT(DISTINCT s.user_id)::bigint AS active_chat_ants,
+                COALESCE(SUM(s.messages), 0)::bigint AS message_count,
                 COALESCE(MAX(t.owner_label), 'No owner yet') AS top_owner_label
-            FROM referral_chat_rooms r
-            LEFT JOIN referral_group_messages m
-                ON m.room_key = r.room_key
-            LEFT JOIN users u
-                ON u.id = r.owner_user_id
-            -- Only the top owner: joining every owner of a room name repeated each message once
-            -- per owner, inflating message counts and slowing the query past its timeout.
+            FROM rooms
+            LEFT JOIN senders s
+                ON s.room_key = rooms.room_key
+            -- Only the top owner, so no message is counted once per owner.
             LEFT JOIN top_owners t
-                ON t.room_name = COALESCE(NULLIF(TRIM(r.room_name), ''), 'Worker Ants')
+                ON t.room_name = rooms.room_name
                 AND t.owner_rank = 1
-            WHERE COALESCE(NULLIF(TRIM(u.country), ''), 'Unknown') = $1
             GROUP BY 1
             ORDER BY room_count DESC, active_chat_ants DESC, room_name ASC
             "#,

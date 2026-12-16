@@ -5991,7 +5991,7 @@ async fn explorer_dashboard(
     <article class="card stat-card-pro spotlight-card">
         <div class="detail-kicker">Sessions To Next Halving</div>
         <p class="metric mono">{sessions_left}</p>
-        <p class="metric-note">Stage {stage}/{max_stage}. {progress}% through the current {halving_interval}-session interval.</p>
+        <p class="metric-note">Stage {stage}/{max_stage}. {progress} through the current {halving_interval}-session interval.</p>
     </article>
     <article class="card stat-card-pro spotlight-card">
         <div class="detail-kicker">Colony Group Adoption</div>
@@ -6293,7 +6293,7 @@ async fn explorer_dashboard(
     <div class="progress-shell">
         <div class="progress-head">
             <strong>Next halving readiness</strong>
-            <span>{progress}% of the active interval completed</span>
+            <span>{progress} of the active interval completed</span>
         </div>
         <div class="progress-track"><span style="width: {progress_width};"></span></div>
     </div>
@@ -6629,6 +6629,15 @@ async fn explorer_dashboard(
 }
 
 async fn explorer_territory(
+    path: Path<String>,
+    context: AxumState<RpcContext>,
+) -> Result<Html<String>, (StatusCode, Html<String>)> {
+    explorer_territory_page(path, context)
+        .await
+        .map_err(|error| explorer_error_page("Territory", error))
+}
+
+async fn explorer_territory_page(
     Path(slug): Path<String>,
     AxumState(context): AxumState<RpcContext>,
 ) -> Result<Html<String>, (StatusCode, Json<ApiError>)> {
@@ -6845,6 +6854,15 @@ async fn explorer_territory(
 }
 
 async fn explorer_colony(
+    path: Path<String>,
+    context: AxumState<RpcContext>,
+) -> Result<Html<String>, (StatusCode, Html<String>)> {
+    explorer_colony_page(path, context)
+        .await
+        .map_err(|error| explorer_error_page("Colony", error))
+}
+
+async fn explorer_colony_page(
     Path(slug): Path<String>,
     AxumState(context): AxumState<RpcContext>,
 ) -> Result<Html<String>, (StatusCode, Json<ApiError>)> {
@@ -8630,154 +8648,114 @@ async fn clear_dashboard_metrics_backoff() {
     *backoff = None;
 }
 
+/// Background detail queries (territories, colonies, rooms) get this statement budget; requests
+/// still answer within `explorer_detail_db_timeout()`.
+const DETAIL_BACKGROUND_BUDGET: Duration = Duration::from_secs(60);
+
+/// Slow-changing explorer aggregates (territories, colonies, rooms), by key. A fresh cached answer is
+/// served as is. Otherwise the query runs in a background task with a longer budget that fills the
+/// cache even when the request stops waiting for it, so the next visit is answered from the cache;
+/// at most one such task runs at a time, which leaves the other explorer read slot to other pages.
+/// When there is no fresh answer, the last one is served, whatever its age.
+async fn cached_detail_query<T, F, Fut>(
+    cache: &'static RwLock<HashMap<String, CachedValue<T>>>,
+    key: &str,
+    what: &'static str,
+    load: F,
+) -> Result<T, (StatusCode, Json<ApiError>)>
+where
+    T: Clone + Send + Sync + 'static,
+    F: FnOnce(ExplorerReadClient, String) -> Fut + Send + 'static,
+    Fut: std::future::Future<Output = Result<T>> + Send + 'static,
+{
+    static RUNNING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+    if let Some(cached) = read_cached_key(cache, key, aggregate_cache_ttl()).await {
+        return Ok(cached);
+    }
+    let still_loading =
+        || service_unavailable(format!("the {what} are still loading; refresh in a minute"));
+    if RUNNING
+        .compare_exchange(
+            false,
+            true,
+            std::sync::atomic::Ordering::AcqRel,
+            std::sync::atomic::Ordering::Acquire,
+        )
+        .is_err()
+    {
+        return read_cached_key(cache, key, Duration::MAX)
+            .await
+            .ok_or_else(still_loading);
+    }
+    let owned_key = key.to_owned();
+    let task = tokio::spawn(async move {
+        let result = async {
+            let client = explorer_read_client(DETAIL_BACKGROUND_BUDGET).await?;
+            let value = load(client, owned_key.clone()).await?;
+            write_cached_key(cache, &owned_key, value.clone()).await;
+            Ok::<T, anyhow::Error>(value)
+        }
+        .await;
+        RUNNING.store(false, std::sync::atomic::Ordering::Release);
+        result
+    });
+    let error = match timeout(explorer_detail_db_timeout(), task).await {
+        Ok(Ok(Ok(value))) => return Ok(value),
+        Ok(Ok(Err(error))) => service_unavailable(error),
+        Ok(Err(error)) => service_unavailable(error),
+        Err(_) => still_loading(),
+    };
+    read_cached_key(cache, key, Duration::MAX)
+        .await
+        .ok_or(error)
+}
+
 async fn load_territory_colony_usage_fast(
     territory: &str,
 ) -> Result<Vec<db::ColonyGroupUsageRow>, (StatusCode, Json<ApiError>)> {
-    let cache_ttl = detail_query_cache_ttl();
-    if let Some(cached) =
-        read_cached_key(territory_colony_usage_cache(), territory, cache_ttl).await
-    {
-        return Ok(cached);
-    }
-
-    let timeout_window = explorer_db_timeout();
-    let client = timeout(timeout_window, explorer_read_client(timeout_window))
-        .await
-        .map_err(|_| {
-            service_unavailable(format!(
-                "postgres connect timed out after {} ms",
-                timeout_window.as_millis()
-            ))
-        })?
-        .map_err(service_unavailable)?;
-
-    let rows = timeout(
-        timeout_window,
-        db::load_territory_colony_usage(&client, territory),
+    cached_detail_query(
+        territory_colony_usage_cache(),
+        territory,
+        "territory colonies",
+        |client, key| async move { db::load_territory_colony_usage(&client, &key).await },
     )
     .await
-    .map_err(|_| {
-        service_unavailable(format!(
-            "postgres territory colony query timed out after {} ms",
-            timeout_window.as_millis()
-        ))
-    })?
-    .map_err(service_unavailable)?;
-
-    write_cached_key(territory_colony_usage_cache(), territory, rows.clone()).await;
-    Ok(rows)
 }
 
 async fn load_territory_room_profiles_fast(
     territory: &str,
 ) -> Result<Vec<db::ColonyRoomProfileRow>, (StatusCode, Json<ApiError>)> {
-    let cache_ttl = detail_query_cache_ttl();
-    if let Some(cached) =
-        read_cached_key(territory_room_profiles_cache(), territory, cache_ttl).await
-    {
-        return Ok(cached);
-    }
-
-    let timeout_window = explorer_detail_db_timeout();
-    let client = timeout(timeout_window, explorer_read_client(timeout_window))
-        .await
-        .map_err(|_| {
-            service_unavailable(format!(
-                "postgres connect timed out after {} ms",
-                timeout_window.as_millis()
-            ))
-        })?
-        .map_err(service_unavailable)?;
-
-    let rows = timeout(
-        timeout_window,
-        db::load_territory_room_profiles(&client, territory),
+    cached_detail_query(
+        territory_room_profiles_cache(),
+        territory,
+        "territory rooms",
+        |client, key| async move { db::load_territory_room_profiles(&client, &key).await },
     )
     .await
-    .map_err(|_| {
-        service_unavailable(format!(
-            "postgres territory room query timed out after {} ms",
-            timeout_window.as_millis()
-        ))
-    })?
-    .map_err(service_unavailable)?;
-
-    write_cached_key(territory_room_profiles_cache(), territory, rows.clone()).await;
-    Ok(rows)
 }
 
 async fn load_colony_room_profiles_fast(
     colony_label: &str,
 ) -> Result<Vec<db::ColonyRoomProfileRow>, (StatusCode, Json<ApiError>)> {
-    let cache_ttl = detail_query_cache_ttl();
-    if let Some(cached) =
-        read_cached_key(colony_room_profiles_cache(), colony_label, cache_ttl).await
-    {
-        return Ok(cached);
-    }
-
-    let timeout_window = explorer_detail_db_timeout();
-    let client = timeout(timeout_window, explorer_read_client(timeout_window))
-        .await
-        .map_err(|_| {
-            service_unavailable(format!(
-                "postgres connect timed out after {} ms",
-                timeout_window.as_millis()
-            ))
-        })?
-        .map_err(service_unavailable)?;
-
-    let rows = timeout(
-        timeout_window,
-        db::load_colony_room_profiles(&client, colony_label),
+    cached_detail_query(
+        colony_room_profiles_cache(),
+        colony_label,
+        "colony rooms",
+        |client, key| async move { db::load_colony_room_profiles(&client, &key).await },
     )
     .await
-    .map_err(|_| {
-        service_unavailable(format!(
-            "postgres room query timed out after {} ms",
-            timeout_window.as_millis()
-        ))
-    })?
-    .map_err(service_unavailable)?;
-
-    write_cached_key(colony_room_profiles_cache(), colony_label, rows.clone()).await;
-    Ok(rows)
 }
 
 async fn load_colony_room_profile_fast(
     room_key: &str,
 ) -> Result<Option<db::ColonyRoomProfileRow>, (StatusCode, Json<ApiError>)> {
-    let cache_ttl = detail_query_cache_ttl();
-    if let Some(cached) = read_cached_key(room_profile_cache(), room_key, cache_ttl).await {
-        return Ok(cached);
-    }
-
-    let timeout_window = explorer_db_timeout();
-    let client = timeout(timeout_window, explorer_read_client(timeout_window))
-        .await
-        .map_err(|_| {
-            service_unavailable(format!(
-                "postgres connect timed out after {} ms",
-                timeout_window.as_millis()
-            ))
-        })?
-        .map_err(service_unavailable)?;
-
-    let row = timeout(
-        timeout_window,
-        db::load_colony_room_profile(&client, room_key),
+    cached_detail_query(
+        room_profile_cache(),
+        room_key,
+        "room details",
+        |client, key| async move { db::load_colony_room_profile(&client, &key).await },
     )
     .await
-    .map_err(|_| {
-        service_unavailable(format!(
-            "postgres room profile query timed out after {} ms",
-            timeout_window.as_millis()
-        ))
-    })?
-    .map_err(service_unavailable)?;
-
-    write_cached_key(room_profile_cache(), room_key, row.clone()).await;
-    Ok(row)
 }
 
 async fn load_web2_account_fast(
@@ -8850,6 +8828,17 @@ fn dashboard_metrics_cache_ttl() -> Duration {
         .filter(|value| *value > 0)
         .map(Duration::from_millis)
         .unwrap_or_else(|| Duration::from_secs(30))
+}
+
+/// Territory, colony and room aggregates change slowly: five minutes unless
+/// ANET_EXPLORER_COLONY_CACHE_MS says otherwise.
+fn aggregate_cache_ttl() -> Duration {
+    std::env::var("ANET_EXPLORER_COLONY_CACHE_MS")
+        .ok()
+        .and_then(|value| value.trim().parse::<u64>().ok())
+        .filter(|value| *value > 0)
+        .map(Duration::from_millis)
+        .unwrap_or_else(|| Duration::from_secs(300))
 }
 
 fn detail_query_cache_ttl() -> Duration {
@@ -9126,6 +9115,25 @@ const SITE_FOOTER: &str = r#"<footer class="site-footer">
         <p class="footer-note">© 2026 A Network LLC · California · Entity No. 20260170159. A Network never asks for your seed phrase, private key, password or PIN.</p>
         <p class="footer-page-note">The explorer is read-only and never asks for a seed phrase or private key.</p>
       </footer>"#;
+
+/// Explorer pages answer an error with a page in the explorer layout, not with the JSON the API
+/// routes return; the technical reason goes to the log.
+fn explorer_error_page(
+    title: &str,
+    (status, Json(error)): (StatusCode, Json<ApiError>),
+) -> (StatusCode, Html<String>) {
+    tracing::warn!(status = %status, error = %error.error, page = title, "explorer page unavailable");
+    let message = if status == StatusCode::NOT_FOUND {
+        "This page does not exist."
+    } else {
+        "This page is taking longer than usual to load. Refresh it in a minute."
+    };
+    let body = format!(
+        "<article class=\"card\"><h1>{title}</h1><p class=\"muted\">{message}</p><p><a href=\"/explorer\">Back to the explorer</a></p></article>",
+        title = escape_html(title),
+    );
+    (status, Html(layout(title, &body)))
+}
 
 fn layout(title: &str, body: &str) -> String {
     // Same app bar, Account button and footer as https://a-network.net, so the explorer looks and

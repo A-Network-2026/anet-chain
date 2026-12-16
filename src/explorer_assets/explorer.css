@@ -79,9 +79,9 @@
         .pill-link { transition: transform .18s ease, border-color .18s ease, background .18s ease; }
         .pill-link:hover { border-color: #dadce0; background: #e6f4ea; color: var(--accent-2); }
         .pill-link:focus-visible { outline: 2px solid var(--accent-2); outline-offset: 2px; border-color: #dadce0; }
-        .metric { font-family: Roboto, Arial, sans-serif; font-size: clamp(1.75rem, 3.6vw, 2.5rem); line-height: 1.05; margin: 10px 0 10px; color: #202124; overflow-wrap: anywhere; word-break: break-word; }
+        .metric { font-family: Roboto, Arial, sans-serif; font-size: clamp(1.75rem, 3.6vw, 2.5rem); line-height: 1.05; margin: 10px 0 10px; color: #202124; overflow-wrap: break-word; }
         .metric-finance { display: flex; flex-direction: column; align-items: flex-start; gap: 8px; margin-bottom: 8px; }
-        .metric-amount { max-width: 100%; font-size: clamp(1.35rem, 2.3vw, 2.25rem); line-height: 1.08; word-break: normal; overflow-wrap: anywhere; }
+        .metric-amount { max-width: 100%; font-size: clamp(1.35rem, 2.3vw, 2.25rem); line-height: 1.08; word-break: normal; overflow-wrap: break-word; }
         .metric-unit { display: inline-flex; align-items: center; padding: 6px 10px; border-radius: 4px; border: 1px solid #dadce0; background: transparent; color: #5f6368; font-family: Roboto, Arial, sans-serif; font-size: 0.78rem; font-weight: 700; }
         .metric-sub { margin: 0 0 8px; color: #1967d2; font-size: 0.96rem; line-height: 1.45; }
         .metric-compact { font-size: clamp(1.2rem, 2.6vw, 2.05rem); line-height: 1.14; overflow-wrap: normal; word-break: normal; }
