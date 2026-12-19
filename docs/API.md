@@ -50,6 +50,14 @@ ANRC-20 API (Layer 1 token foundation):
 - `POST /domains/register`, `/domains/transfer`, `/domains/resolver`, `/domains/primary`
 - `POST /domains/market/list`, `/domains/market/cancel`, `/domains/market/buy`, `/domains/market/bid`, `/domains/market/settle`
 
+Hash time-locked transfers API (AIP-5, from block 60,000 on mainnet, see `docs/aips/aip-5.md` §2.6):
+
+- `POST /htlc/lock` — signed (`htlc_lock`, pays the network fee): lock ANET for `recipient` under `hashlock` until `expiry_height`
+- `POST /htlc/claim` — unsigned, from anyone: `{"id", "preimage"}`, the 32-byte secret as 64 hex characters
+- `POST /htlc/refund` — unsigned, from anyone: `{"id"}`, from the expiry height
+- `GET /htlc/:id`, `GET /htlc?wallet=&status=` — locks, with `"pending": true` for an operation not yet sealed
+- `GET /accounts/eligible?offset=&limit=` — wallets with 1,000 sealed sessions (the sellers), at every height
+
 Notes:
 
 - Transfer, DEX, ANRC-20 and `.ant` mutation routes use signed payload authorization.

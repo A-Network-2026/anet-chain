@@ -17,6 +17,7 @@ use crate::{
     block::Block,
     creator_nft, domain,
     events::ChainEvent,
+    htlc,
     transaction::{is_valid_anet_wallet, SignedActionAuthorization},
 };
 
@@ -51,6 +52,7 @@ pub const FEE_ROUTES: &[&str] = &[
     "cnft_list",
     "cnft_cancel",
     "cnft_buy",
+    "htlc_lock",
 ];
 
 struct Amendment {
@@ -172,7 +174,7 @@ pub fn check_block(chain_id: &str, block: &Block) -> Result<()> {
             );
         }
     }
-    // ANRC-20, `.ant` and Creator NFT operations seal their signed
+    // ANRC-20, `.ant`, Creator NFT and HTLC lock operations seal their signed
     // authorization, so the payment of their fee is checked against the
     // signer's own payload.
     for event in &block.events {
@@ -189,8 +191,8 @@ pub fn check_block(chain_id: &str, block: &Block) -> Result<()> {
     Ok(())
 }
 
-/// The route and signed authorization an ANRC-20, `.ant` or Creator NFT
-/// operation seals.
+/// The route and signed authorization an ANRC-20, `.ant`, Creator NFT or HTLC
+/// lock operation seals.
 pub(crate) fn sealed_authorization(
     event: &ChainEvent,
 ) -> Result<Option<(String, SignedActionAuthorization)>> {
@@ -211,6 +213,7 @@ pub(crate) fn sealed_authorization(
                 .ok_or_else(|| anyhow!("unknown Creator NFT operation {op:?}"))?
                 .to_owned()
         }
+        htlc::LOCK_EVENT => htlc::ROUTE.to_owned(),
         _ => return Ok(None),
     };
     let Some(auth) = event.attributes.get("auth") else {

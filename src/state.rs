@@ -21,7 +21,7 @@ use crate::{
     },
     domain::{self, DomainRegistry, DomainView},
     events::ChainEvent,
-    fee,
+    fee, htlc,
     nft_identity::{self, IdentityRegistry},
     session_commit::{SessionInclusionProof, SessionTree},
     token::{Anrc20Token, Anrc20TokenView},
@@ -466,6 +466,8 @@ pub struct NodeState {
     pub nft_identity_rejections: HashMap<String, String>,
     /// Creator NFTs, including operations accepted but not yet sealed.
     pub creator_nfts: CreatorNftRegistry,
+    /// AIP-5 HTLC locks, including operations accepted but not yet sealed.
+    pub htlcs: htlc::Registry,
     /// Network fee debited for the action currently executing (payer, ANTS).
     /// The swap-out vesting check adds it back: fees stay inside L1.
     fee_in_flight: Option<(String, u64)>,
@@ -494,12 +496,12 @@ pub struct DomainHistoryEntry {
 }
 
 /// Highest accepted nonce per (wallet, action) for authorizations sealed in
-/// blocks (ANRC-20, `.ant` and Creator NFT, and from the AIP-4 height DEX,
-/// wrap, unwrap, export and portal-lock requests). The database nonce check
-/// runs before the state lock, so two concurrent actions could otherwise be
-/// sealed out of order and every follower (which requires strictly
-/// increasing nonces) would reject the block. Checking and advancing here,
-/// under the write lock, keeps sealed order strictly increasing.
+/// blocks (ANRC-20, `.ant`, Creator NFT and HTLC lock requests, and from the
+/// AIP-4 height DEX, wrap, unwrap, export and portal-lock requests). The
+/// database nonce check runs before the state lock, so two concurrent actions
+/// could otherwise be sealed out of order and every follower (which requires
+/// strictly increasing nonces) would reject the block. Checking and advancing
+/// here, under the write lock, keeps sealed order strictly increasing.
 #[derive(Debug, Default)]
 pub struct SealedActionNonces(HashMap<(String, String), u64>);
 
@@ -521,6 +523,7 @@ impl SealedActionNonces {
                 creator_nft::EVENT_TYPE => creator_nft::action_for_op(op)
                     .unwrap_or_default()
                     .to_owned(),
+                htlc::LOCK_EVENT => htlc::ROUTE.to_owned(),
                 _ => match attribution::request_route(event, &auth) {
                     Some(route) => route.to_owned(),
                     None => continue,
@@ -621,6 +624,7 @@ impl NodeState {
         let nft_identities = rebuild_nft_identities_from_blocks(&blocks, &genesis.chain_id)?;
         let creator_nfts =
             rebuild_creator_nfts_from_blocks(&blocks, &genesis.chain_id, &nft_identities)?;
+        let htlcs = rebuild_htlcs_from_blocks(&blocks, &genesis.chain_id)?;
 
         // Load the completed (revealed) migration map so credits to an
         // already-migrated legacy address are forwarded to its signable secp
@@ -686,6 +690,7 @@ impl NodeState {
             nft_identities,
             nft_identity_rejections: HashMap::new(),
             creator_nfts,
+            htlcs,
             fee_in_flight: None,
             vesting,
             vesting_pending,
@@ -3300,6 +3305,193 @@ impl NodeState {
         })
     }
 
+    /// AIP-5: lock the signer's ANET in the escrow for the recipient of the
+    /// signed request `auth` (`htlc::check_request`) until the lock is
+    /// claimed or refunded. `wallet` is the signer the RPC layer already
+    /// verified. The sender needs 1,000 sealed sessions, judged on sealed
+    /// state as followers judge it, and coins still vesting may be locked only
+    /// to a wallet with 1,000 sessions (AIP-2). Nothing can fail once state
+    /// changes, so the network fee and the sealed lock always go together.
+    pub fn htlc_lock(
+        &mut self,
+        wallet: &str,
+        auth: &SignedActionAuthorization,
+    ) -> Result<htlc::LockView> {
+        let height = self.next_block_height();
+        htlc::check_active(&self.chain_id, height)?;
+        let lock = htlc::check_request(auth, wallet, height)?;
+        htlc::check_sender(
+            wallet,
+            self.persisted_accounts
+                .get(wallet)
+                .map_or(0, |account| account.sessions),
+        )?;
+        if lock
+            .deadline
+            .as_deref()
+            .and_then(htlc::deadline_time)
+            .is_some_and(|deadline| deadline <= Utc::now())
+        {
+            return Err(anyhow!("the lock's deadline has already passed"));
+        }
+        if self.htlcs.get(&lock.id).is_some() {
+            return Err(anyhow!("HTLC {} already exists", lock.id));
+        }
+        let event = htlc::lock_event(&lock, auth)?;
+        let mut sender = self
+            .accounts
+            .get(wallet)
+            .cloned()
+            .ok_or_else(|| anyhow!("account {wallet} not found"))?;
+        let queued = self.mempool_debits(wallet)?;
+        htlc::check_funds(
+            lock.amount_ants,
+            sender.ants_balance.saturating_sub(queued),
+            queued,
+            self.locked_now(wallet),
+            self.vesting_pending.is_eligible(&lock.recipient),
+        )?;
+        let mut escrow = self
+            .accounts
+            .get(htlc::ESCROW_ADDRESS)
+            .cloned()
+            .unwrap_or_else(|| empty_account_state(htlc::ESCROW_ADDRESS.to_owned()));
+        debit_anet(&mut sender, lock.amount_ants)?;
+        credit_anet(&mut escrow, lock.amount_ants)?;
+        let id = lock.id.clone();
+        self.htlcs.open(lock)?;
+        self.accounts.insert(wallet.to_owned(), sender);
+        self.accounts
+            .insert(htlc::ESCROW_ADDRESS.to_owned(), escrow);
+        self.emit_event(event);
+        self.pending_block_event = Some("HTLC: Lock".to_owned());
+        self.pending_state_commit = true;
+        self.htlc_view(&id)
+            .ok_or_else(|| anyhow!("HTLC {id} was not recorded"))
+    }
+
+    /// AIP-5: claim the open lock `id` for its recipient with `preimage`, the
+    /// 32-byte secret as 64 lowercase hex characters, while the block that
+    /// seals the claim is below the expiry height. Anyone may claim; the
+    /// coins go to the recipient. The producer refuses a claim at or after
+    /// the deadline the sender signed (`htlc::check_deadline`): its own
+    /// policy, which followers do not check, so it can never stall a block.
+    /// The lock reports the claim and its preimage at once, pending until
+    /// sealed, so keepers see the secret immediately.
+    pub fn htlc_claim(&mut self, id: &str, preimage: &str) -> Result<htlc::LockView> {
+        let height = self.next_block_height();
+        htlc::check_active(&self.chain_id, height)?;
+        let lock = self.htlcs.check_claim(id, preimage, height)?.clone();
+        htlc::check_deadline(&lock, Utc::now())?;
+        let event = htlc::claim_event(&lock, preimage);
+        self.htlc_settle(&lock, &lock.recipient, event, height, Some(preimage))
+    }
+
+    /// AIP-5: refund the open lock `id` to its sender once the block that
+    /// seals the refund is at or above the expiry height. Anyone may refund.
+    pub fn htlc_refund(&mut self, id: &str) -> Result<htlc::LockView> {
+        let height = self.next_block_height();
+        htlc::check_active(&self.chain_id, height)?;
+        let lock = self.htlcs.check_refund(id, height)?.clone();
+        let event = htlc::refund_event(&lock);
+        self.htlc_settle(&lock, &lock.sender, event, height, None)
+    }
+
+    /// Pays a settled lock out of the escrow to `to`. Its coins still
+    /// vesting go with it, so the next admission checks see them (AIP-2).
+    fn htlc_settle(
+        &mut self,
+        lock: &htlc::Lock,
+        to: &str,
+        event: ChainEvent,
+        height: u64,
+        preimage: Option<&str>,
+    ) -> Result<htlc::LockView> {
+        let mut escrow = self
+            .accounts
+            .get(htlc::ESCROW_ADDRESS)
+            .cloned()
+            .ok_or_else(|| anyhow!("the HTLC escrow account is missing"))?;
+        let mut payee = self
+            .accounts
+            .get(to)
+            .cloned()
+            .unwrap_or_else(|| empty_account_state(to.to_owned()));
+        debit_anet(&mut escrow, lock.amount_ants)?;
+        credit_anet(&mut payee, lock.amount_ants)?;
+        self.accounts
+            .insert(htlc::ESCROW_ADDRESS.to_owned(), escrow);
+        self.accounts.insert(to.to_owned(), payee);
+        self.htlcs.settle(&lock.id, height, preimage);
+        self.vesting_pending
+            .apply_event(&event, Utc::now().timestamp_millis());
+        self.emit_event(event);
+        self.pending_block_event = Some(
+            if preimage.is_some() {
+                "HTLC: Claim"
+            } else {
+                "HTLC: Refund"
+            }
+            .to_owned(),
+        );
+        self.pending_state_commit = true;
+        self.htlc_view(&lock.id)
+            .ok_or_else(|| anyhow!("HTLC {} was not recorded", lock.id))
+    }
+
+    /// `id` must be canonical (64 lowercase hex characters).
+    pub fn htlc_view(&self, id: &str) -> Option<htlc::LockView> {
+        self.htlcs.get(id).map(|lock| self.lock_view(lock))
+    }
+
+    pub fn htlc_list(&self, wallet: Option<&str>, status: Option<&str>) -> Vec<htlc::LockView> {
+        self.htlcs
+            .list(wallet, status)
+            .into_iter()
+            .map(|lock| self.lock_view(lock))
+            .collect()
+    }
+
+    /// A lock with the unlock times of its coins still vesting in escrow, as
+    /// sealed, so the producer reports what followers report.
+    fn lock_view(&self, lock: &htlc::Lock) -> htlc::LockView {
+        let now_ms = Utc::now().timestamp_millis();
+        htlc::LockView {
+            lock: lock.clone(),
+            unlocks: self
+                .vesting
+                .is_active()
+                .then(|| self.vesting.escrow_unlocks(&lock.id, now_ms)),
+            pending: self.pending_events.iter().any(|event| {
+                htlc::is_record(event) && event.attributes.get("id") == Some(&lock.id)
+            }),
+        }
+    }
+
+    /// `GET /accounts/eligible`, from the sealed state, as followers serve it.
+    pub fn eligible_accounts(
+        &self,
+        offset: Option<&str>,
+        limit: Option<&str>,
+    ) -> Result<serde_json::Value> {
+        let now_ms = Utc::now().timestamp_millis();
+        let unlocked = |account: &AccountState| {
+            self.vesting.is_active().then(|| {
+                let unlocks = self
+                    .vesting
+                    .unlocks(&account.address, now_ms, account.ants_balance);
+                account.ants_balance.saturating_sub(vesting::sum(&unlocks))
+            })
+        };
+        htlc::eligible_json(
+            &self.persisted_accounts,
+            &validator_set::bootstrap_seats(&self.chain_id),
+            &unlocked,
+            offset,
+            limit,
+        )
+    }
+
     fn ensure_eligible_account(&self, address: &str) -> Result<&AccountState> {
         let bridge_funded = self.bridge_funded_accounts.contains(address);
         let account = self
@@ -4456,9 +4648,11 @@ pub(crate) fn validate_block_sequence(blocks: &[Block], chain_id: &str) -> Resul
 
 /// Protocol amendment rules every node enforces on every block: the fixed
 /// network fee and native NFT Identity records only from the v4.9 amendment
-/// height, and Creator NFT operations only from their activation height (5.1).
+/// height, Creator NFT operations only from their activation height (5.1),
+/// and HTLC records only from AIP-5's.
 pub(crate) fn validate_amendment_rules(chain_id: &str, block: &Block) -> Result<()> {
     fee::check_block(chain_id, block)?;
+    htlc::check_block(chain_id, block)?;
     if !fee::is_active(chain_id, block.block_height)
         && block
             .events
@@ -4529,6 +4723,22 @@ fn rebuild_creator_nfts_from_blocks(
                 Ok(())
             })
             .with_context(|| format!("block {height} has an invalid Creator NFT operation"))?;
+        }
+    }
+    Ok(registry)
+}
+
+/// Rebuild the HTLC locks from sealed history, re-verifying every sealed
+/// record. Sender eligibility was judged against the sealed state of its
+/// time; follower nodes re-check it block by block.
+fn rebuild_htlcs_from_blocks(blocks: &[Block], chain_id: &str) -> Result<htlc::Registry> {
+    let mut registry = htlc::Registry::default();
+    for block in blocks {
+        let height = block.block_height;
+        for event in block.events.iter().filter(|event| htlc::is_record(event)) {
+            registry
+                .apply_sealed(event, chain_id, height, &|_| Ok(()))
+                .with_context(|| format!("block {height} has an invalid HTLC record"))?;
         }
     }
     Ok(registry)
@@ -5332,6 +5542,8 @@ mod tests {
             // From the AIP-4 height: DEX and export records.
             ChainEvent::new("SwapExecuted").attr("auth", auth("dex_swap", 4)),
             ChainEvent::new("NativeBurned").attr("auth", auth("portal_lock", 2)),
+            // From the AIP-5 height: HTLC locks.
+            ChainEvent::new(crate::htlc::LOCK_EVENT).attr("auth", auth("htlc_lock", 6)),
         ];
         let block = Block::new(
             0,
@@ -5362,6 +5574,8 @@ mod tests {
         assert!(nonces.check(wallet, "dex_swap", 5).is_ok());
         assert!(nonces.check(wallet, "portal_lock", 2).is_err());
         assert!(nonces.check(wallet, "bridge_burn", 1).is_ok());
+        assert!(nonces.check(wallet, "htlc_lock", 6).is_err());
+        assert!(nonces.check(wallet, "htlc_lock", 7).is_ok());
         // A request that reaches the state lock after a higher nonce was
         // accepted is refused, so sealed order stays strictly increasing.
         nonces.record(wallet, "ant_register", 10);

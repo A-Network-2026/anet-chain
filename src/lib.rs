@@ -16,6 +16,7 @@ mod domain;
 mod events;
 mod fee;
 pub mod follower;
+mod htlc;
 mod ledger;
 mod nft_identity;
 mod oracle;

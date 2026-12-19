@@ -587,6 +587,60 @@ struct DexUnwrapResponse {
     anet_balance: String,
 }
 
+/// `POST /htlc/lock` (AIP-5). `deadline` and `counter` enter the signed
+/// payload as given, null when absent.
+#[derive(Debug, Deserialize)]
+struct HtlcLockRequest {
+    wallet: String,
+    recipient: String,
+    amount_ants: JsonU64Amount,
+    hashlock: String,
+    expiry_height: u64,
+    #[serde(default)]
+    deadline: Option<String>,
+    #[serde(default)]
+    counter: Option<serde_json::Value>,
+    auth: SignedActionAuthorization,
+}
+
+impl HtlcLockRequest {
+    /// The payload the wallet signs, before the network fee
+    /// (`verify_bound_action` adds it): amounts as given, number or string.
+    fn signed_payload(&self) -> serde_json::Value {
+        serde_json::json!({
+            "route": crate::htlc::ROUTE,
+            "wallet": self.wallet.trim().to_uppercase(),
+            "recipient": self.recipient.trim().to_uppercase(),
+            "amount_ants": self.amount_ants.payload_value(),
+            "hashlock": self.hashlock,
+            "expiry_height": self.expiry_height,
+            "deadline": self.deadline,
+            "counter": self.counter,
+        })
+    }
+}
+
+/// `POST /htlc/claim`: unsigned, from anyone.
+#[derive(Debug, Deserialize)]
+struct HtlcClaimRequest {
+    id: String,
+    preimage: String,
+}
+
+/// `POST /htlc/refund`: unsigned, from anyone.
+#[derive(Debug, Deserialize)]
+struct HtlcRefundRequest {
+    id: String,
+}
+
+#[derive(Debug, Deserialize, Default)]
+struct HtlcListQuery {
+    #[serde(default)]
+    wallet: Option<String>,
+    #[serde(default)]
+    status: Option<String>,
+}
+
 #[derive(Debug, Deserialize)]
 struct Anrc20CreateRequest {
     auth: SignedActionAuthorization,
@@ -988,6 +1042,7 @@ pub async fn run_server(state: SharedState, bind_addr: SocketAddr) -> Result<()>
         .route("/blocks/:id", get(get_block))
         .route("/blocks/height/:height", get(get_block_by_height))
         .route("/sync/head", get(get_sync_head))
+        .route("/accounts/eligible", get(get_eligible_accounts))
         .route("/accounts/:address", get(get_account))
         .route("/accounts/:address/activity", get(get_account_activity))
         .route(
@@ -1082,6 +1137,11 @@ pub async fn run_server(state: SharedState, bind_addr: SocketAddr) -> Result<()>
         )
         .route("/dex/swap/quote", post(post_dex_swap_quote))
         .route("/dex/swap/execute", post(post_dex_swap_execute))
+        .route("/htlc", get(get_htlcs))
+        .route("/htlc/lock", post(post_htlc_lock))
+        .route("/htlc/claim", post(post_htlc_claim))
+        .route("/htlc/refund", post(post_htlc_refund))
+        .route("/htlc/:id", get(get_htlc))
         .route("/tokens/anrc20", get(get_anrc20_tokens))
         .route("/tokens/anrc20/:symbol", get(get_anrc20_token))
         .route("/tokens/anrc20/create", post(post_anrc20_create))
@@ -4765,6 +4825,152 @@ async fn post_dex_swap_execute(
         .record(&auth_wallet, "dex_swap", request.auth.nonce);
 
     Ok((StatusCode::OK, Json(result)).into_response())
+}
+
+/// `POST /htlc/lock` (AIP-5): a signed request that locks the wallet's ANET
+/// in escrow for `recipient` under `hashlock` until block `expiry_height`;
+/// it pays the network fee.
+async fn post_htlc_lock(
+    headers: HeaderMap,
+    AxumState(context): AxumState<RpcContext>,
+    Json(request): Json<HtlcLockRequest>,
+) -> Result<impl IntoResponse, (StatusCode, Json<ApiError>)> {
+    if explorer_auth_required() {
+        let wallet = authenticated_wallet_from_headers(&headers)
+            .ok_or_else(|| unauthorized("wallet login is required".to_owned()))?;
+        if request.wallet.trim().to_uppercase() != wallet {
+            return Err(unauthorized(
+                "wallet must match authenticated wallet session".to_owned(),
+            ));
+        }
+    }
+    {
+        let state = context.state.read().await;
+        crate::htlc::check_active(&state.chain_id, state.next_block_height())
+            .map_err(bad_request)?;
+    }
+
+    let wallet = request.wallet.trim().to_uppercase();
+    request
+        .amount_ants
+        .as_u64("amount_ants")
+        .map_err(bad_request)?;
+    let auth_wallet = verify_bound_action(
+        &context,
+        crate::htlc::ROUTE,
+        &request.auth,
+        request.signed_payload(),
+    )
+    .await?;
+    if wallet != auth_wallet {
+        return Err(unauthorized(
+            "action wallet must match request wallet".to_owned(),
+        ));
+    }
+
+    let mut state = context.state.write().await;
+    state
+        .sealed_action_nonces
+        .check(&auth_wallet, crate::htlc::ROUTE, request.auth.nonce)
+        .map_err(conflict)?;
+    let view = state
+        .with_network_fee(&auth_wallet, crate::htlc::ROUTE, &request.auth, |state| {
+            state.htlc_lock(&auth_wallet, &request.auth)
+        })
+        .map_err(bad_request)?;
+    state
+        .sealed_action_nonces
+        .record(&auth_wallet, crate::htlc::ROUTE, request.auth.nonce);
+
+    Ok((StatusCode::OK, Json(view)).into_response())
+}
+
+/// `POST /htlc/claim` (AIP-5): unsigned and free, from anyone (a keeper).
+/// The preimage is exactly the 32-byte secret, 64 hex characters (either
+/// case, `0x` optional), as the BNB Chain contract takes it; the coins go to
+/// the lock's recipient.
+async fn post_htlc_claim(
+    AxumState(context): AxumState<RpcContext>,
+    Json(request): Json<HtlcClaimRequest>,
+) -> Result<impl IntoResponse, (StatusCode, Json<ApiError>)> {
+    let preimage = crate::htlc::normalize_hex32(&request.preimage).ok_or_else(|| {
+        bad_request("preimage must be the 32-byte secret: exactly 64 hex characters")
+    })?;
+    settle_htlc(&context, &request.id, Some(&preimage)).await
+}
+
+/// `POST /htlc/refund` (AIP-5): unsigned and free, from anyone; the coins go
+/// back to the lock's sender.
+async fn post_htlc_refund(
+    AxumState(context): AxumState<RpcContext>,
+    Json(request): Json<HtlcRefundRequest>,
+) -> Result<impl IntoResponse, (StatusCode, Json<ApiError>)> {
+    settle_htlc(&context, &request.id, None).await
+}
+
+/// Claims the lock `id` with `preimage`, or refunds it.
+async fn settle_htlc(
+    context: &RpcContext,
+    id: &str,
+    preimage: Option<&str>,
+) -> Result<axum::response::Response, (StatusCode, Json<ApiError>)> {
+    let id = crate::htlc::normalize_hex32(id)
+        .ok_or_else(|| bad_request("id must be the lock id: 64 hex characters"))?;
+    let mut state = context.state.write().await;
+    crate::htlc::check_active(&state.chain_id, state.next_block_height()).map_err(bad_request)?;
+    if state.htlcs.get(&id).is_none() {
+        return Err(not_found(format!("HTLC {id} not found")));
+    }
+    let view = match preimage {
+        Some(preimage) => state.htlc_claim(&id, preimage),
+        None => state.htlc_refund(&id),
+    }
+    .map_err(bad_request)?;
+
+    Ok((StatusCode::OK, Json(view)).into_response())
+}
+
+async fn get_htlc(
+    Path(id): Path<String>,
+    AxumState(context): AxumState<RpcContext>,
+) -> Result<impl IntoResponse, (StatusCode, Json<ApiError>)> {
+    let id = crate::htlc::normalize_hex32(&id)
+        .ok_or_else(|| bad_request("id must be the lock id: 64 hex characters"))?;
+    let state = context.state.read().await;
+    state
+        .htlc_view(&id)
+        .map(Json)
+        .ok_or_else(|| not_found(format!("HTLC {id} not found")))
+}
+
+/// `GET /htlc?wallet=&status=`: the locks a wallet sends or receives.
+async fn get_htlcs(
+    Query(query): Query<HtlcListQuery>,
+    AxumState(context): AxumState<RpcContext>,
+) -> Result<impl IntoResponse, (StatusCode, Json<ApiError>)> {
+    let (wallet, status) =
+        crate::htlc::list_filters(query.wallet.as_deref(), query.status.as_deref())
+            .map_err(bad_request)?;
+    let state = context.state.read().await;
+    let locks = state.htlc_list(wallet.as_deref(), status);
+    Ok(Json(crate::htlc::list_json(
+        wallet.as_deref(),
+        status,
+        locks,
+    )))
+}
+
+/// `GET /accounts/eligible?offset=&limit=`: the wallets with 1,000 sealed
+/// sessions, which may lock ANET (AIP-5).
+async fn get_eligible_accounts(
+    Query(query): Query<CreatorNftPageQuery>,
+    AxumState(context): AxumState<RpcContext>,
+) -> Result<impl IntoResponse, (StatusCode, Json<ApiError>)> {
+    let state = context.state.read().await;
+    state
+        .eligible_accounts(query.offset.as_deref(), query.limit.as_deref())
+        .map(Json)
+        .map_err(bad_request)
 }
 
 async fn get_anrc20_tokens(
@@ -10070,5 +10276,83 @@ mod explorer_sign_in_tests {
         assert!(!html.contains("seed_phrase"));
         assert!(!html.contains("fonts.googleapis.com"));
         assert!(!super::EXPLORER_JS.contains("seed"));
+    }
+}
+
+#[cfg(test)]
+mod htlc_request_tests {
+    use chrono::Utc;
+    use serde_json::json;
+
+    use super::HtlcLockRequest;
+    use crate::{
+        fee, htlc,
+        transaction::{sign_action_for_test, verify_signed_action_authorization_for_payload},
+    };
+
+    /// The website's P2P market request, exactly: `amount_ants` as a decimal
+    /// string, a deadline in whole seconds and the binding to the BNB Chain
+    /// lock, signed with the network fee. The node rebuilds that payload
+    /// (`verify_bound_action` compares canonical JSON) and accepts the lock.
+    #[test]
+    fn the_website_lock_request_rebuilds_its_signed_payload() {
+        let key = "4f3edf983ac636a65a842ce7c78d9aa706d3b113bce036f7a4f6f7d6f7f6f7f6";
+        let chain = fee::TEST_CHAIN;
+        let wallet = sign_action_for_test(key, "probe", 1, Utc::now(), chain, json!({})).wallet;
+        let fields = json!({
+            "wallet": wallet,
+            "recipient": "ANET3E024279A61F19CC36935094EAA0CAC04CB8",
+            "amount_ants": "150000000",
+            "hashlock": "9f86d081884c7d659a2feaa0c55ad015a3bf4f1b2b0b822cd15d6c15b0f00a08",
+            "expiry_height": 60_150,
+            "deadline": "2027-01-17T12:00:00Z",
+            "counter": {
+                "chain": "bnb-56",
+                "contract": format!("0x{}", "ab".repeat(20)),
+                "lock": format!("0x{}", "cd".repeat(32)),
+                "trade": "t-1042",
+            },
+        });
+        let mut signed = fields.clone();
+        signed["route"] = json!(htlc::ROUTE);
+        signed[fee::PAYLOAD_KEY] = json!(fee::FIXED_NETWORK_FEE_ANTS);
+        let auth = sign_action_for_test(
+            key,
+            htlc::ROUTE,
+            1_797_400_000_000,
+            Utc::now(),
+            chain,
+            signed,
+        );
+        let mut body = fields;
+        body["auth"] = serde_json::to_value(&auth).unwrap();
+        let request: HtlcLockRequest = serde_json::from_value(body).unwrap();
+
+        // `verify_bound_action` adds the fee of a fee route once it applies.
+        assert!(fee::is_fee_route(htlc::ROUTE));
+        let mut expected = request.signed_payload();
+        expected[fee::PAYLOAD_KEY] = json!(fee::FIXED_NETWORK_FEE_ANTS);
+        assert_eq!(expected["amount_ants"], json!("150000000"));
+        verify_signed_action_authorization_for_payload(
+            htlc::ROUTE,
+            &request.auth,
+            chain,
+            &expected,
+        )
+        .unwrap();
+        let lock = htlc::check_request(&request.auth, &wallet, 60_100).unwrap();
+        assert_eq!(
+            (
+                lock.amount_ants,
+                lock.expiry_height,
+                lock.deadline.as_deref()
+            ),
+            (150_000_000, 60_150, Some("2027-01-17T12:00:00Z"))
+        );
+        assert_eq!(
+            lock.counter.unwrap()["lock"],
+            json!(format!("0x{}", "cd".repeat(32)))
+        );
+        assert_eq!(lock.id, auth.action_hash);
     }
 }

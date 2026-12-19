@@ -34,6 +34,8 @@ Read endpoints are served by the producer and by follower nodes (marked F).
 | GET | `/tokens/anrc20` (F), `/tokens/anrc20/{symbol}` (F) | Token registry |
 | GET | `/domains/name/{name}` (F), `/domains/name/{name}/history` | `.ant` record: owner, resolver, listing, pending |
 | GET | `/domains/reverse/{address}` (F), `/domains/owner/{address}` (F), `/domains/market` (F) | Reverse name, owned names, open listings and escrow |
+| GET | `/htlc/{id}` (F), `/htlc?wallet=&status=` (F) | Hash time-locked transfers (AIP-5) |
+| GET | `/accounts/eligible?offset=&limit=` (F) | Wallets with 1,000 sealed sessions: sessions, ANTS, unlocked ANTS, bootstrap seat |
 | GET | `/network/capabilities`, `/network/consensus` | Published protocol rules |
 | GET | `/network/seeds` (F), `/network/discovery` | Peers |
 | GET | `/node/status` (F only) | Independent verification report |
@@ -43,6 +45,7 @@ Read endpoints are served by the producer and by follower nodes (marked F).
 | POST | `/tokens/anrc20/transfer` | Signed token transfer |
 | POST | `/domains/register`, `/domains/transfer`, `/domains/resolver`, `/domains/primary` | Signed `.ant` name operations |
 | POST | `/domains/market/list`, `/cancel`, `/buy`, `/bid`, `/settle` | Signed `.ant` marketplace operations |
+| POST | `/htlc/lock`, `/htlc/claim`, `/htlc/refund` | AIP-5: signed lock; unsigned claim (32-byte preimage) and refund ([AIP-5](aips/aip-5.md)) |
 
 Errors return `{"error": "..."}` with HTTP 400 (rule violation), 401 (bad signature or payload mismatch), 404, 409 (replayed nonce) or 503.
 

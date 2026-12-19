@@ -8,6 +8,7 @@
 //! running more of them only adds independent verification and replication.
 
 use std::{
+    collections::HashMap,
     ffi::OsString,
     net::SocketAddr,
     path::{Path, PathBuf},
@@ -33,11 +34,13 @@ use crate::{
     block::Block,
     creator_nft::{self, CreatorNftRegistry},
     domain::{self, DomainRegistry},
+    htlc,
     ledger::{LedgerReport, LedgerVerifier},
-    state::SyncHead,
+    state::{AccountState, SyncHead},
     sync::{fetch_head, fetch_range, http_client, verify_block_against_prev, VERIFY_PAGE},
     token::Anrc20TokenView,
     transaction::is_valid_anet_wallet,
+    validator_set, vesting,
 };
 
 pub const MAX_PEERS: usize = 16;
@@ -739,6 +742,7 @@ fn rpc_router(shared: Shared) -> Router {
         .route("/sync/head", get(rpc_sync_head))
         .route("/blocks", get(rpc_blocks))
         .route("/node/status", get(rpc_status))
+        .route("/accounts/eligible", get(rpc_eligible_accounts))
         .route("/accounts/:address", get(rpc_account))
         .route("/tokens/anrc20", get(rpc_tokens))
         .route("/tokens/anrc20/:symbol", get(rpc_token))
@@ -759,6 +763,8 @@ fn rpc_router(shared: Shared) -> Router {
             get(rpc_creator_nfts_by_creator),
         )
         .route("/creator-nft/listings", get(rpc_creator_nft_listings))
+        .route("/htlc", get(rpc_htlcs))
+        .route("/htlc/:id", get(rpc_htlc))
         .route("/network/seeds", get(rpc_seeds))
         .with_state(shared)
 }
@@ -1190,6 +1196,86 @@ async fn rpc_creator_nft_listings(
         None, "listings", total, page, listings,
     ))
     .into_response()
+}
+
+// AIP-5 reads answered from this node's own verified ledger, in the same
+// shape as the producer (`docs/aips/aip-5.md` §2.5).
+
+fn lock_view(ledger: &LedgerVerifier, lock: &htlc::Lock) -> htlc::LockView {
+    htlc::LockView {
+        lock: lock.clone(),
+        unlocks: ledger.htlc_unlocks(&lock.id, Utc::now().timestamp_millis()),
+        pending: false,
+    }
+}
+
+async fn rpc_htlc(State(shared): State<Shared>, UrlPath(id): UrlPath<String>) -> Response {
+    let Some(id) = htlc::normalize_hex32(&id) else {
+        return bad_request("id must be the lock id: 64 hex characters");
+    };
+    let follower = shared.read().await;
+    let view = follower
+        .ledger
+        .as_ref()
+        .and_then(|ledger| Some(lock_view(ledger, ledger.htlcs().get(&id)?)));
+    match view {
+        Some(view) => Json(view).into_response(),
+        None => (
+            StatusCode::NOT_FOUND,
+            Json(serde_json::json!({ "error": format!("HTLC {id} not found") })),
+        )
+            .into_response(),
+    }
+}
+
+#[derive(Deserialize)]
+struct HtlcQuery {
+    wallet: Option<String>,
+    status: Option<String>,
+}
+
+async fn rpc_htlcs(State(shared): State<Shared>, Query(query): Query<HtlcQuery>) -> Response {
+    let (wallet, status) =
+        match htlc::list_filters(query.wallet.as_deref(), query.status.as_deref()) {
+            Ok(filters) => filters,
+            Err(error) => return bad_request(error),
+        };
+    let follower = shared.read().await;
+    let locks = follower.ledger.as_ref().map_or_else(Vec::new, |ledger| {
+        ledger
+            .htlcs()
+            .list(wallet.as_deref(), status)
+            .into_iter()
+            .map(|lock| lock_view(ledger, lock))
+            .collect()
+    });
+    Json(htlc::list_json(wallet.as_deref(), status, locks)).into_response()
+}
+
+async fn rpc_eligible_accounts(
+    State(shared): State<Shared>,
+    Query(query): Query<PageQuery>,
+) -> Response {
+    let follower = shared.read().await;
+    let ledger = follower.ledger.as_ref();
+    let none = HashMap::new();
+    let now_ms = Utc::now().timestamp_millis();
+    let unlocked = |account: &AccountState| {
+        ledger
+            .and_then(|ledger| ledger.unlocks(&account.address, now_ms, account.ants_balance))
+            .map(|unlocks| account.ants_balance.saturating_sub(vesting::sum(&unlocks)))
+    };
+    let seats = validator_set::bootstrap_seats(follower.chain_id.as_deref().unwrap_or(""));
+    match htlc::eligible_json(
+        ledger.map_or(&none, LedgerVerifier::accounts),
+        &seats,
+        &unlocked,
+        query.offset.as_deref(),
+        query.limit.as_deref(),
+    ) {
+        Ok(body) => Json(body).into_response(),
+        Err(error) => bad_request(error),
+    }
 }
 
 #[cfg(test)]

@@ -6,9 +6,11 @@
 //! wallet's schedule. A transfer moves locked coins, with their unlock times,
 //! only to a wallet with `MIN_SESSIONS_FOR_ANET` sessions; every other debit
 //! may use only unlocked coins, except the network fee, whose locked coins
-//! keep their unlock times in the hands of the block's fee recipients. Time is
-//! the sealing block's `epoch_end`, so the producer and every follower derive
-//! the same installments from the sealed blocks alone.
+//! keep their unlock times in the hands of the block's fee recipients, and an
+//! HTLC lock to such a wallet (AIP-5), whose locked coins keep them in escrow
+//! and then in the wallet its claim or refund pays. Time is the sealing
+//! block's `epoch_end`, so the producer and every follower derive the same
+//! installments from the sealed blocks alone.
 
 use std::{
     collections::{BTreeMap, HashMap, HashSet},
@@ -25,7 +27,7 @@ use crate::{
     },
     block::Block,
     events::ChainEvent,
-    fee,
+    fee, htlc,
     state::{AccountState, SYSTEM_FEE_RESERVE_ADDRESS},
     transaction::Transaction,
 };
@@ -283,6 +285,8 @@ pub struct Ledger {
     /// Wallets whose last sealed session count reaches `MIN_SESSIONS_FOR_ANET`.
     eligible: HashSet<String>,
     installments: HashMap<String, Installments>,
+    /// AIP-5: the locked installments each open HTLC lock holds, by lock id.
+    escrowed: HashMap<String, Installments>,
     /// `epoch_end` of the last finished block.
     last_time: Option<i64>,
 }
@@ -296,6 +300,7 @@ impl Ledger {
             anchors: HashMap::new(),
             eligible: HashSet::new(),
             installments: HashMap::new(),
+            escrowed: HashMap::new(),
             last_time: None,
         }
     }
@@ -339,6 +344,17 @@ impl Ledger {
             .collect()
     }
 
+    /// AIP-5: the installments the HTLC lock `id` holds still locked at
+    /// `now_ms`, earliest first.
+    pub fn escrow_unlocks(&self, id: &str, now_ms: i64) -> Vec<Unlock> {
+        self.escrowed.get(id).map_or_else(Vec::new, |installments| {
+            installments
+                .range((Excluded(now_ms), Unbounded))
+                .map(|(&unlock_ms, &ants)| Unlock { unlock_ms, ants })
+                .collect()
+        })
+    }
+
     /// Call before the block at `height` changes `accounts`. At the activation
     /// height every wallet's installments are built from its mined total and
     /// sealed anchor; coins already spent keep today's treatment, so the lock
@@ -376,8 +392,8 @@ impl Ledger {
     }
 
     /// Applies a sealed event, or on the producer a pending one, at `now_ms`.
-    /// Anchors are always recorded; credits, clawbacks and wallet migrations
-    /// change installments once active.
+    /// Anchors are always recorded; credits, clawbacks, wallet migrations and
+    /// HTLC claims and refunds change installments once active.
     pub fn apply_event(&mut self, event: &ChainEvent, now_ms: i64) {
         if let Some((address, anchor, credited)) = record_anchor(&mut self.anchors, event) {
             if self.active {
@@ -409,6 +425,17 @@ impl Ledger {
                             .or_default(),
                         moved,
                     );
+                }
+            }
+            // AIP-5: a settled lock's locked coins go to the wallet it pays,
+            // with their unlock times.
+            htlc::CLAIM_EVENT | htlc::REFUND_EVENT => {
+                let to = match event.event_type.as_str() {
+                    htlc::CLAIM_EVENT => attr("recipient"),
+                    _ => attr("sender"),
+                };
+                if let Some(held) = self.escrowed.remove(attr("id")) {
+                    merge(self.installments.entry(to.to_owned()).or_default(), held);
                 }
             }
             _ => {}
@@ -539,12 +566,17 @@ impl Ledger {
                     attr("secp")
                 );
             }
-            for key in ["address", "legacy", "secp"] {
+            for key in ["address", "legacy", "secp", "sender", "recipient"] {
                 touched.extend(event.attributes.get(key).map(String::as_str));
             }
             self.check_anchor(event, block)?;
             self.apply_event(event, now);
         }
+        let locks: Vec<&ChainEvent> = block
+            .events
+            .iter()
+            .filter(|event| event.event_type == htlc::LOCK_EVENT)
+            .collect();
 
         // Balances before the transfers: the block's other operations come
         // first, and the transfers and fee shares are applied last.
@@ -577,7 +609,9 @@ impl Ledger {
 
         // Every other debit may spend only unlocked coins; the network fee
         // may also spend locked ones, which keep their unlock times in the
-        // block's fee recipients (`share_locked_fees`).
+        // block's fee recipients (`share_locked_fees`), and so may an HTLC
+        // lock to a wallet with 1,000 sessions, after the unlocked ones: they
+        // wait in escrow with their unlock times until it settles (AIP-5).
         let mut fees: HashMap<&str, i128> = HashMap::new();
         for event in block
             .events
@@ -597,7 +631,20 @@ impl Ledger {
         }
         let mut locked_fees = Installments::new();
         for (address, balance) in &balances {
-            let over = i128::from(self.locked(address, now)) - balance;
+            let mut over = i128::from(self.locked(address, now)) - balance;
+            for lock in &locks {
+                let attr = |key: &str| lock.attributes.get(key).map_or("", String::as_str);
+                if over <= 0 || attr("sender") != address || !self.is_eligible(attr("recipient")) {
+                    continue;
+                }
+                let amount = attr("amount_ants").parse::<u64>().unwrap_or(0);
+                let part = over.min(i128::from(amount)) as u64;
+                if let Some(installments) = self.installments.get_mut(address) {
+                    let held = take(installments, now, part);
+                    self.escrowed.insert(attr("id").to_owned(), held);
+                }
+                over -= i128::from(part);
+            }
             if over <= 0 {
                 continue;
             }
@@ -1284,6 +1331,111 @@ mod tests {
         assert_eq!(
             (chain.ledger.locked(A, now), chain.ledger.locked(G, now)),
             (0, MINED)
+        );
+    }
+
+    /// AIP-5: coins still vesting may be locked in an HTLC only for a wallet
+    /// with 1,000 sessions, after the unlocked ones; they keep their unlock
+    /// times in escrow and in the wallet its claim or refund pays.
+    #[test]
+    fn htlc_locks_keep_the_unlock_times_of_locked_coins_through_claim_and_refund() {
+        let mut chain = Chain::new();
+        let now = ANCHOR + MONTH;
+        chain.activate(now);
+        let lock = |id: &str, to: &str, ants: u64| {
+            ChainEvent::new(htlc::LOCK_EVENT)
+                .attr("id", id)
+                .attr("sender", A)
+                .attr("recipient", to)
+                .attr("amount_ants", ants)
+        };
+        let settle = |kind: &str, id: &str, to: &str, ants: u64| {
+            let party = if kind == htlc::CLAIM_EVENT {
+                "recipient"
+            } else {
+                "sender"
+            };
+            ChainEvent::new(kind)
+                .attr("id", id)
+                .attr(party, to)
+                .attr("amount_ants", ants)
+        };
+        let escrow = |ants: u64| account(htlc::ESCROW_ADDRESS, ants, 0);
+        let paid = |ants: u64| vec![account(A, MINED - ants, 1_000), escrow(100_000)];
+        let error = chain
+            .clone()
+            .seal(now + 1, vec![], vec![lock("l1", F, 100_000)], paid(100_000))
+            .unwrap_err();
+        assert!(
+            error
+                .to_string()
+                .contains("spends 100000 locked ANTS outside a transfer"),
+            "{error}"
+        );
+        chain
+            .seal(now + 1, vec![], vec![lock("l1", E, 100_000)], paid(100_000))
+            .unwrap();
+        let held = [Unlock {
+            unlock_ms: UNLOCKS[0],
+            ants: 100_000,
+        }];
+        assert_eq!(chain.ledger.escrow_unlocks("l1", now + 1), held);
+        assert_eq!(chain.ledger.locked(A, now + 1), MINED - 100_000);
+        chain
+            .seal(
+                now + 2,
+                vec![],
+                vec![settle(htlc::CLAIM_EVENT, "l1", E, 100_000)],
+                vec![escrow(0), account(E, 100_000, 1_000)],
+            )
+            .unwrap();
+        assert_eq!(chain.ledger.unlocks(E, now + 2, 100_000), held);
+        assert!(chain.ledger.escrow_unlocks("l1", now + 2).is_empty());
+
+        chain
+            .seal(now + 3, vec![], vec![lock("l2", E, 100_000)], paid(200_000))
+            .unwrap();
+        chain
+            .seal(
+                now + 4,
+                vec![],
+                vec![settle(htlc::REFUND_EVENT, "l2", A, 100_000)],
+                vec![escrow(0), account(A, MINED - 100_000, 1_000)],
+            )
+            .unwrap();
+        assert_eq!(
+            chain.ledger.unlocks(A, now + 4, MINED)[0],
+            Unlock {
+                unlock_ms: UNLOCKS[0],
+                ants: 150_000
+            },
+            "the refund returns the earliest installment"
+        );
+        assert_eq!(chain.total_locked(now + 4), MINED);
+
+        // After the first tranche a lock takes the unlocked coins first: A's
+        // 150,000 unlocked ANTS, then 100,000 locked ones.
+        let after = UNLOCKS[0];
+        chain
+            .seal(
+                after,
+                vec![],
+                vec![lock("l3", E, 250_000)],
+                vec![account(A, MINED - 350_000, 1_000), escrow(250_000)],
+            )
+            .unwrap();
+        assert_eq!(
+            chain.ledger.escrow_unlocks("l3", after),
+            [Unlock {
+                unlock_ms: UNLOCKS[1],
+                ants: 100_000
+            }]
+        );
+        assert_eq!(chain.ledger.locked(A, after), 650_003);
+        assert_eq!(
+            chain.replayed().escrow_unlocks("l3", after),
+            chain.ledger.escrow_unlocks("l3", after),
+            "a restart rebuilds the escrow from the sealed blocks"
         );
     }
 

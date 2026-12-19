@@ -2,7 +2,8 @@
 // devnet producer with the TypeScript SDK. The node runs with a vesting month
 // of seconds (ANET_TEST_VESTING_MONTH_MS) and an AIP-2 height
 // (ANET_TEST_AIP2_HEIGHT); state.json keeps the fresh wallets between phases.
-// Usage: node scripts/devnet/aip2-ops.ts <producer> <follower> <chain-id> <state.json> <activate|pre|post|aip4|compare|rogue> [label]
+// Usage: node scripts/devnet/aip2-ops.ts <producer> <follower> <chain-id> <state.json> <activate|pre|post|aip4|aip5|compare|rogue> [label]
+import { createHash, randomBytes } from "node:crypto";
 import { existsSync, readFileSync, writeFileSync } from "node:fs";
 import {
   AnetClient,
@@ -218,6 +219,104 @@ if (phase === "aip4") {
   const locked = await refusal(() => action(KEY_C, "portal_lock", "/bridge/x/lock", lock));
   check("unlocked coins can be locked in the portal", locked === "", locked);
   await sealed();
+}
+
+if (phase === "aip5") {
+  // AIP-5 mode (docs/aips/aip-5.md): a lock that is claimed with its secret
+  // and a lock that is refunded after its expiry height; the follower checks
+  // every record and serves the same locks.
+  type Unlock = { unlock_ms: number; ants: number };
+  type Lock = { id: string; sender: string; recipient: string; amount_ants: number; status: string; expiry_height: number; locked_height: number; settled_height: number | null; preimage: string | null; unlocks: Unlock[] | null; pending: boolean };
+  const KEY_B = "1c3edf983ac636a65a842ce7c78d9aa706d3b113bce036f7a4f6f7d6f7f6f7a1"; // B: 1,000 sessions since its late activation
+  const newSecret = () => randomBytes(32).toString("hex");
+  const hashOf = (secret: string) => createHash("sha256").update(Buffer.from(secret, "hex")).digest("hex");
+  const nextHeight = async () => ((await producer.syncHead()).tip_height ?? -1) + 1;
+  /** Signed as the website signs it: the amount as a string, a deadline in whole seconds, the BNB Chain binding. */
+  const lock = async (key: string, recipient: string, amount: number, secret: string, blocks: number, deadlineMs = 3_600_000) =>
+    (await action(key, "htlc_lock", "/htlc/lock", {
+      wallet: addressFromPrivateKey(key), recipient, amount_ants: String(amount), hashlock: hashOf(secret),
+      expiry_height: (await nextHeight()) + blocks, deadline: new Date(Math.ceil((Date.now() + deadlineMs) / 1_000) * 1_000).toISOString().replace(".000Z", "Z"),
+      counter: { chain: "bnb-56", contract: `0x${"cd".repeat(20)}`, lock: `0x${hashOf(secret)}`, trade: secret.slice(0, 8) },
+    })) as Lock;
+  const claim = (id: string, preimage: string) => producer.post<Lock>("/htlc/claim", { id, preimage });
+  const refund = (id: string) => producer.post<Lock>("/htlc/refund", { id });
+  /** The lock as the follower serves it from its own verified ledger, once it reaches `status`. */
+  async function verified(id: string, status: string): Promise<Lock | undefined> {
+    for (let i = 0; i < 30; i += 1) {
+      const view = await follower.get<Lock>(`/htlc/${id}`).catch(() => undefined);
+      if (view?.status === status) return view;
+      await sleep(1_000);
+    }
+    return undefined;
+  }
+  const b = await view(producer, B);
+  check("B signs with KEY_B; locking 0.5 ANET needs its coins still vesting", addressFromPrivateKey(KEY_B) === B && (b.unlocked_ants ?? 0) < ANET / 2 && (b.locked_ants ?? 0) > ANET / 2, b);
+
+  const fresh = await refusal(() => lock(state.keyF, D, ANET / 100, newSecret(), 20));
+  check("a wallet without 1,000 sessions cannot lock ANET", /1000 sealed sessions/.test(fresh), fresh);
+  const s1 = newSecret();
+  const toFresh = await refusal(() => lock(KEY_B, F, ANET / 2, s1, 20));
+  check("coins still vesting cannot be locked for a wallet without 1,000 sessions", VESTING.test(toFresh), toFresh);
+  const sold = await lock(KEY_B, D, ANET / 2, s1, 20);
+  check("coins still vesting can be locked for a wallet with 1,000 sessions", sold.status === "open" && sold.pending, sold);
+  await sealed();
+  const open = await verified(sold.id, "open");
+  check("the follower verified the lock and its coins still vesting in escrow", open !== undefined && (open.unlocks ?? []).length > 0 && open.amount_ants === ANET / 2, open);
+  const wrong = await refusal(() => claim(sold.id, newSecret()));
+  check("a wrong preimage is refused", /does not match the hashlock/.test(wrong), wrong);
+  for (const bytes of [31, 33]) {
+    const other = await refusal(() => claim(sold.id, randomBytes(bytes).toString("hex")));
+    check(`a ${bytes}-byte preimage is refused (the BNB Chain contract takes 32 bytes)`, /exactly 64 hex characters/.test(other), other);
+  }
+  const notYet = await refusal(() => refund(sold.id));
+  check("a lock cannot be refunded before its expiry height", /can be refunded from block/.test(notYet), notYet);
+  const dBefore = await view(producer, D);
+  const claimed = await claim(sold.id, `0x${s1.toUpperCase()}`);
+  check("anyone claims it with the secret (0x and upper case accepted)", claimed.status === "claimed" && claimed.preimage === s1 && claimed.pending, claimed);
+  // Keepers see the secret at once: the producer reports the claim pending until it is sealed.
+  const [byId, byWallet] = await Promise.all([producer.get<Lock>(`/htlc/${sold.id}`), producer.get<{ locks: Lock[] }>(`/htlc?wallet=${D}&status=claimed`)]);
+  const tipNow = (await producer.syncHead()).tip_height ?? -1;
+  const listed = byWallet.locks.find((entry) => entry.id === sold.id);
+  check("the producer serves the pending claim and its preimage at once", [byId, listed].every((entry) => entry?.status === "claimed" && entry.preimage === s1 && (entry.pending || tipNow >= (entry.settled_height ?? Infinity))), { byId, listed, tipNow });
+  const twice = await refusal(() => claim(sold.id, s1));
+  check("a lock settles once", /already claimed/.test(twice), twice);
+  await sealed();
+  const done = await verified(sold.id, "claimed");
+  check("the follower verified the claim and serves the preimage as 64 lowercase hex", done?.preimage === s1, done);
+  const d = await view(producer, D);
+  const times = (open?.unlocks ?? []).map((unlock) => unlock.unlock_ms);
+  const dUnlocks = (await producer.get<{ unlocks?: Unlock[] }>(`/accounts/${D}`)).unlocks ?? [];
+  check("the recipient receives the coins with the sender's unlock times", (d.ants_balance ?? 0) - (dBefore.ants_balance ?? 0) === ANET / 2 && times.every((time) => dUnlocks.some((unlock) => unlock.unlock_ms === time)), { dBefore, d, times, dUnlocks });
+
+  // C locks unlocked coins for a fresh wallet with a deadline seconds away; once it passes, the producer
+  // refuses even the right secret, and C refunds after the expiry height.
+  const s2 = newSecret();
+  const unclaimed = await lock(KEY_C, F, ANET / 100, s2, 13, 4_000);
+  await sealed();
+  check("unlocked coins can be locked for any wallet", (await verified(unclaimed.id, "open")) !== undefined, unclaimed);
+  const cLocked = await view(producer, C);
+  const deadline = Date.parse((await producer.get<{ deadline: string }>(`/htlc/${unclaimed.id}`)).deadline);
+  if (Date.now() < deadline + 500) await sleep(deadline + 500 - Date.now());
+  const pastDeadline = await refusal(() => claim(unclaimed.id, s2));
+  check("from its deadline the producer refuses a claim, even with the secret", (await nextHeight()) < unclaimed.expiry_height && /deadline .* has passed; it can only be refunded at its expiry height/.test(pastDeadline), pastDeadline);
+  for (let i = 0; i < 40 && (await nextHeight()) < unclaimed.expiry_height; i += 1) {
+    await tick();
+    await sleep(2_500);
+  }
+  await sealed();
+  const late = await refusal(() => claim(unclaimed.id, s2));
+  check("from its expiry height a lock can no longer be claimed", /expired at block/.test(late), late);
+  const refunded = await refund(unclaimed.id);
+  check("anyone refunds it to its sender from the expiry height", refunded.status === "refunded" && refunded.sender === C, refunded);
+  await sealed();
+  check("the follower verified the refund", (await verified(unclaimed.id, "refunded")) !== undefined);
+  const c = await view(producer, C);
+  check("the sender got its coins back", (c.ants_balance ?? 0) - (cLocked.ants_balance ?? 0) === ANET / 100, { cLocked, c });
+
+  const pages = await Promise.all([producer, follower].map((client) => client.get("/accounts/eligible?limit=500")));
+  const lists = await Promise.all([producer, follower].map((client) => client.get(`/htlc?wallet=${B}`)));
+  const sellers = (pages[0] as { accounts: { address: string }[] }).accounts.map((account) => account.address);
+  check("both nodes serve the same eligible sellers and locks", JSON.stringify(pages[0]) === JSON.stringify(pages[1]) && JSON.stringify(lists[0]) === JSON.stringify(lists[1]) && [A, B, C, D].every((w) => sellers.includes(w)) && !sellers.includes(F), { pages, lists });
 }
 
 if (phase === "compare") {

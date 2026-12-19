@@ -5,13 +5,14 @@
 //! producer's order and with its arithmetic: first the block's events in
 //! order (activation credits and clawbacks, network fees, exports, `.ant` and
 //! Creator NFT payments, ANRC-20 operations, DEX operations with the pools'
-//! own math, wraps and unwraps), then its transfers in block order, then the
-//! split of its fees over `miners` and the fee reserve. The block must leave
-//! exactly what the replay leaves: the ANTS, activated ANTS and total
-//! activated ANTS of every account it lists or its records touch, every DEX
-//! pool, the WANET supply and the balances of WANET and of every pooled
-//! token. While the network fee applies, each fee record pays for exactly
-//! one operation of its route by its payer. Wallet migrations are retired.
+//! own math, wraps and unwraps, HTLC locks, claims and refunds), then its
+//! transfers in block order, then the split of its fees over `miners` and the
+//! fee reserve. The block must leave exactly what the replay leaves: the
+//! ANTS, activated ANTS and total activated ANTS of every account it lists or
+//! its records touch, every DEX pool, the WANET supply and the balances of
+//! WANET and of every pooled token. While the network fee applies, each fee
+//! record pays for exactly one operation of its route by its payer. Wallet
+//! migrations are retired.
 //! Every DEX, wrap, unwrap and export record seals the wallet's signed
 //! request, which must be valid for this chain and the record's route,
 //! signed by its wallet and for exactly what the record does; the ledger
@@ -33,7 +34,7 @@ use crate::{
     dex::{self, DexPool},
     domain::{self, Payment},
     events::ChainEvent,
-    fee,
+    fee, htlc,
     ledger::{payload_str, payload_u64},
     state::{dex_pool_escrow_account, AccountState, SYSTEM_FEE_RESERVE_ADDRESS, WANET_SYMBOL},
     token::Anrc20Token,
@@ -688,6 +689,11 @@ impl<'a> Replay<'a> {
                 attr("legacy")?,
                 attr("secp")?
             ),
+            // AIP-5: `htlc::Registry::apply_sealed` checks the record; a lock
+            // pays into the escrow, a claim or refund out of it.
+            htlc::LOCK_EVENT | htlc::CLAIM_EVENT | htlc::REFUND_EVENT => {
+                self.pay(&htlc::sealed_payment(event)?, "an HTLC")?;
+            }
             _ => {}
         }
         Ok(())

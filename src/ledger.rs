@@ -27,7 +27,12 @@
 //!   uses only unlocked coins (`vesting`);
 //! * from the AIP-4 height, every balance change is the effect of one of the
 //!   block's own records, and every DEX, wrap, unwrap and export record
-//!   carries a valid, non-replayed signature of its wallet (`attribution`).
+//!   carries a valid, non-replayed signature of its wallet (`attribution`);
+//! * from the AIP-5 height, every HTLC lock carries a valid, non-replayed
+//!   signature of a sender with 1,000 sessions, every claim reveals its
+//!   lock's preimage before the expiry height and every refund comes at or
+//!   after it, each lock settles once, and the HTLC escrow always equals the
+//!   open locks (`htlc`).
 //!
 //! Native ANET is the conserved quantity "account balances + DEX pool ANET
 //! reserves + WANET supply": wrapping moves ANET into WANET 1:1.
@@ -46,6 +51,7 @@ use crate::{
     dex::DexPool,
     domain::{self, DomainRegistry},
     events::ChainEvent,
+    htlc,
     nft_identity::{self, IdentityRegistry},
     state::{self, AccountState, SYSTEM_FEE_RESERVE_ADDRESS, WANET_SYMBOL},
     token::Anrc20Token,
@@ -106,6 +112,8 @@ pub struct LedgerReport {
     pub aip3_height: Option<u64>,
     /// `null` while AIP-4 has no activation height on this chain.
     pub aip4_height: Option<u64>,
+    /// AIP-5 (`htlc`); null while no height is set.
+    pub aip5_height: Option<u64>,
 }
 
 pub struct LedgerVerifier {
@@ -118,6 +126,7 @@ pub struct LedgerVerifier {
     domains: DomainRegistry,
     identities: IdentityRegistry,
     creator_nfts: CreatorNftRegistry,
+    htlcs: htlc::Registry,
     /// Wallets with a sealed Layer 1 settlement in an earlier block.
     settled: HashSet<String>,
     /// Last transfer nonce sealed for each sender.
@@ -153,6 +162,7 @@ impl LedgerVerifier {
             domains: DomainRegistry::default(),
             identities: IdentityRegistry::default(),
             creator_nfts: CreatorNftRegistry::default(),
+            htlcs: htlc::Registry::default(),
             settled: HashSet::new(),
             transfer_nonces: HashMap::new(),
             report: LedgerReport {
@@ -163,6 +173,7 @@ impl LedgerVerifier {
                 aip2_height: vesting.activation_height(),
                 aip3_height: validators.activation_height(),
                 aip4_height: aip4.activation_height(),
+                aip5_height: htlc::activation_height(chain_id),
                 ..LedgerReport::default()
             },
             vesting,
@@ -192,6 +203,7 @@ impl LedgerVerifier {
             domains: self.domains.clone(),
             identities: self.identities.clone(),
             creator_nfts: self.creator_nfts.clone(),
+            htlcs: self.htlcs.clone(),
             settled: self.settled.clone(),
             transfer_nonces: self.transfer_nonces.clone(),
             vesting: self.vesting.clone(),
@@ -223,8 +235,24 @@ impl LedgerVerifier {
         &self.creator_nfts
     }
 
+    pub fn htlcs(&self) -> &htlc::Registry {
+        &self.htlcs
+    }
+
+    /// AIP-2, once active: the installments the HTLC lock `id` holds still
+    /// locked at `now_ms` (`vesting::Ledger::escrow_unlocks`).
+    pub fn htlc_unlocks(&self, id: &str, now_ms: i64) -> Option<Vec<vesting::Unlock>> {
+        self.vesting
+            .is_active()
+            .then(|| self.vesting.escrow_unlocks(id, now_ms))
+    }
+
     pub fn account(&self, address: &str) -> Option<&AccountState> {
         self.accounts.get(address)
+    }
+
+    pub fn accounts(&self) -> &HashMap<String, AccountState> {
+        &self.accounts
     }
 
     /// AIP-2, once active: the wallet's installments still locked at
@@ -282,6 +310,7 @@ impl LedgerVerifier {
         // Before this block's NFT Identity records: a creator's identity must
         // be sealed in an earlier block, as the producer judges it.
         self.check_creator_nfts(position, block)?;
+        self.check_htlcs(position, block)?;
         for event in &block.events {
             if event.event_type == nft_identity::EVENT_TYPE {
                 self.identities
@@ -350,6 +379,16 @@ impl LedgerVerifier {
             bail!(
                 "block at position {position}: .ant escrow holds {escrow} ANTS but open auctions hold {} ANTS of bids",
                 self.domains.escrow_total()
+            );
+        }
+        let htlc_escrow = self
+            .accounts
+            .get(htlc::ESCROW_ADDRESS)
+            .map_or(0, |account| account.ants_balance);
+        if u128::from(htlc_escrow) != self.htlcs.escrow_total() {
+            bail!(
+                "block at position {position}: the HTLC escrow holds {htlc_escrow} ANTS but open locks hold {} ANTS",
+                self.htlcs.escrow_total()
             );
         }
         self.settled.extend(domain::settlement_evidence(block));
@@ -544,6 +583,39 @@ impl LedgerVerifier {
             }
             *last = op.nonce;
             self.report.creator_nft_ops_verified += 1;
+        }
+        Ok(())
+    }
+
+    /// HTLC records (`docs/aips/aip-5.md`): each lock must carry a valid,
+    /// non-replayed request signed by a sender with 1,000 sessions before
+    /// this block, and each claim or refund must settle an open lock sealed
+    /// in an earlier block, by its preimage before the expiry height or from
+    /// that height (`htlc::Registry::apply_sealed`).
+    fn check_htlcs(&mut self, position: u64, block: &Block) -> Result<()> {
+        for event in block.events.iter().filter(|event| htlc::is_record(event)) {
+            let accounts = &self.accounts;
+            let eligible = |wallet: &str| {
+                htlc::check_sender(
+                    wallet,
+                    accounts.get(wallet).map_or(0, |account| account.sessions),
+                )
+            };
+            let signed = self
+                .htlcs
+                .apply_sealed(event, &self.chain_id, block.block_height, &eligible)
+                .with_context(|| format!("block at position {position}: invalid HTLC record"))?;
+            let Some((wallet, nonce)) = signed else {
+                continue;
+            };
+            let last = self.action_nonces.entry((wallet, htlc::ROUTE)).or_insert(0);
+            if nonce <= *last {
+                bail!(
+                    "block at position {position}: {} authorization nonce {nonce} was already used",
+                    htlc::ROUTE
+                );
+            }
+            *last = nonce;
         }
         Ok(())
     }

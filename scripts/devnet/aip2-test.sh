@@ -15,6 +15,14 @@
 # copy of the chain with 1 ANTS moved between two accounts is rejected by an
 # AIP-4 follower and accepted by a follower without it (a soft fork).
 #
+# DEVNET_AIP5=1 runs the AIP-4 mode and activates AIP-5 (docs/aips/aip-5.md)
+# one block after the AIP-2 height (ANET_TEST_AIP5_HEIGHT): until then the HTLC
+# routes answer that AIP-5 is not active; then B locks coins still vesting for
+# D, who claims them with the secret, and C locks unlocked coins for a fresh
+# wallet and refunds them after the expiry height. The follower verifies every
+# record and serves the same locks, and a follower without AIP-5 rejects the
+# first HTLC record (AIP-5 is not a soft fork).
+#
 # Requirements: cargo, node >= 22.18, python3, psql, and PostgreSQL server
 # binaries (initdb, pg_ctl, postgres) on PATH or in $PG_BIN.
 # Usage: scripts/devnet/aip2-test.sh (DEVNET_KEEP=1 keeps the logs in target/devnet-aip2)
@@ -36,6 +44,7 @@ C=ANETC97F3D380594DB96CB67FF4202BC4E49CA98 # 1,200 sessions, mined
 D=ANET3E024279A61F19CC36935094EAA0CAC04CB8 # 1,000 sessions, no mined coins
 FAILED=0
 PIDS=""
+[ "${DEVNET_AIP5:-0}" = 1 ] && DEVNET_AIP4=1
 
 pass() { echo "PASS $*"; }
 fail() { echo "FAIL $*"; FAILED=$((FAILED + 1)); }
@@ -118,9 +127,21 @@ converged && pass "the follower verified the activation of A and C under the old
 tip="$(curl -sf "$PRODUCER/sync/head" | json "d['tip_height']")"
 export ANET_TEST_AIP2_HEIGHT=$((tip + 2))
 [ "${DEVNET_AIP4:-0}" = 1 ] && export ANET_TEST_AIP4_HEIGHT=$ANET_TEST_AIP2_HEIGHT
+[ "${DEVNET_AIP5:-0}" = 1 ] && export ANET_TEST_AIP5_HEIGHT=$((ANET_TEST_AIP2_HEIGHT + 1))
 kill "$PID_producer" "$PID_f1"; sleep 2
 start_producer || { echo "producer did not restart"; exit 2; }
 start_follower
+if [ "${DEVNET_AIP5:-0}" = 1 ]; then
+  zeros="$(printf '%064d' 0)" hashlock="$(printf 'ab%.0s' $(seq 1 32))"
+  auth="{\"wallet\":\"$A\",\"nonce\":1,\"timestamp\":\"2026-12-16T00:00:00Z\",\"chain_id\":\"$CHAIN\",\"payload\":{},\"signature\":\"00\",\"action_hash\":\"00\"}"
+  for route in "lock {\"wallet\":\"$A\",\"recipient\":\"$D\",\"amount_ants\":1,\"hashlock\":\"$hashlock\",\"expiry_height\":99,\"auth\":$auth}" \
+    "claim {\"id\":\"$zeros\",\"preimage\":\"$zeros\"}" "refund {\"id\":\"$zeros\"}"; do
+    answer="$(curl -s -X POST -H 'Content-Type: application/json' -d "${route#* }" "$PRODUCER/htlc/${route%% *}")"
+    echo "$answer" | grep -q "AIP-5 (hash time-locked transfers) is not active yet: it activates at block $ANET_TEST_AIP5_HEIGHT" \
+      && pass "before block $ANET_TEST_AIP5_HEIGHT POST /htlc/${route%% *} answers that AIP-5 is not active" \
+      || fail "POST /htlc/${route%% *} before AIP-5: $answer"
+  done
+fi
 ops "$PRODUCER" activate
 ops "$PRODUCER" pre
 converged && pass "the follower verified every AIP-2 block" || fail "follower did not converge under AIP-2"
@@ -174,6 +195,21 @@ if [ "${DEVNET_AIP4:-0}" = 1 ]; then
     && grep -q "$shift_tip" "$WORK/f5.log" \
     && pass "a follower without AIP-4 accepts it: AIP-4 only adds checks (soft fork)" \
     || fail "the follower without AIP-4 did not follow the shifted chain: $(tail -2 "$WORK/f5.log")"
+fi
+
+if [ "${DEVNET_AIP5:-0}" = 1 ]; then
+  ops "$PRODUCER" aip5
+  converged && pass "the follower verified every HTLC lock, claim and refund (AIP-5)" || fail "follower did not converge after the AIP-5 operations"
+  ops "$PRODUCER" compare "after the AIP-5 operations"
+  aip5="$(curl -sf "$F1/node/status" | json "d['ledger']['aip5_height']")"
+  [ "$aip5" = "$ANET_TEST_AIP5_HEIGHT" ] && pass "the follower reports aip5_height $aip5" || fail "follower aip5_height $aip5"
+  if (unset ANET_TEST_AIP5_HEIGHT; "$NODE" --follow-peer "$PRODUCER" --expect-chain-id "$CHAIN" --follower-store "$WORK/f6" --follow-once) >"$WORK/f6.log" 2>&1; then
+    fail "a follower without AIP-5 accepted the HTLC records"
+  elif grep -q "seals an HTLC record before AIP-5 activates" "$WORK/f6.log"; then
+    pass "a follower without AIP-5 rejects the first HTLC record: AIP-5 is not a soft fork"
+  else
+    fail "the follower without AIP-5 failed for another reason: $(tail -2 "$WORK/f6.log")"
+  fi
 fi
 
 # A rogue producer on a copy of the chain ignores AIP-2 and, with the old
