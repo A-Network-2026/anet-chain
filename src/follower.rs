@@ -742,6 +742,7 @@ fn rpc_router(shared: Shared) -> Router {
         .route("/sync/head", get(rpc_sync_head))
         .route("/blocks", get(rpc_blocks))
         .route("/node/status", get(rpc_status))
+        .route("/supply", get(rpc_supply))
         .route("/accounts/eligible", get(rpc_eligible_accounts))
         .route("/accounts/:address", get(rpc_account))
         .route("/tokens/anrc20", get(rpc_tokens))
@@ -891,6 +892,24 @@ async fn rpc_status(State(shared): State<Shared>) -> Json<NodeStatus> {
         target_block_count,
         version: crate::VERSION,
     })
+}
+
+async fn rpc_supply(State(shared): State<Shared>) -> Response {
+    let follower = shared.read().await;
+    let Some(ledger) = follower.ledger.as_ref() else {
+        return (
+            StatusCode::SERVICE_UNAVAILABLE,
+            "the ledger is not verified yet",
+        )
+            .into_response();
+    };
+    let head = head_of(&follower);
+    Json(crate::ledger::supply_json(
+        &head.chain_id,
+        head.tip_height,
+        &ledger.report(),
+    ))
+    .into_response()
 }
 
 async fn rpc_account(State(shared): State<Shared>, UrlPath(address): UrlPath<String>) -> Response {

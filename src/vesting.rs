@@ -326,6 +326,18 @@ impl Ledger {
             .map_or(0, |installments| locked(installments, now_ms))
     }
 
+    /// Every ANTS still locked at the end of the last finished block, in
+    /// wallets and in HTLC escrow.
+    pub fn total_locked(&self) -> u64 {
+        let now = self.last_time.unwrap_or(i64::MIN);
+        self.installments
+            .values()
+            .chain(self.escrowed.values())
+            .fold(0, |sum, installments| {
+                sum.saturating_add(locked(installments, now))
+            })
+    }
+
     /// The installments of `address` still locked at `now_ms`, earliest
     /// first, holding at most `balance` ANTS: a network fee already debited
     /// from locked coins takes the earliest ones when its block is sealed.

@@ -253,7 +253,7 @@ if (phase === "aip5") {
   check("B signs with KEY_B; locking 0.5 ANET needs its coins still vesting", addressFromPrivateKey(KEY_B) === B && (b.unlocked_ants ?? 0) < ANET / 2 && (b.locked_ants ?? 0) > ANET / 2, b);
 
   const fresh = await refusal(() => lock(state.keyF, D, ANET / 100, newSecret(), 20));
-  check("a wallet without 1,000 sessions cannot lock ANET", /1000 sealed sessions/.test(fresh), fresh);
+  check("a wallet without sessions is not refused for its sessions (v6.0)", !/sealed sessions/.test(fresh), fresh);
   const s1 = newSecret();
   const toFresh = await refusal(() => lock(KEY_B, F, ANET / 2, s1, 20));
   check("coins still vesting cannot be locked for a wallet without 1,000 sessions", VESTING.test(toFresh), toFresh);

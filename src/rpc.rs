@@ -2328,6 +2328,7 @@ async fn get_account_unlock_status(
         bridge_funded,
         view.ants_balance,
         vesting,
+        state.unlocked_anet_trades_freely(),
     );
     Ok(Json(status).into_response())
 }

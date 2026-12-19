@@ -413,6 +413,7 @@ pub struct AssetUnlockStatus {
 }
 
 /// A wallet's AIP-2 balances, once AIP-2 is active.
+#[derive(Clone)]
 pub struct VestingBalances {
     pub locked_ants: u64,
     pub spendable_ants: u64,
@@ -425,18 +426,20 @@ pub struct VestingBalances {
 /// consistent by construction. Under AIP-2 (`vesting`) any wallet may send:
 /// unlocked ANET to any address, locked ANET to a wallet with
 /// `MIN_SESSIONS_FOR_ANET` sessions.
+/// `dex_open` is `NodeState::unlocked_anet_trades_freely` (White Paper v6.0).
 pub fn compute_asset_unlock_status(
     sessions: u64,
     bridge_funded: bool,
     ants_balance: u64,
     vesting: Option<VestingBalances>,
+    dex_open: bool,
 ) -> AssetUnlockStatus {
     let p2p_required = MIN_SESSIONS_FOR_ANET;
     let swap_required = swap_min_sessions();
     // Mirrors `NodeState::ensure_eligible_account` exactly: bridge-funded
     // wallets paid real value and are exempt from the mined-ANTS session gate.
     let p2p_enabled = vesting.is_some() || bridge_funded || sessions >= p2p_required;
-    let swap_enabled = bridge_funded || sessions >= swap_required;
+    let swap_enabled = dex_open || bridge_funded || sessions >= swap_required;
     let bridge_enabled = swap_enabled && bridge_unlock_announced();
 
     let tier = if bridge_enabled {
@@ -655,7 +658,7 @@ mod asset_unlock_status_tests {
 
     #[test]
     fn below_threshold_is_locked_with_no_actions() {
-        let status = compute_asset_unlock_status(999, false, 0, None);
+        let status = compute_asset_unlock_status(999, false, 0, None, false);
         assert_eq!(status.tier, AssetLockTier::Locked);
         assert!(!status.p2p_enabled);
         assert!(!status.swap_enabled);
@@ -674,7 +677,7 @@ mod asset_unlock_status_tests {
     fn min_sessions_unlocks_p2p_and_swap_by_default() {
         // Default swap threshold == MIN_SESSIONS_FOR_ANET, matching today's
         // single `ensure_eligible_account` gate exactly (no behavior change).
-        let status = compute_asset_unlock_status(MIN_SESSIONS_FOR_ANET, false, 0, None);
+        let status = compute_asset_unlock_status(MIN_SESSIONS_FOR_ANET, false, 0, None, false);
         assert_eq!(status.tier, AssetLockTier::SwapEnabled);
         assert!(status.p2p_enabled);
         assert!(status.swap_enabled);
@@ -689,7 +692,7 @@ mod asset_unlock_status_tests {
 
     #[test]
     fn bridge_funded_wallet_is_exempt_from_session_gate() {
-        let status = compute_asset_unlock_status(0, true, 500_000, None);
+        let status = compute_asset_unlock_status(0, true, 500_000, None, false);
         assert!(status.bridge_funded);
         assert!(status.p2p_enabled);
         assert!(status.swap_enabled);
@@ -699,7 +702,7 @@ mod asset_unlock_status_tests {
     #[test]
     fn under_aip2_every_wallet_may_send_and_sees_its_vesting_balances() {
         let inactive =
-            serde_json::to_value(compute_asset_unlock_status(0, false, 9, None)).unwrap();
+            serde_json::to_value(compute_asset_unlock_status(0, false, 9, None, false)).unwrap();
         for key in ["locked_ants", "unlocked_ants", "spendable_ants", "unlocks"] {
             assert!(
                 inactive.get(key).is_none(),
@@ -715,7 +718,13 @@ mod asset_unlock_status_tests {
             spendable_ants: 2,
             unlocks: unlocks.clone(),
         };
-        let status = compute_asset_unlock_status(0, false, 9, Some(vesting));
+        let open = compute_asset_unlock_status(0, false, 9, Some(vesting.clone()), true);
+        assert!(
+            open.p2p_enabled && open.swap_enabled,
+            "v6.0: any wallet trades unlocked ANET"
+        );
+        assert!(!open.reason.contains("more session(s)"), "{}", open.reason);
+        let status = compute_asset_unlock_status(0, false, 9, Some(vesting), false);
         assert_eq!(status.tier, AssetLockTier::P2pEnabled);
         assert!(status.p2p_enabled && !status.swap_enabled);
         assert_eq!(

@@ -3308,8 +3308,7 @@ impl NodeState {
     /// AIP-5: lock the signer's ANET in the escrow for the recipient of the
     /// signed request `auth` (`htlc::check_request`) until the lock is
     /// claimed or refunded. `wallet` is the signer the RPC layer already
-    /// verified. The sender needs 1,000 sealed sessions, judged on sealed
-    /// state as followers judge it, and coins still vesting may be locked only
+    /// verified. Any wallet may lock (White Paper v6.0); coins still vesting may be locked only
     /// to a wallet with 1,000 sessions (AIP-2). Nothing can fail once state
     /// changes, so the network fee and the sealed lock always go together.
     pub fn htlc_lock(
@@ -3320,12 +3319,6 @@ impl NodeState {
         let height = self.next_block_height();
         htlc::check_active(&self.chain_id, height)?;
         let lock = htlc::check_request(auth, wallet, height)?;
-        htlc::check_sender(
-            wallet,
-            self.persisted_accounts
-                .get(wallet)
-                .map_or(0, |account| account.sessions),
-        )?;
         if lock
             .deadline
             .as_deref()
@@ -3492,6 +3485,14 @@ impl NodeState {
         )
     }
 
+    /// White Paper v6.0: from the AIP-5 height the native DEX takes the
+    /// unlocked ANET of any wallet, whatever its sessions. Coins still
+    /// vesting stay out of it (`ensure_spendable`, and every follower's
+    /// vesting ledger), so mining rewards keep the 1,000-session rule.
+    pub fn unlocked_anet_trades_freely(&self) -> bool {
+        htlc::is_active(&self.chain_id, self.next_block_height())
+    }
+
     fn ensure_eligible_account(&self, address: &str) -> Result<&AccountState> {
         let bridge_funded = self.bridge_funded_accounts.contains(address);
         let account = self
@@ -3499,6 +3500,7 @@ impl NodeState {
             .get(address)
             .ok_or_else(|| anyhow!("account not found"))?;
         if !Self::allow_ineligible_wallet_test_mode()
+            && !self.unlocked_anet_trades_freely()
             && !bridge_funded
             && account.sessions < crate::activation::MIN_SESSIONS_FOR_ANET
         {
@@ -4737,7 +4739,7 @@ fn rebuild_htlcs_from_blocks(blocks: &[Block], chain_id: &str) -> Result<htlc::R
         let height = block.block_height;
         for event in block.events.iter().filter(|event| htlc::is_record(event)) {
             registry
-                .apply_sealed(event, chain_id, height, &|_| Ok(()))
+                .apply_sealed(event, chain_id, height)
                 .with_context(|| format!("block {height} has an invalid HTLC record"))?;
         }
     }
@@ -7458,5 +7460,254 @@ mod tests {
         let err = super::rebuild_creator_nfts_from_blocks(&same_block, TEST_CHAIN, &identities)
             .unwrap_err();
         assert!(format!("{err:#}").contains("not sealed yet"), "{err:#}");
+    }
+
+    /// White Paper v6.0 (owner directive §6): the economic scenarios A to F,
+    /// on the producer's block building and a follower that re-verifies
+    /// every block with AIP-2 (vesting), AIP-4 (attribution) and AIP-5.
+    mod v6_scenarios {
+        use super::*;
+        use crate::activation::{ANTS_PER_ANET as ANET, LAUNCH_REWARD_ANTS, VESTING_CLIFF_MS};
+        use crate::state::{
+            apply_block, compute_validators_from_accounts, empty_account_state,
+            one_way_bridge_in_active, post_states,
+        };
+        use anyhow::Result;
+
+        const CHAIN: &str = vesting::TEST_CHAIN;
+        const KEY_D: &str = "5a5edf983ac636a65a842ce7c78d9aa706d3b113bce036f7a4f6f7d6f7f6f7c3";
+        /// Rewards of 25,000 sessions: the first quarter is 101 ANET.
+        const MINED: u64 = 404 * ANET;
+        /// Harness blocks (10 s) past the six-month cliff; unlock times
+        /// round up to 00:00 UTC, so two days more.
+        const CLIFF_BLOCKS: u64 = (VESTING_CLIFF_MS as u64 / 1_000 + 2 * 86_400) / 10;
+
+        fn producer() -> Producer {
+            let mut producer = Producer::new(CHAIN);
+            producer.follower = LedgerVerifier::new(CHAIN).with_aip4_height(Some(0));
+            producer.height = vesting::TEST_HEIGHT;
+            producer
+        }
+
+        fn pay(key: &str, to: &str, ants: u64, nonce: u64) -> Transaction {
+            sign_transfer_for_test(key, to, ants, FEE, nonce, CHAIN)
+        }
+
+        /// What a follower says of the block a producer would seal from its
+        /// queue and records as they are, skipping its own checks.
+        fn verdict(producer: &Producer) -> Result<()> {
+            let at = producer.at();
+            let mut block = Block::new(
+                producer.height,
+                at,
+                at + chrono::Duration::seconds(2),
+                "linked-by-caller".to_owned(),
+                producer.mempool.clone(),
+                producer.activated,
+                Vec::new(),
+                None,
+                producer.events.clone(),
+                HashMap::new(),
+                HashMap::new(),
+                producer.tokens.clone(),
+                Vec::new(),
+                Vec::new(),
+                String::new(),
+                String::new(),
+            )?;
+            let mut next = producer.accounts.clone();
+            apply_block(&mut next, &block)?;
+            block.account_state_changes = post_states(&producer.sealed, &next, &block);
+            producer
+                .follower
+                .clone_for_test()
+                .apply(producer.position, &block)
+                .map(|_| ())
+        }
+
+        fn refused(producer: &Producer, expected: &str) {
+            let error = format!("{:#}", verdict(producer).expect_err(expected));
+            assert!(error.contains(expected), "{expected}: {error}");
+        }
+
+        fn locked(producer: &Producer, address: &str) -> u64 {
+            producer
+                .follower
+                .unlocks(address, 0, u64::MAX)
+                .map_or(0, |unlocks| vesting::sum(&unlocks))
+        }
+
+        /// A miner whose first quarter (101 ANET) has unlocked.
+        fn unlocked_miner() -> (Producer, String) {
+            let miner = wallet(KEY_A);
+            let mut producer = producer();
+            producer.activate(&miner, 25_000, MINED);
+            producer.seal(&[]);
+            producer.height += CLIFF_BLOCKS;
+            (producer, miner)
+        }
+
+        #[test]
+        fn a_an_outside_investor_receives_holds_and_sends_circulating_anet() {
+            let (mut producer, _) = unlocked_miner();
+            // X: an ANET Core wallet, no mining account, no sessions.
+            let (x, y) = (wallet(KEY_B), wallet(KEY_C));
+            producer.mempool = vec![pay(KEY_A, &x, 100 * ANET, 1)];
+            producer.seal(&[]);
+            producer.mempool = vec![pay(KEY_B, &y, 40 * ANET, 1)];
+            producer.seal(&[]);
+            let investor = &producer.accounts[&x];
+            assert_eq!((investor.sessions, investor.total_activated_ants), (0, 0));
+            assert_eq!(
+                investor.ants_balance,
+                60 * ANET - FEE,
+                "the network fee applies"
+            );
+            assert_eq!(producer.accounts[&y].ants_balance, 40 * ANET);
+            let total: u64 = producer.accounts.values().map(|a| a.ants_balance).sum();
+            assert_eq!(total, MINED, "transfers and fees mint nothing");
+            let validators = compute_validators_from_accounts(&producer.accounts);
+            assert!(!validators.contains(&x) && !validators.contains(&y));
+        }
+
+        #[test]
+        fn b_a_miner_with_500_sessions_cannot_activate_its_rewards() {
+            // Its rewards stay in the Web2 ledger: a block that activates
+            // them is refused, whichever wallet or software holds the key.
+            // Vesting depends only on sealed activation times, so importing
+            // the wallet into ANET Core changes nothing.
+            let h = wallet(KEY_D);
+            let mut early = producer();
+            early.activate(&h, 500, 500 * LAUNCH_REWARD_ANTS);
+            refused(&early, "credits activation to a wallet below 1000 sessions");
+
+            // Circulating ANET it receives is spendable; it stays at 500.
+            let (mut producer, miner) = unlocked_miner();
+            producer
+                .accounts
+                .entry(h.clone())
+                .or_insert_with(|| empty_account_state(h.clone()))
+                .sessions = 500;
+            producer.mempool = vec![pay(KEY_A, &h, 10 * ANET, 1)];
+            producer.seal(&[]);
+            producer.mempool = vec![pay(KEY_D, &miner, 5 * ANET, 1)];
+            producer.seal(&[]);
+            let account = &producer.accounts[&h];
+            assert_eq!(account.sessions, 500);
+            assert_eq!(account.total_activated_ants, 0);
+            assert_eq!(account.ants_balance, 5 * ANET - FEE);
+        }
+
+        #[test]
+        fn c_a_miner_at_1000_sessions_vests_once() {
+            let (m, x, e) = (wallet(KEY_A), wallet(KEY_B), wallet(KEY_C));
+            let mut producer = producer();
+            producer.activate(&m, 1_000, CREDIT);
+            producer.activate(&e, 1_000, CREDIT);
+            producer.seal(&[]);
+            assert_eq!(locked(&producer, &m), CREDIT);
+
+            // Before the cliff its coins go only to a wallet with 1,000 sessions.
+            producer.mempool = vec![pay(KEY_A, &x, ANET, 1)];
+            refused(&producer, &format!("locked ANTS to {x}"));
+            producer.mempool = vec![pay(KEY_A, &e, ANET, 1)];
+            producer.seal(&[]);
+
+            // Its 1,000 sessions are fully credited: no second activation.
+            producer.activate(&m, 1_000, LAUNCH_REWARD_ANTS);
+            refused(
+                &producer,
+                "credits more than the maximum per-session reward",
+            );
+            producer.events.clear();
+            producer.activated = 0;
+            producer.accounts = producer.sealed.clone();
+
+            // After the cliff its first quarter goes anywhere, nothing more.
+            producer.height += CLIFF_BLOCKS;
+            producer.mempool = vec![pay(KEY_A, &x, 10 * ANET, 2)];
+            producer.seal(&[]);
+            producer.mempool = vec![pay(KEY_A, &x, 10 * ANET, 3)];
+            refused(&producer, &format!("locked ANTS to {x}"));
+            assert_eq!(producer.accounts[&x].ants_balance, 10 * ANET);
+        }
+
+        #[test]
+        fn d_coins_at_an_existing_wallet_stay_with_its_keys() {
+            // Retiring the Migration Wallet feature moves nothing: a wallet
+            // that received settled coins spends them with its own key.
+            let (mut producer, _) = unlocked_miner();
+            let (w, y) = (wallet(KEY_D), wallet(KEY_C));
+            producer.mempool = vec![pay(KEY_A, &w, 50 * ANET, 1)];
+            producer.seal(&[]);
+            producer.mempool = vec![pay(KEY_D, &y, 20 * ANET, 1)];
+            producer.seal(&[]);
+            assert_eq!(producer.accounts[&w].ants_balance, 30 * ANET - FEE);
+
+            // No other key spends them.
+            let mut forged = pay(KEY_D, &y, ANET, 2);
+            forged.signature = pay(KEY_B, &y, ANET, 2).signature;
+            producer.mempool = vec![forged];
+            refused(
+                &producer,
+                "signature recovery does not match transaction sender",
+            );
+        }
+
+        #[test]
+        fn e_purchased_wanet_never_becomes_native_anet() {
+            assert!(
+                one_way_bridge_in_active(),
+                "the one-way bridge has no switch"
+            );
+            let x = wallet(KEY_B);
+            let mut producer = producer();
+            producer
+                .accounts
+                .entry(BRIDGE_TREASURY_ADDRESS.to_owned())
+                .or_insert_with(|| empty_account_state(BRIDGE_TREASURY_ADDRESS.to_owned()))
+                .ants_balance = 100 * ANET + crate::transaction::MIN_FEE_ANTS;
+            producer.mempool = vec![Transaction {
+                tx_type: "bridge_credit".to_owned(),
+                from: BRIDGE_TREASURY_ADDRESS.to_owned(),
+                to: x.clone(),
+                amount_ants: 100 * ANET,
+                fee_ants: crate::transaction::MIN_FEE_ANTS,
+                nonce: 0,
+                memo: format!("{BRIDGE_CREDIT_MEMO_PREFIX}0xabc"),
+                timestamp: Utc::now(),
+                chain_id: CHAIN.to_owned(),
+                payload: serde_json::json!({}),
+                signature: String::new(),
+                tx_hash: String::new(),
+            }];
+            refused(&producer, "one-way bridge");
+        }
+
+        #[test]
+        fn f_a_mixed_balance_spends_only_its_circulating_part() {
+            let (mut producer, _) = unlocked_miner();
+            let (n, x) = (wallet(KEY_C), wallet(KEY_B));
+            // N's own rewards activate now, locked for six months; it also
+            // receives 100 circulating ANET.
+            producer.activate(&n, 1_000, CREDIT);
+            producer.mempool = vec![pay(KEY_A, &n, 100 * ANET, 1)];
+            producer.seal(&[]);
+            assert_eq!(locked(&producer, &n), CREDIT);
+
+            // 100 ANET plus the fee is more than its circulating part.
+            producer.mempool = vec![pay(KEY_C, &x, 100 * ANET, 1)];
+            refused(&producer, &format!("moves {FEE} locked ANTS to {x}"));
+            // The fee comes out of the circulating part first.
+            producer.mempool = vec![pay(KEY_C, &x, 100 * ANET - FEE, 1)];
+            producer.seal(&[]);
+            assert_eq!(producer.accounts[&n].ants_balance, CREDIT);
+            assert_eq!(
+                locked(&producer, &n),
+                CREDIT,
+                "its mining rewards stay locked"
+            );
+            assert_eq!(producer.accounts[&x].ants_balance, 100 * ANET - FEE);
+        }
     }
 }

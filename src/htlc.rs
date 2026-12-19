@@ -1,8 +1,8 @@
 //! AIP-5 (`docs/aips/aip-5.md`): hash time-locked transfers for P2P atomic
 //! swaps.
 //!
-//! From the activation height a wallet with 1,000 sealed sessions may lock
-//! native ANET to a recipient under a SHA-256 hashlock until a block height
+//! From the activation height any wallet may lock native ANET to a recipient
+//! under a SHA-256 hashlock until a block height
 //! (`htlc_lock`, a signed request that pays the network fee). Before that
 //! height anyone may claim the lock for its recipient with the 32-byte
 //! preimage; from it anyone may refund it to its sender. The coins wait in one
@@ -194,16 +194,6 @@ pub fn deadline_time(deadline: &str) -> Option<DateTime<Utc>> {
 /// A signed field left out when it is null.
 fn optional<'p>(payload: &'p Value, key: &str) -> Option<&'p Value> {
     payload.get(key).filter(|value| !value.is_null())
-}
-
-/// Only a wallet with 1,000 sealed sessions may lock ANET.
-pub fn check_sender(wallet: &str, sessions: u64) -> Result<()> {
-    if !is_session_eligible(sessions) {
-        bail!(
-            "{wallet} needs at least {MIN_SESSIONS_FOR_ANET} sealed sessions to lock ANET (AIP-5); it has {sessions}"
-        );
-    }
-    Ok(())
 }
 
 /// Producer policy, not a consensus rule (followers never read a clock): a
@@ -479,15 +469,15 @@ impl Registry {
     }
 
     /// Re-checks a sealed HTLC record of the block at `height` and applies
-    /// it. A lock must carry its sender's valid signed request, and its
-    /// sender must be `eligible` before the block; returns the signer and
+    /// it. A lock must carry its sender's valid signed request; any wallet
+    /// may lock (White Paper v6.0), and the vesting ledger keeps coins still
+    /// vesting for recipients with 1,000 sessions. Returns the signer and
     /// nonce, which must be above the last one sealed for the route.
     pub fn apply_sealed(
         &mut self,
         event: &ChainEvent,
         chain_id: &str,
         height: u64,
-        eligible: &dyn Fn(&str) -> Result<()>,
     ) -> Result<Option<(String, u64)>> {
         let attr = |key: &str| event.attributes.get(key).map_or("", String::as_str);
         match event.event_type.as_str() {
@@ -496,7 +486,6 @@ impl Registry {
                     .context("the signed request of an HTLC lock is not valid JSON")?;
                 let signer = verify_signed_action_authorization(ROUTE, &auth, chain_id)?;
                 let lock = check_request(&auth, &signer, height)?;
-                eligible(&signer)?;
                 if lock_event(&lock, &auth)?.attributes != event.attributes {
                     bail!(
                         "the HTLC lock {} does not match the request {signer} signed",
@@ -557,8 +546,8 @@ pub fn list_json(wallet: Option<&str>, status: Option<&str>, locks: Vec<LockView
     json!({ "wallet": wallet, "status": status, "locks": locks })
 }
 
-/// `GET /accounts/eligible`: the wallets that may lock ANET (1,000 sealed
-/// sessions), by sessions descending then address, each with its ANTS, its
+/// `GET /accounts/eligible`: the wallets with 1,000 sealed sessions (their
+/// mining rewards activate), by sessions descending then address, each with its ANTS, its
 /// unlocked ANTS (AIP-2, once active) and whether it is a bootstrap seat;
 /// paged by `offset` and `limit` (100 by default, at most 500).
 pub fn eligible_json(
@@ -940,8 +929,9 @@ mod tests {
         }
     }
 
-    /// Followers check every HTLC record: a lock is signed by a sender with
-    /// 1,000 sessions for exactly what it seals and pays the network fee; it
+    /// Followers check every HTLC record: a lock is signed by its sender,
+    /// whatever its sessions (White Paper v6.0), for exactly what it seals
+    /// and pays the network fee; it
     /// settles once, in a later block, by its preimage below the expiry
     /// height or by a refund from it; a nonce is never used twice; no record
     /// is valid below the activation height. AIP-4 attributes every balance
@@ -981,20 +971,21 @@ mod tests {
         altered.events[0]
             .attributes
             .insert("amount_ants".to_owned(), (2 * ANET + 1).to_string());
-        let mut ineligible = before.clone();
-        ineligible.lock(KEY_C, offer(&a, TEST_HEIGHT, ANET / 2));
+        let mut below = before.clone();
+        below.lock(KEY_C, offer(&a, TEST_HEIGHT, ANET / 2));
         let mut at_once = before.clone();
         let quick = at_once.lock(KEY_A, offer(&b, TEST_HEIGHT, ANET));
         at_once.settle(&quick, Some(&secret));
         for (block, expected) in [
             (unpaid, "seals htlc_lock without its network fee"),
             (altered, "does not match the request"),
-            (ineligible.seal(), "needs at least 1000 sealed sessions"),
             (at_once.seal(), "is not sealed yet"),
         ] {
             let error = rejected(&ledger, 1, &block);
             assert!(error.contains(expected), "{expected}: {error}");
         }
+        // A wallet below 1,000 sessions locks its ANET too.
+        ledger.clone_for_test().apply(1, &below.seal()).unwrap();
         ledger.apply(1, &locked).unwrap();
         assert_eq!(balance(&ledger, ESCROW_ADDRESS), 2 * ANET);
         assert_eq!(ledger.htlcs().get(&first.id), Some(&first));

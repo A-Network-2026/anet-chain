@@ -4,7 +4,7 @@
 |---|---|
 | Kind | Consensus: a new record kind that moves ANET. Not a soft fork: every node must upgrade before *H* (§3) |
 | Status | Purpose approved by the owner on 2026-12-16 (the website's P2P market); implemented and committed, not released |
-| Addresses | The P2P market: wallets with 1,000 sessions sell mined Layer 1 ANET to buyers who pay USDT, USDC or wANET on BNB Chain, settled as a cross-chain atomic swap |
+| Addresses | The P2P market: any wallet sells its Layer 1 ANET to buyers who pay USDT, USDC or wANET on BNB Chain, settled as a cross-chain atomic swap (White Paper v6.0, AIP-7); coins still vesting sell only to buyers with 1,000 sessions |
 | Activation | Mainnet (`anet-private-mainnet-1`): block 60,000, about 16 January 2027, 2,000 blocks after AIP-4 (§4) |
 | Changes to supply, issuance, fees or vesting | None. A lock pays today's 25,000 ANTS network fee; coins still vesting keep their unlock times (AIP-2) |
 | Implementation | `src/htlc.rs` (rules, records, activation); `src/vesting.rs` (AIP-2), `src/attribution.rs` (AIP-4), `src/ledger.rs` (followers), `src/state.rs` (producer), `src/rpc.rs` and `src/follower.rs` (routes); devnets: `ANET_TEST_AIP5_HEIGHT` |
@@ -69,8 +69,7 @@ reject:
 - **R1. Locks.** A lock whose `auth` is not a valid `htlc_lock` signature for this chain by
   `sender`, whose payload does not name the record's `wallet` (the sender), `recipient`,
   `amount_ants`, `hashlock` and `expiry_height`, or whose `id` is not its `action_hash`; a nonce not
-  above the last one sealed for (sender, `htlc_lock`); a sender with fewer than 1,000 sealed
-  sessions before the block (only such wallets may sell); a recipient that is not another valid
+  above the last one sealed for (sender, `htlc_lock`); a recipient that is not another valid
   wallet; an amount of 0; a hashlock that is not 64 lowercase hex characters or is all zero; an
   expiry height not 12 to 2,016 blocks above the lock's height; a deadline that is not an RFC 3339
   time; a counter that is not a JSON object of at most 512 bytes; a missing network fee (v4.9; AIP-4
@@ -180,7 +179,7 @@ response except the new routes and `aip5_height`.
 | A wallet reveals the secret after *D* | The producer refuses the claim but has seen the secret: wallets must check *D* themselves and never send the secret after it |
 | It delays or leaves out a lock or refund | Not prevented, as for every operation; the coins stay in escrow, then refund from *E* |
 | **Timeouts across the two chains** | The seller is safe while every claim Layer 1 accepts comes well before *T*: with an honest producer claims stop at *D*, so *T* ≥ *D* + 24 h leaves a keeper a day to claim on BNB Chain. *E* binds even a dishonest producer but is no fixed time (pauses of days), so it cannot replace *D*. The buyer needs the lock sealed and *D* and *E* far enough ahead (at least 12 blocks) before revealing the secret. The website should always sign a deadline |
-| Spam | Locks need 1,000 sessions and pay the fee; claims and refunds are free but each lock settles once, and the producer refuses invalid ones |
+| Spam | Every lock pays the 25,000 ANTS network fee; claims and refunds are free but each lock settles once, and the producer refuses invalid ones |
 
 ## 6. Test plan
 
@@ -192,9 +191,10 @@ response except the new routes and `aip5_height`.
   - `htlc::a_claim_is_refused_from_the_signed_deadline`: accepted 1 ms before *D*, refused at and
     after it, any time without a deadline.
   - `htlc::locks_settle_once_by_their_preimage_before_expiry_or_by_refund_from_it` (followers, with
-    AIP-4): a lock before *H*, without its fee, with an altered amount, from a sender with 999
-    sessions, or claimed in its own block is rejected; a wrong preimage, an early refund, a second
-    claim, a reused nonce and a late claim are rejected; the claim and the refund pass.
+    AIP-4): a lock before *H*, without its fee, with an altered amount, or claimed in its own
+    block is rejected; a lock from a sender with 999 sessions passes (White Paper v6.0); a wrong
+    preimage, an early refund, a second claim, a reused nonce and a late claim are rejected; the
+    claim and the refund pass.
   - `htlc::the_escrow_holds_exactly_the_open_locks`: 1 ANTS moved out of the escrow is rejected by
     R4 alone without AIP-4, and by AIP-4 with it.
   - `vesting::htlc_locks_keep_the_unlock_times_of_locked_coins_through_claim_and_refund`: coins
@@ -220,6 +220,6 @@ response except the new routes and `aip5_height`.
    seller's protection against a stall depends on it (§5)? The website always signs one.
 2. **Expiry window.** 12 to 2,016 blocks. With blocks only when there is work, 2,016 blocks can last
    weeks; is that the right ceiling for coins waiting in escrow?
-3. **Bootstrap seats** may sell like any wallet with 1,000 sessions; `/accounts/eligible` marks
+3. **Bootstrap seats** may sell like any wallet; `/accounts/eligible` marks
    them (`is_bootstrap`). Refuse them, as `.ant` names and Creator NFT purchases do?
 4. **Free claims and refunds.** No fee, so a keeper needs no ANET; each lock settles once. Keep?

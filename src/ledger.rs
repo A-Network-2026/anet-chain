@@ -114,6 +114,40 @@ pub struct LedgerReport {
     pub aip4_height: Option<u64>,
     /// AIP-5 (`htlc`); null while no height is set.
     pub aip5_height: Option<u64>,
+    /// Native ANET that sealed records destroyed (bridge exports, clawbacks).
+    pub burned_ants: u64,
+    /// Native ANET still vesting at the last block's time (AIP-2).
+    pub locked_ants: u64,
+    /// `epoch_end` of the last verified block.
+    pub tip_time: Option<String>,
+}
+
+/// `GET /supply`: the native supply as this follower verified it. Issued
+/// minus burned equals outstanding unless coins left without a sealed
+/// record before the issuance checkpoint (`reconciles`).
+pub fn supply_json(
+    chain_id: &str,
+    height: Option<u64>,
+    report: &LedgerReport,
+) -> serde_json::Value {
+    let issued = report
+        .activation_credited_ants
+        .saturating_add(report.legacy_issuance_ants);
+    serde_json::json!({
+        "chain_id": chain_id,
+        "height": height,
+        "block_time": report.tip_time,
+        "max_supply_ants": report.max_supply_ants,
+        "activation_issued_ants": report.activation_credited_ants,
+        "legacy_issuance_ants": report.legacy_issuance_ants,
+        "burned_ants": report.burned_ants,
+        "outstanding_ants": report.native_supply_ants,
+        "locked_ants": report.locked_ants,
+        "spendable_ants": report.native_supply_ants.saturating_sub(report.locked_ants),
+        "remaining_ants": report.max_supply_ants.saturating_sub(issued),
+        "reconciles": issued.checked_sub(report.burned_ants) == Some(report.native_supply_ants),
+        "source": "ANET Core follower: every block replayed and verified by this node",
+    })
 }
 
 pub struct LedgerVerifier {
@@ -427,6 +461,13 @@ impl LedgerVerifier {
             .activation_credited_ants
             .checked_add(activated)
             .ok_or_else(|| anyhow!("activation credit total overflowed"))?;
+        self.report.burned_ants = self
+            .report
+            .burned_ants
+            .checked_add(destroyed)
+            .ok_or_else(|| anyhow!("burn total overflowed"))?;
+        self.report.locked_ants = self.vesting.total_locked();
+        self.report.tip_time = Some(block.epoch_end.to_rfc3339());
         self.report.blocks_replayed += 1;
         Ok(())
     }
@@ -588,22 +629,15 @@ impl LedgerVerifier {
     }
 
     /// HTLC records (`docs/aips/aip-5.md`): each lock must carry a valid,
-    /// non-replayed request signed by a sender with 1,000 sessions before
-    /// this block, and each claim or refund must settle an open lock sealed
+    /// non-replayed request signed by its sender (any wallet; the vesting
+    /// ledger checks coins still vesting), and each claim or refund must settle an open lock sealed
     /// in an earlier block, by its preimage before the expiry height or from
     /// that height (`htlc::Registry::apply_sealed`).
     fn check_htlcs(&mut self, position: u64, block: &Block) -> Result<()> {
         for event in block.events.iter().filter(|event| htlc::is_record(event)) {
-            let accounts = &self.accounts;
-            let eligible = |wallet: &str| {
-                htlc::check_sender(
-                    wallet,
-                    accounts.get(wallet).map_or(0, |account| account.sessions),
-                )
-            };
             let signed = self
                 .htlcs
-                .apply_sealed(event, &self.chain_id, block.block_height, &eligible)
+                .apply_sealed(event, &self.chain_id, block.block_height)
                 .with_context(|| format!("block at position {position}: invalid HTLC record"))?;
             let Some((wallet, nonce)) = signed else {
                 continue;
