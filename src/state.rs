@@ -13,6 +13,7 @@ use crate::{
     activation::{GenesisConfig, ANTS_PER_ANET},
     attribution, bitcoin,
     block::Block,
+    burn,
     creator_nft::{self, CreatorNftRegistry, CreatorNftView},
     db,
     dex::{
@@ -479,6 +480,9 @@ pub struct NodeState {
     /// AIP-3: the session counts sealed in the stored blocks and the
     /// validator set they give (`validator_set::Ledger`).
     validator_set: validator_set::Ledger,
+    /// AIP-8: the fee recipients of the seats and whether they are retired
+    /// (`burn::Ledger`).
+    aip8: burn::Ledger,
 }
 
 /// One sealed or pending operation on a `.ant` name.
@@ -496,12 +500,13 @@ pub struct DomainHistoryEntry {
 }
 
 /// Highest accepted nonce per (wallet, action) for authorizations sealed in
-/// blocks (ANRC-20, `.ant`, Creator NFT and HTLC lock requests, and from the
-/// AIP-4 height DEX, wrap, unwrap, export and portal-lock requests). The
-/// database nonce check runs before the state lock, so two concurrent actions
-/// could otherwise be sealed out of order and every follower (which requires
-/// strictly increasing nonces) would reject the block. Checking and advancing
-/// here, under the write lock, keeps sealed order strictly increasing.
+/// blocks (ANRC-20, `.ant`, Creator NFT, HTLC lock and native burn requests,
+/// and from the AIP-4 height DEX, wrap, unwrap, export and portal-lock
+/// requests). The database nonce check runs before the state lock, so two
+/// concurrent actions could otherwise be sealed out of order and every
+/// follower (which requires strictly increasing nonces) would reject the
+/// block. Checking and advancing here, under the write lock, keeps sealed
+/// order strictly increasing.
 #[derive(Debug, Default)]
 pub struct SealedActionNonces(HashMap<(String, String), u64>);
 
@@ -524,6 +529,7 @@ impl SealedActionNonces {
                     .unwrap_or_default()
                     .to_owned(),
                 htlc::LOCK_EVENT => htlc::ROUTE.to_owned(),
+                burn::BURN_EVENT => burn::ROUTE.to_owned(),
                 _ => match attribution::request_route(event, &auth) {
                     Some(route) => route.to_owned(),
                     None => continue,
@@ -584,7 +590,8 @@ impl NodeState {
         let blocks = db::load_chain_blocks(chain_db.as_ref()).await?;
         validate_block_sequence(&blocks, &genesis.chain_id)?;
         let mut vesting = vesting::Ledger::new(&genesis.chain_id);
-        replay_blocks(&mut accounts, &blocks, &mut vesting)?;
+        let mut aip8 = burn::Ledger::new(&genesis.chain_id);
+        replay_blocks(&mut accounts, &blocks, &mut vesting, &mut aip8)?;
         let next_height = blocks
             .last()
             .map_or(0, |block| block.block_height.saturating_add(1));
@@ -695,6 +702,7 @@ impl NodeState {
             vesting,
             vesting_pending,
             validator_set,
+            aip8,
         })
     }
 
@@ -3461,6 +3469,35 @@ impl NodeState {
         }
     }
 
+    /// AIP-8 R3: whether the next block takes native burns.
+    pub fn check_native_burn_active(&self) -> Result<()> {
+        self.aip8.rule().check_active(self.next_block_height())
+    }
+
+    /// AIP-8 R3: burn the ANTS that the signed `native_burn` request `auth`
+    /// names from `wallet`, the signer the RPC layer already verified, after
+    /// `with_network_fee` debited the fee. Only unlocked ANET beyond queued
+    /// transfers can be burned: coins still vesting cannot (AIP-2). Returns
+    /// the wallet's ANTS after the burn.
+    pub fn native_burn(&mut self, wallet: &str, auth: &SignedActionAuthorization) -> Result<u64> {
+        self.check_native_burn_active()?;
+        let amount = burn::check_request(auth, wallet)?;
+        let event = burn::burn_event(wallet, amount, auth)?;
+        self.ensure_spendable(wallet, amount)?;
+        let mut account = self
+            .accounts
+            .get(wallet)
+            .cloned()
+            .ok_or_else(|| anyhow!("account {wallet} not found"))?;
+        debit_anet(&mut account, amount)?;
+        let balance = account.ants_balance;
+        self.accounts.insert(wallet.to_owned(), account);
+        self.emit_event(event);
+        self.pending_block_event = Some("Burn: Native ANET".to_owned());
+        self.pending_state_commit = true;
+        Ok(balance)
+    }
+
     /// `GET /accounts/eligible`, from the sealed state, as followers serve it.
     pub fn eligible_accounts(
         &self,
@@ -3662,7 +3699,22 @@ impl NodeState {
         );
         let activated_supply_ants = self.pending_activated_supply_ants;
         let pending_block_event = self.pending_block_event.clone();
-        let mut events = self.pending_events.clone();
+        // AIP-2: the installments this block starts from.
+        let mut vesting = self.vesting.clone();
+        vesting.prepare(block_height, &self.persisted_accounts);
+        // AIP-8 R2: the first block at or above its height starts by burning
+        // what each bootstrap seat held after the previous block.
+        let retirement = if self.aip8.retires_seats(block_height) {
+            self.aip8.retirement_records(
+                &self.persisted_accounts,
+                &vesting,
+                epoch_end.timestamp_millis(),
+            )
+        } else {
+            Vec::new()
+        };
+        let mut events = retirement.clone();
+        events.extend(self.pending_events.iter().cloned());
         let reanchored = self
             .vesting
             .reanchor_stale_first_credits(&mut events, epoch_start.timestamp_millis());
@@ -3686,7 +3738,9 @@ impl NodeState {
         // mining proofs, label it so the sealed work is visible in the explorer
         // and block history.
         let block_event = pending_block_event.or_else(|| {
-            if tpow_proofs.is_empty() {
+            if !retirement.is_empty() {
+                Some("AIP-8: Bootstrap Seats Retired".to_owned())
+            } else if tpow_proofs.is_empty() {
                 None
             } else {
                 Some(format!(
@@ -3716,14 +3770,22 @@ impl NodeState {
         )?;
 
         let mut next_accounts = self.accounts.clone();
-        apply_block(&mut next_accounts, &block)?;
-        block.account_state_changes = post_states(&self.persisted_accounts, &next_accounts, &block);
+        burn::apply_retirement(&mut next_accounts, &retirement)
+            .context("refusing to seal a block that retires a seat it cannot debit")?;
+        apply_block(&mut next_accounts, &block, self.aip8.rule())?;
+        block.account_state_changes = post_states(
+            &self.persisted_accounts,
+            &next_accounts,
+            &block,
+            self.aip8.rule(),
+        );
         block.state_root = bitcoin_merkle_root_for_serializable(&block.account_state_changes)?;
         block.validate_structure()?;
         validate_amendment_rules(&self.chain_id, &block)?;
-        // Followers run the same check; never seal a block they would reject.
-        let mut vesting = self.vesting.clone();
-        vesting.prepare(block_height, &self.persisted_accounts);
+        // Followers run the same checks; never seal a block they would reject.
+        self.aip8
+            .check_retirement(&block, &self.persisted_accounts, &vesting)
+            .context("refusing to seal a block that breaks the AIP-8 seat retirement rule")?;
         vesting
             .finish_block(&block, &next_accounts)
             .context("refusing to seal a block that breaks the AIP-2 vesting rules")?;
@@ -3763,6 +3825,7 @@ impl NodeState {
         // Later credits of these wallets carry the anchor this block sealed.
         self.activation_anchors.extend(reanchored);
         self.validator_set.apply_block(&block);
+        self.aip8.apply_block(&block);
         if self.validator_set.governs(block_height.saturating_add(1)) {
             self.eligible_miners = self.validator_set.validators();
         }
@@ -3833,16 +3896,25 @@ fn replay_blocks(
     accounts: &mut HashMap<String, AccountState>,
     blocks: &[Block],
     vesting: &mut vesting::Ledger,
+    aip8: &mut burn::Ledger,
 ) -> Result<()> {
-    reconcile_replay_sender_balances(accounts, blocks)?;
+    reconcile_replay_sender_balances(accounts, blocks, aip8.rule())?;
 
     for block in blocks {
         vesting.prepare(block.block_height, accounts);
-        apply_block(accounts, block)?;
+        aip8.check_retirement(block, accounts, vesting)
+            .with_context(|| {
+                format!(
+                    "stored block {} breaks the AIP-8 seat retirement rule",
+                    block.block_height
+                )
+            })?;
+        apply_block(accounts, block, aip8.rule())?;
         for (address, account) in &block.account_state_changes {
             accounts.insert(address.clone(), account.clone());
         }
         vesting.finish_block(block, accounts)?;
+        aip8.apply_block(block);
     }
 
     Ok(())
@@ -3855,6 +3927,7 @@ fn replay_blocks(
 pub(crate) fn replay_block_incremental(
     accounts: &mut HashMap<String, AccountState>,
     block: &Block,
+    aip8: &burn::Rule,
 ) -> Result<u64> {
     let mut topped_up = 0_u64;
     for transaction in &block.transactions {
@@ -3889,7 +3962,7 @@ pub(crate) fn replay_block_incremental(
             .checked_add(transaction.amount_ants)
             .ok_or_else(|| anyhow!("recipient balance overflow while replaying block"))?;
     }
-    distribute_fees(accounts, block)?;
+    distribute_fees(accounts, block, aip8)?;
     for (address, account) in &block.account_state_changes {
         accounts.insert(address.clone(), account.clone());
     }
@@ -4451,6 +4524,7 @@ fn sort_transactions_for_block(transactions: &mut [Transaction]) {
 fn reconcile_replay_sender_balances(
     accounts: &mut HashMap<String, AccountState>,
     blocks: &[Block],
+    aip8: &burn::Rule,
 ) -> Result<()> {
     let mut simulation_accounts = accounts.clone();
     let mut sender_topups: HashMap<String, u64> = HashMap::new();
@@ -4498,7 +4572,7 @@ fn reconcile_replay_sender_balances(
                 .ok_or_else(|| anyhow!("recipient balance overflow while reconciling replay"))?;
         }
 
-        distribute_fees(&mut simulation_accounts, block)?;
+        distribute_fees(&mut simulation_accounts, block, aip8)?;
         // The sealed post-states, as the replay itself applies them: an
         // activation credit lives there, not in the genesis configuration.
         for (address, account) in &block.account_state_changes {
@@ -4651,10 +4725,12 @@ pub(crate) fn validate_block_sequence(blocks: &[Block], chain_id: &str) -> Resul
 /// Protocol amendment rules every node enforces on every block: the fixed
 /// network fee and native NFT Identity records only from the v4.9 amendment
 /// height, Creator NFT operations only from their activation height (5.1),
-/// and HTLC records only from AIP-5's.
+/// HTLC records only from AIP-5's and seat retirements and native burns only
+/// from AIP-8's.
 pub(crate) fn validate_amendment_rules(chain_id: &str, block: &Block) -> Result<()> {
     fee::check_block(chain_id, block)?;
     htlc::check_block(chain_id, block)?;
+    burn::check_block(chain_id, block)?;
     if !fee::is_active(chain_id, block.block_height)
         && block
             .events
@@ -4912,7 +4988,11 @@ fn retain_applicable_transactions(
     (waiting, dropped)
 }
 
-fn apply_block(accounts: &mut HashMap<String, AccountState>, block: &Block) -> Result<()> {
+fn apply_block(
+    accounts: &mut HashMap<String, AccountState>,
+    block: &Block,
+    aip8: &burn::Rule,
+) -> Result<()> {
     for transaction in &block.transactions {
         let sender = accounts
             .get_mut(&transaction.from)
@@ -4940,20 +5020,20 @@ fn apply_block(accounts: &mut HashMap<String, AccountState>, block: &Block) -> R
             .ok_or_else(|| anyhow!("recipient balance overflow while applying block"))?;
     }
 
-    distribute_fees(accounts, block)
+    distribute_fees(accounts, block, aip8)
 }
 
 /// Accounts a follower's ledger replay changes before it applies a block's
 /// post-states (`replay_block_incremental`): the parties of its transfers and
 /// the accounts its fee split credits (`distribute_fees`).
-fn replayed_accounts(block: &Block) -> BTreeSet<String> {
+fn replayed_accounts(block: &Block, aip8: &burn::Rule) -> BTreeSet<String> {
     let mut accounts: BTreeSet<String> = block
         .transactions
         .iter()
         .flat_map(|transaction| [transaction.from.clone(), transaction.to.clone()])
         .collect();
     if block.total_fees_ants > 0 {
-        accounts.extend(block.miners.iter().cloned());
+        accounts.extend(aip8.fee_recipients(block).map(str::to_owned));
         let miners = block.miners.len() as u64;
         if miners == 0 || block.total_fees_ants % miners > 0 {
             accounts.insert(SYSTEM_FEE_RESERVE_ADDRESS.to_owned());
@@ -4971,8 +5051,9 @@ pub(crate) fn post_states(
     sealed: &HashMap<String, AccountState>,
     next: &HashMap<String, AccountState>,
     block: &Block,
+    aip8: &burn::Rule,
 ) -> HashMap<String, AccountState> {
-    let replayed = replayed_accounts(block);
+    let replayed = replayed_accounts(block, aip8);
     next.iter()
         .filter(|(address, account)| {
             sealed.get(*address) != Some(*account) || replayed.contains(*address)
@@ -4981,7 +5062,14 @@ pub(crate) fn post_states(
         .collect()
 }
 
-fn distribute_fees(accounts: &mut HashMap<String, AccountState>, block: &Block) -> Result<()> {
+/// Splits the block's fees over its miners, each credited `fee_per_miner`
+/// (a bootstrap seat's share goes to the payout wallet from AIP-8's height,
+/// R1), and the remainder, or every fee without miners, to the fee reserve.
+fn distribute_fees(
+    accounts: &mut HashMap<String, AccountState>,
+    block: &Block,
+    aip8: &burn::Rule,
+) -> Result<()> {
     if block.total_fees_ants == 0 {
         return Ok(());
     }
@@ -5005,15 +5093,17 @@ fn distribute_fees(accounts: &mut HashMap<String, AccountState>, block: &Block) 
     }
 
     let remainder = block.total_fees_ants % block.miners.len() as u64;
-    for miner in &block.miners {
-        let account = accounts.entry(miner.clone()).or_insert(AccountState {
-            address: miner.clone(),
-            ants_balance: 0,
-            activated_ants: 0,
-            total_activated_ants: 0,
-            sessions: 0,
-            asset_balances: HashMap::new(),
-        });
+    for recipient in aip8.fee_recipients(block) {
+        let account = accounts
+            .entry(recipient.to_owned())
+            .or_insert(AccountState {
+                address: recipient.to_owned(),
+                ants_balance: 0,
+                activated_ants: 0,
+                total_activated_ants: 0,
+                sessions: 0,
+                asset_balances: HashMap::new(),
+            });
         account.ants_balance = account
             .ants_balance
             .checked_add(block.fee_per_miner)
@@ -5475,7 +5565,9 @@ mod tests {
                 (account.address, state)
             })
             .collect();
-        replay_blocks(&mut accounts, &blocks, &mut vesting).expect("producer restart replay");
+        let mut aip8 = burn::Ledger::new(&genesis.chain_id);
+        replay_blocks(&mut accounts, &blocks, &mut vesting, &mut aip8)
+            .expect("producer restart replay");
         let mut rows: Vec<String> = accounts
             .values()
             .map(|account| {
@@ -5512,6 +5604,7 @@ mod tests {
         SYSTEM_FEE_RESERVE_ADDRESS, WANET_SYMBOL,
     };
     use crate::block::Block;
+    use crate::burn;
     use crate::dex::DexPool;
     use crate::ledger::LedgerVerifier;
     use crate::session_commit::SessionTree;
@@ -5973,7 +6066,8 @@ mod tests {
         block.fee_per_miner = fee;
 
         let total_before: u64 = accounts.values().map(|a| a.ants_balance).sum();
-        super::apply_block(&mut accounts, &block).expect("apply_block ok");
+        super::apply_block(&mut accounts, &block, &burn::Rule::new("anet-test-chain"))
+            .expect("apply_block ok");
         let total_after: u64 = accounts.values().map(|a| a.ants_balance).sum();
 
         assert_eq!(
@@ -6261,6 +6355,7 @@ mod tests {
             &mut accounts,
             &[block],
             &mut vesting::Ledger::new("anet-test-chain"),
+            &mut burn::Ledger::new("anet-test-chain"),
         )
         .expect_err("ordinary user debits must not be synthetically funded");
 
@@ -6301,6 +6396,7 @@ mod tests {
             &mut accounts,
             &[block],
             &mut vesting::Ledger::new("anet-test-chain"),
+            &mut burn::Ledger::new("anet-test-chain"),
         )
         .expect("legacy-unsigned bootstrap transfers must replay via sender topup");
     }
@@ -6331,6 +6427,7 @@ mod tests {
             &mut accounts,
             &[block],
             &mut vesting::Ledger::new("anet-test-chain"),
+            &mut burn::Ledger::new("anet-test-chain"),
         )
         .expect("bridge credit replay should top up treasury");
 
@@ -6685,6 +6782,7 @@ mod tests {
             &mut accounts,
             &[block],
             &mut vesting::Ledger::new("anet-test-chain"),
+            &mut burn::Ledger::new("anet-test-chain"),
         )
         .expect("state delta replay succeeds");
         assert_eq!(accounts[address].ants_balance, 42);
@@ -6728,7 +6826,8 @@ mod tests {
         let kept: Vec<_> = transactions.iter().map(|t| t.tx_hash.as_str()).collect();
         assert_eq!(kept, ["h1", "h2"]);
         let block = historical_block(1, "GENESIS", transactions);
-        super::apply_block(&mut accounts, &block).expect("filtered block applies");
+        super::apply_block(&mut accounts, &block, &burn::Rule::new("anet-test-chain"))
+            .expect("filtered block applies");
         assert_eq!(accounts[a].ants_balance, 1_000);
         assert_eq!(accounts[b].ants_balance, 0);
 
@@ -6781,6 +6880,8 @@ mod tests {
         events: Vec<crate::events::ChainEvent>,
         activated: u64,
         tokens: HashMap<String, Anrc20Token>,
+        /// AIP-8: who receives each fee share.
+        fees: burn::Rule,
     }
 
     impl Producer {
@@ -6796,6 +6897,7 @@ mod tests {
                 events: Vec::new(),
                 activated: 0,
                 tokens: HashMap::new(),
+                fees: burn::Rule::new(chain),
             }
         }
 
@@ -6858,8 +6960,9 @@ mod tests {
             )
             .unwrap();
             let mut next = self.accounts.clone();
-            super::apply_block(&mut next, &block).unwrap();
-            block.account_state_changes = super::post_states(&self.sealed, &next, &block);
+            super::apply_block(&mut next, &block, &self.fees).unwrap();
+            block.account_state_changes =
+                super::post_states(&self.sealed, &next, &block, &self.fees);
             (self.accounts, self.sealed) = (next.clone(), next);
             self.mempool = waiting;
             self.height += 1;
@@ -7516,8 +7619,9 @@ mod tests {
                 String::new(),
             )?;
             let mut next = producer.accounts.clone();
-            apply_block(&mut next, &block)?;
-            block.account_state_changes = post_states(&producer.sealed, &next, &block);
+            apply_block(&mut next, &block, &producer.fees)?;
+            block.account_state_changes =
+                post_states(&producer.sealed, &next, &block, &producer.fees);
             producer
                 .follower
                 .clone_for_test()

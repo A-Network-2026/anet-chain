@@ -46,6 +46,7 @@ Read endpoints are served by the producer and by follower nodes (marked F).
 | POST | `/domains/register`, `/domains/transfer`, `/domains/resolver`, `/domains/primary` | Signed `.ant` name operations |
 | POST | `/domains/market/list`, `/cancel`, `/buy`, `/bid`, `/settle` | Signed `.ant` marketplace operations |
 | POST | `/htlc/lock`, `/htlc/claim`, `/htlc/refund` | AIP-5: signed lock; unsigned claim (32-byte preimage) and refund ([AIP-5](aips/aip-5.md)) |
+| POST | `/native/burn` | AIP-8 (draft, no mainnet height): signed `native_burn` of the wallet's unlocked ANET, with the network fee ([AIP-8](aips/aip-8.md)) |
 
 Errors return `{"error": "..."}` with HTTP 400 (rule violation), 401 (bad signature or payload mismatch), 404, 409 (replayed nonce) or 503.
 

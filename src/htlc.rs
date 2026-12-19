@@ -778,8 +778,9 @@ mod tests {
             )
             .unwrap();
             let mut next = self.accounts.clone();
-            state::replay_block_incremental(&mut next, &block).unwrap();
-            block.account_state_changes = state::post_states(&self.sealed, &next, &block);
+            let fees = crate::burn::Rule::new(CHAIN);
+            state::replay_block_incremental(&mut next, &block, &fees).unwrap();
+            block.account_state_changes = state::post_states(&self.sealed, &next, &block, &fees);
             (self.accounts, self.sealed) = (next.clone(), next);
             self.height += 1;
             block

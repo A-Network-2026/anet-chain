@@ -620,6 +620,38 @@ impl HtlcLockRequest {
     }
 }
 
+/// `POST /native/burn` (AIP-8 R3).
+#[derive(Debug, Deserialize)]
+struct NativeBurnRequest {
+    wallet: String,
+    amount_ants: JsonU64Amount,
+    auth: SignedActionAuthorization,
+}
+
+impl NativeBurnRequest {
+    /// The payload the wallet signs, before the network fee
+    /// (`verify_bound_action` adds it): the amount as given, number or string.
+    fn signed_payload(&self) -> serde_json::Value {
+        serde_json::json!({
+            "route": crate::burn::ROUTE,
+            "wallet": self.wallet.trim().to_uppercase(),
+            "amount_ants": self.amount_ants.payload_value(),
+        })
+    }
+}
+
+#[derive(Debug, Serialize)]
+struct NativeBurnResponse {
+    wallet: String,
+    amount_ants: u64,
+    /// The wallet's ANTS after the burn and its network fee.
+    ants_balance: u64,
+    anet_balance: String,
+    /// The block that seals the burn.
+    block_height: u64,
+    pending: bool,
+}
+
 /// `POST /htlc/claim`: unsigned, from anyone.
 #[derive(Debug, Deserialize)]
 struct HtlcClaimRequest {
@@ -1142,6 +1174,7 @@ pub async fn run_server(state: SharedState, bind_addr: SocketAddr) -> Result<()>
         .route("/htlc/claim", post(post_htlc_claim))
         .route("/htlc/refund", post(post_htlc_refund))
         .route("/htlc/:id", get(get_htlc))
+        .route("/native/burn", post(post_native_burn))
         .route("/tokens/anrc20", get(get_anrc20_tokens))
         .route("/tokens/anrc20/:symbol", get(get_anrc20_token))
         .route("/tokens/anrc20/create", post(post_anrc20_create))
@@ -1599,7 +1632,7 @@ fn network_fee_rules(chain_id: &str) -> serde_json::Value {
         "fee_routes": crate::fee::FEE_ROUTES,
         "transfers": "signed fee_ants must equal fixed_fee_ants",
         "sealed_as": crate::fee::EVENT_TYPE,
-        "distribution": "counted in total_fees_ants; split equally over block.miners, remainder to the fee reserve",
+        "distribution": "counted in total_fees_ants; split equally over block.miners (from the AIP-8 height a bootstrap seat's share goes to the chain's payout wallet), remainder to the fee reserve",
         "legacy_min_fee_ants": crate::transaction::MIN_FEE_ANTS,
         "exempt": [
             "mining_sessions_and_session_activation",
@@ -4884,6 +4917,75 @@ async fn post_htlc_lock(
         .record(&auth_wallet, crate::htlc::ROUTE, request.auth.nonce);
 
     Ok((StatusCode::OK, Json(view)).into_response())
+}
+
+/// `POST /native/burn` (AIP-8 R3): a signed request that burns the wallet's
+/// unlocked ANET for good; it pays the network fee.
+async fn post_native_burn(
+    headers: HeaderMap,
+    AxumState(context): AxumState<RpcContext>,
+    Json(request): Json<NativeBurnRequest>,
+) -> Result<impl IntoResponse, (StatusCode, Json<ApiError>)> {
+    if explorer_auth_required() {
+        let wallet = authenticated_wallet_from_headers(&headers)
+            .ok_or_else(|| unauthorized("wallet login is required".to_owned()))?;
+        if request.wallet.trim().to_uppercase() != wallet {
+            return Err(unauthorized(
+                "wallet must match authenticated wallet session".to_owned(),
+            ));
+        }
+    }
+    context
+        .state
+        .read()
+        .await
+        .check_native_burn_active()
+        .map_err(bad_request)?;
+
+    let wallet = request.wallet.trim().to_uppercase();
+    let amount_ants = request
+        .amount_ants
+        .as_u64("amount_ants")
+        .map_err(bad_request)?;
+    let auth_wallet = verify_bound_action(
+        &context,
+        crate::burn::ROUTE,
+        &request.auth,
+        request.signed_payload(),
+    )
+    .await?;
+    if wallet != auth_wallet {
+        return Err(unauthorized(
+            "action wallet must match request wallet".to_owned(),
+        ));
+    }
+
+    let mut state = context.state.write().await;
+    state
+        .sealed_action_nonces
+        .check(&auth_wallet, crate::burn::ROUTE, request.auth.nonce)
+        .map_err(conflict)?;
+    let ants_balance = state
+        .with_network_fee(&auth_wallet, crate::burn::ROUTE, &request.auth, |state| {
+            state.native_burn(&auth_wallet, &request.auth)
+        })
+        .map_err(bad_request)?;
+    state
+        .sealed_action_nonces
+        .record(&auth_wallet, crate::burn::ROUTE, request.auth.nonce);
+
+    Ok((
+        StatusCode::OK,
+        Json(NativeBurnResponse {
+            wallet: auth_wallet,
+            amount_ants,
+            ants_balance,
+            anet_balance: state::format_anet_fixed(ants_balance),
+            block_height: state.next_block_height(),
+            pending: true,
+        }),
+    )
+        .into_response())
 }
 
 /// `POST /htlc/claim` (AIP-5): unsigned and free, from anyone (a keeper).

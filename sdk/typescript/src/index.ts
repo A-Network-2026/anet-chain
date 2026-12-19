@@ -22,7 +22,7 @@ export const FEE_ROUTES: readonly string[] = [
   "dex_wrap", "dex_unwrap", "dex_create_pool", "dex_add_liquidity", "dex_remove_liquidity", "dex_swap",
   "bridge_burn", "portal_lock", "anrc20_create", "anrc20_mint", "anrc20_transfer",
   "ant_register", "ant_transfer", "ant_set_resolver", "ant_set_primary", "ant_list", "ant_cancel",
-  "ant_buy", "ant_bid", "ant_settle", "htlc_lock",
+  "ant_buy", "ant_bid", "ant_settle", "htlc_lock", "native_burn",
 ];
 
 export type Json = null | boolean | number | bigint | string | Json[] | { [key: string]: Json };

@@ -19,7 +19,7 @@ applications use the RPC, with the TypeScript SDK: [DEVELOPER_GUIDE.md](DEVELOPE
 - `GET /network/treasury`
 - `GET /network/capabilities`
 - `GET /network/fee` — fixed network fee rules and whether they apply to the next block
-- `GET /supply` (ANET Core followers, 0.10.0) — native supply as the node verified it: activation and legacy issuance, burned, outstanding, locked, spendable, remaining (`docs/aips/aip-7.md`); any website may read it
+- `GET /supply` (ANET Core followers, 0.10.0) — native supply as the node verified it: activation and legacy issuance, burned, outstanding, locked, spendable, remaining (`docs/aips/aip-7.md`); any website may read it. From the AIP-8 height `burned_ants` also counts retired bootstrap seats and native burns
 - `GET /identity/nft/id/:identity_id`, `GET /identity/nft/owner/:wallet` — native NFT Identity records
 
 Native DEX API (Layer 1):
@@ -58,6 +58,10 @@ Hash time-locked transfers API (AIP-5, from block 60,000 on mainnet, see `docs/a
 - `POST /htlc/refund` — unsigned, from anyone: `{"id"}`, from the expiry height
 - `GET /htlc/:id`, `GET /htlc?wallet=&status=` — locks, with `"pending": true` for an operation not yet sealed
 - `GET /accounts/eligible?offset=&limit=` — wallets with 1,000 sealed sessions (the sellers), at every height
+
+Native burns API (AIP-8, draft: no mainnet height yet, see `docs/aips/aip-8.md` §2.4):
+
+- `POST /native/burn` — signed (`native_burn`, pays the network fee): `{"wallet", "amount_ants", "auth"}` burns that much of the wallet's unlocked ANET for good (sealed as `AnetBurned`; never an export, so no wANET is released). Coins still vesting cannot be burned. Before the AIP-8 height it answers that AIP-8 is not active
 
 Notes:
 

@@ -32,7 +32,11 @@
 //!   signature of a sender with 1,000 sessions, every claim reveals its
 //!   lock's preimage before the expiry height and every refund comes at or
 //!   after it, each lock settles once, and the HTLC escrow always equals the
-//!   open locks (`htlc`).
+//!   open locks (`htlc`);
+//! * from the AIP-8 height, a bootstrap seat's fee share goes to the chain's
+//!   payout wallet, the first block at or above the height burns each seat's
+//!   balance once, and every native burn carries a valid, non-replayed
+//!   signature of its wallet and burns only unlocked coins (`burn`).
 //!
 //! Native ANET is the conserved quantity "account balances + DEX pool ANET
 //! reserves + WANET supply": wrapping moves ANET into WANET 1:1.
@@ -47,6 +51,7 @@ use crate::{
     activation::{LAUNCH_REWARD_ANTS, MAX_SUPPLY_ANTS, MIN_SESSIONS_FOR_ANET},
     attribution,
     block::Block,
+    burn,
     creator_nft::{self, CreatorNftRegistry},
     dex::DexPool,
     domain::{self, DomainRegistry},
@@ -114,7 +119,10 @@ pub struct LedgerReport {
     pub aip4_height: Option<u64>,
     /// AIP-5 (`htlc`); null while no height is set.
     pub aip5_height: Option<u64>,
-    /// Native ANET that sealed records destroyed (bridge exports, clawbacks).
+    /// AIP-8 (`burn`); null while no height is set.
+    pub aip8_height: Option<u64>,
+    /// Native ANET that sealed records destroyed (bridge exports, clawbacks,
+    /// and from AIP-8's height retired seats and native burns).
     pub burned_ants: u64,
     /// Native ANET still vesting at the last block's time (AIP-2).
     pub locked_ants: u64,
@@ -168,6 +176,7 @@ pub struct LedgerVerifier {
     vesting: vesting::Ledger,
     validators: validator_set::Ledger,
     aip4: attribution::Rule,
+    aip8: burn::Ledger,
     report: LedgerReport,
 }
 
@@ -186,6 +195,7 @@ impl LedgerVerifier {
         let vesting = vesting::Ledger::new(chain_id);
         let validators = validator_set::Ledger::new(chain_id);
         let aip4 = attribution::Rule::new(chain_id);
+        let aip8 = burn::Ledger::new(chain_id);
         Self {
             chain_id: chain_id.to_owned(),
             checkpoint,
@@ -208,11 +218,13 @@ impl LedgerVerifier {
                 aip3_height: validators.activation_height(),
                 aip4_height: aip4.activation_height(),
                 aip5_height: htlc::activation_height(chain_id),
+                aip8_height: aip8.rule().activation_height(),
                 ..LedgerReport::default()
             },
             vesting,
             validators,
             aip4,
+            aip8,
         }
     }
 
@@ -243,8 +255,15 @@ impl LedgerVerifier {
             vesting: self.vesting.clone(),
             validators: self.validators.clone(),
             aip4: self.aip4.clone(),
+            aip8: self.aip8.clone(),
             report: self.report.clone(),
         }
+    }
+
+    /// The vesting ledger after the last verified block.
+    #[cfg(test)]
+    pub(crate) fn vesting_for_test(&self) -> &vesting::Ledger {
+        &self.vesting
     }
 
     pub fn report(&self) -> LedgerReport {
@@ -335,7 +354,7 @@ impl LedgerVerifier {
             format!("block at position {position} breaks the block signing rule")
         })?;
         let destroyed = recorded_destruction(block)?;
-        let touched = touched_accounts(block);
+        let touched = touched_accounts(block, self.aip8.rule());
         let before = self.native_total(&touched)?;
         state::validate_amendment_rules(&self.chain_id, block).with_context(|| {
             format!("block at position {position} breaks the protocol amendment rules")
@@ -345,6 +364,7 @@ impl LedgerVerifier {
         // be sealed in an earlier block, as the producer judges it.
         self.check_creator_nfts(position, block)?;
         self.check_htlcs(position, block)?;
+        self.check_burns(position, block)?;
         for event in &block.events {
             if event.event_type == nft_identity::EVENT_TYPE {
                 self.identities
@@ -387,7 +407,12 @@ impl LedgerVerifier {
             *last = request.nonce;
         }
         self.vesting.prepare(block.block_height, &self.accounts);
-        state::replay_block_incremental(&mut self.accounts, block)
+        self.aip8
+            .check_retirement(block, &self.accounts, &self.vesting)
+            .with_context(|| {
+                format!("block at position {position} breaks the AIP-8 seat retirement rule")
+            })?;
+        state::replay_block_incremental(&mut self.accounts, block, self.aip8.rule())
             .with_context(|| format!("block at position {position} failed ledger replay"))?;
         if let Some(attributed) = attributed {
             attributed
@@ -469,6 +494,7 @@ impl LedgerVerifier {
         self.report.locked_ants = self.vesting.total_locked();
         self.report.tip_time = Some(block.epoch_end.to_rfc3339());
         self.report.blocks_replayed += 1;
+        self.aip8.apply_block(block);
         Ok(())
     }
 
@@ -647,6 +673,30 @@ impl LedgerVerifier {
                 bail!(
                     "block at position {position}: {} authorization nonce {nonce} was already used",
                     htlc::ROUTE
+                );
+            }
+            *last = nonce;
+        }
+        Ok(())
+    }
+
+    /// Native burns (`docs/aips/aip-8.md` R3): each must carry a valid,
+    /// non-replayed request signed by its wallet for exactly its amount
+    /// (`burn::check_burn`); the vesting ledger checks that only unlocked
+    /// coins are burned.
+    fn check_burns(&mut self, position: u64, block: &Block) -> Result<()> {
+        for event in block
+            .events
+            .iter()
+            .filter(|e| e.event_type == burn::BURN_EVENT)
+        {
+            let (wallet, nonce) = burn::check_burn(event, &self.chain_id, block.block_height)
+                .with_context(|| format!("block at position {position}: invalid native burn"))?;
+            let last = self.action_nonces.entry((wallet, burn::ROUTE)).or_insert(0);
+            if nonce <= *last {
+                bail!(
+                    "block at position {position}: {} authorization nonce {nonce} was already used",
+                    burn::ROUTE
                 );
             }
             *last = nonce;
@@ -898,7 +948,9 @@ fn recorded_destruction(block: &Block) -> Result<u64> {
     let mut destroyed = 0_u64;
     for event in &block.events {
         let amount = match event.event_type.as_str() {
-            "NativeBurned" => attr_u64(event, "amount_ants")?,
+            "NativeBurned" | burn::SEAT_RETIRED_EVENT | burn::BURN_EVENT => {
+                attr_u64(event, "amount_ants")?
+            }
             "SessionActivationClawback" => attr_u64(event, "removed_ants")?,
             _ => continue,
         };
@@ -909,13 +961,14 @@ fn recorded_destruction(block: &Block) -> Result<u64> {
     Ok(destroyed)
 }
 
-fn touched_accounts(block: &Block) -> HashSet<String> {
+fn touched_accounts(block: &Block, aip8: &burn::Rule) -> HashSet<String> {
     let mut touched: HashSet<String> = block.account_state_changes.keys().cloned().collect();
     for transaction in &block.transactions {
         touched.insert(transaction.from.clone());
         touched.insert(transaction.to.clone());
     }
     touched.extend(block.miners.iter().cloned());
+    touched.extend(aip8.fee_recipients(block).map(str::to_owned));
     touched.insert(SYSTEM_FEE_RESERVE_ADDRESS.to_owned());
     touched
 }

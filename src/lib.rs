@@ -8,6 +8,7 @@ pub mod authority;
 mod bitcoin;
 pub mod block;
 mod bridge_vault;
+mod burn;
 pub mod consensus;
 mod creator_nft;
 pub mod db;

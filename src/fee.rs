@@ -15,7 +15,7 @@ use serde_json::Value;
 
 use crate::{
     block::Block,
-    creator_nft, domain,
+    burn, creator_nft, domain,
     events::ChainEvent,
     htlc,
     transaction::{is_valid_anet_wallet, SignedActionAuthorization},
@@ -53,6 +53,7 @@ pub const FEE_ROUTES: &[&str] = &[
     "cnft_cancel",
     "cnft_buy",
     "htlc_lock",
+    "native_burn",
 ];
 
 struct Amendment {
@@ -71,7 +72,7 @@ const AMENDMENTS: &[Amendment] = &[Amendment {
 /// may set `ANET_TEST_AMENDMENT_HEIGHT`; it is ignored for published chains.
 pub fn amendment_height(chain_id: &str) -> Option<u64> {
     #[cfg(test)]
-    if chain_id == TEST_CHAIN {
+    if chain_id == TEST_CHAIN || chain_id == crate::burn::TEST_CHAIN {
         return Some(TEST_HEIGHT);
     }
     if let Some(amendment) = AMENDMENTS.iter().find(|a| a.chain_id == chain_id) {
@@ -174,9 +175,9 @@ pub fn check_block(chain_id: &str, block: &Block) -> Result<()> {
             );
         }
     }
-    // ANRC-20, `.ant`, Creator NFT and HTLC lock operations seal their signed
-    // authorization, so the payment of their fee is checked against the
-    // signer's own payload.
+    // ANRC-20, `.ant`, Creator NFT, HTLC lock and native burn operations seal
+    // their signed authorization, so the payment of their fee is checked
+    // against the signer's own payload.
     for event in &block.events {
         let Some((route, auth)) = sealed_authorization(event)? else {
             continue;
@@ -191,8 +192,8 @@ pub fn check_block(chain_id: &str, block: &Block) -> Result<()> {
     Ok(())
 }
 
-/// The route and signed authorization an ANRC-20, `.ant`, Creator NFT or HTLC
-/// lock operation seals.
+/// The route and signed authorization an ANRC-20, `.ant`, Creator NFT, HTLC
+/// lock or native burn (AIP-8) operation seals.
 pub(crate) fn sealed_authorization(
     event: &ChainEvent,
 ) -> Result<Option<(String, SignedActionAuthorization)>> {
@@ -214,6 +215,7 @@ pub(crate) fn sealed_authorization(
                 .to_owned()
         }
         htlc::LOCK_EVENT => htlc::ROUTE.to_owned(),
+        burn::BURN_EVENT => burn::ROUTE.to_owned(),
         _ => return Ok(None),
     };
     let Some(auth) = event.attributes.get("auth") else {

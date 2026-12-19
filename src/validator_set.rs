@@ -664,7 +664,8 @@ mod tests {
             .to_string()
             .contains(&format!("{} is not a validator", wallet(9))));
         let mut accounts = HashMap::from([(payer.clone(), account(&payer, 26_000, 0))]);
-        state::replay_block_incremental(&mut accounts, &empty).unwrap();
+        state::replay_block_incremental(&mut accounts, &empty, &crate::burn::Rule::new(TEST_CHAIN))
+            .unwrap();
         assert_eq!(accounts[SYSTEM_FEE_RESERVE_ADDRESS].ants_balance, 25_000);
     }
 

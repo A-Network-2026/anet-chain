@@ -5,14 +5,15 @@
 //! producer's order and with its arithmetic: first the block's events in
 //! order (activation credits and clawbacks, network fees, exports, `.ant` and
 //! Creator NFT payments, ANRC-20 operations, DEX operations with the pools'
-//! own math, wraps and unwraps, HTLC locks, claims and refunds), then its
-//! transfers in block order, then the split of its fees over `miners` and the
-//! fee reserve. The block must leave exactly what the replay leaves: the
-//! ANTS, activated ANTS and total activated ANTS of every account it lists or
-//! its records touch, every DEX pool, the WANET supply and the balances of
-//! WANET and of every pooled token. While the network fee applies, each fee
-//! record pays for exactly one operation of its route by its payer. Wallet
-//! migrations are retired.
+//! own math, wraps and unwraps, HTLC locks, claims and refunds, AIP-8 seat
+//! retirements and burns), then its transfers in block order, then the split
+//! of its fees over `miners` (from AIP-8's height a bootstrap seat's share
+//! goes to the payout wallet) and the fee reserve. The block must leave
+//! exactly what the replay leaves: the ANTS, activated ANTS and total
+//! activated ANTS of every account it lists or its records touch, every DEX
+//! pool, the WANET supply and the balances of WANET and of every pooled
+//! token. While the network fee applies, each fee record pays for exactly one
+//! operation of its route by its payer. Wallet migrations are retired.
 //! Every DEX, wrap, unwrap and export record seals the wallet's signed
 //! request, which must be valid for this chain and the record's route,
 //! signed by its wallet and for exactly what the record does; the ledger
@@ -30,7 +31,7 @@ use serde_json::Value;
 use crate::{
     activation::{self, MIN_SESSIONS_FOR_ANET},
     block::Block,
-    creator_nft,
+    burn, creator_nft,
     dex::{self, DexPool},
     domain::{self, Payment},
     events::ChainEvent,
@@ -71,6 +72,8 @@ pub struct Rule {
     height: Option<u64>,
     /// First height of the v4.9 network fee.
     fee_height: Option<u64>,
+    /// AIP-8: who receives each fee share (R1).
+    aip8: burn::Rule,
 }
 
 impl Rule {
@@ -90,6 +93,7 @@ impl Rule {
             chain_id: chain_id.to_owned(),
             height,
             fee_height: fee::amendment_height(chain_id),
+            aip8: burn::Rule::new(chain_id),
         }
     }
 
@@ -126,10 +130,18 @@ impl Rule {
         let fee_active = self
             .fee_height
             .is_some_and(|start| block.block_height >= start);
-        Replay::new(&self.chain_id, fee_active, block, accounts, pools, tokens)
-            .run(block, tokens)
-            .map(Some)
-            .map_err(|error| anyhow!("block {}: {error:#}", block.block_height))
+        Replay::new(
+            &self.chain_id,
+            fee_active,
+            &self.aip8,
+            block,
+            accounts,
+            pools,
+            tokens,
+        )
+        .run(block, tokens)
+        .map(Some)
+        .map_err(|error| anyhow!("block {}: {error:#}", block.block_height))
     }
 
     /// [`Self::expect`] and [`Expected::verify`] for a node that holds the
@@ -221,6 +233,7 @@ struct Replay<'a> {
     chain_id: &'a str,
     height: u64,
     fee_active: bool,
+    fees: &'a burn::Rule,
     before: &'a HashMap<String, AccountState>,
     accounts: BTreeMap<String, Funds>,
     pools: HashMap<String, DexPool>,
@@ -237,6 +250,7 @@ impl<'a> Replay<'a> {
     fn new(
         chain_id: &'a str,
         fee_active: bool,
+        fees: &'a burn::Rule,
         block: &Block,
         before: &'a HashMap<String, AccountState>,
         pools: &HashMap<String, DexPool>,
@@ -272,6 +286,7 @@ impl<'a> Replay<'a> {
             chain_id,
             height: block.block_height,
             fee_active,
+            fees,
             before,
             accounts: BTreeMap::new(),
             pools: pools.clone(),
@@ -295,8 +310,9 @@ impl<'a> Replay<'a> {
         }
         if block.total_fees_ants > 0 {
             let mut shared = 0_u64;
-            for miner in &block.miners {
-                self.credit(miner, block.fee_per_miner)?;
+            let fees = self.fees;
+            for recipient in fees.fee_recipients(block) {
+                self.credit(recipient, block.fee_per_miner)?;
                 shared = shared
                     .checked_add(block.fee_per_miner)
                     .ok_or_else(|| anyhow!("fee shares overflow"))?;
@@ -693,6 +709,14 @@ impl<'a> Replay<'a> {
             // pays into the escrow, a claim or refund out of it.
             htlc::LOCK_EVENT | htlc::CLAIM_EVENT | htlc::REFUND_EVENT => {
                 self.pay(&htlc::sealed_payment(event)?, "an HTLC")?;
+            }
+            // AIP-8: `burn::Ledger::check_retirement` and `burn::check_burn`
+            // check the records; the ANTS leave the wallet and native supply.
+            burn::SEAT_RETIRED_EVENT => {
+                self.debit(attr("address")?, number("amount_ants")?, "a seat retirement")?;
+            }
+            burn::BURN_EVENT => {
+                self.debit(attr("address")?, number("amount_ants")?, "a burn")?;
             }
             _ => {}
         }
@@ -1149,8 +1173,9 @@ mod tests {
             )
             .unwrap();
             let mut next = self.accounts.clone();
-            state::replay_block_incremental(&mut next, &block).unwrap();
-            block.account_state_changes = state::post_states(&self.sealed, &next, &block);
+            let fees = crate::burn::Rule::new(self.chain);
+            state::replay_block_incremental(&mut next, &block, &fees).unwrap();
+            block.account_state_changes = state::post_states(&self.sealed, &next, &block, &fees);
             (self.accounts, self.sealed) = (next.clone(), next);
             self.height += 1;
             block
@@ -2588,12 +2613,13 @@ mod tests {
         // Whatever the activation height, a block passes or fails alike: the
         // rule reads only the block and the state before it.
         let rule = Rule::new(&head.chain_id).active_from(Some(0));
+        let fees = crate::burn::Rule::new(&head.chain_id);
         let (mut accounts, mut pools, mut tokens) =
             (HashMap::new(), HashMap::new(), HashMap::new());
         let mut failing = Vec::new();
         for (position, block) in blocks.iter().enumerate() {
             let expected = rule.expect(block, &accounts, &pools, &tokens);
-            state::replay_block_incremental(&mut accounts, block).expect("ledger replay");
+            state::replay_block_incremental(&mut accounts, block, &fees).expect("ledger replay");
             let attributed = expected.and_then(|expected| {
                 expected.map_or(Ok(()), |expected| expected.verify(&accounts))
             });

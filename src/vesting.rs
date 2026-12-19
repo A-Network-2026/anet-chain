@@ -8,8 +8,11 @@
 //! may use only unlocked coins, except the network fee, whose locked coins
 //! keep their unlock times in the hands of the block's fee recipients, and an
 //! HTLC lock to such a wallet (AIP-5), whose locked coins keep them in escrow
-//! and then in the wallet its claim or refund pays. Time is the sealing
-//! block's `epoch_end`, so the producer and every follower derive the same
+//! and then in the wallet its claim or refund pays. From AIP-8's height a
+//! bootstrap seat's fee share, locked coins included, goes to the chain's
+//! payout wallet, and the block that retires the seats burns their
+//! installments with their balances. Time is the sealing block's
+//! `epoch_end`, so the producer and every follower derive the same
 //! installments from the sealed blocks alone.
 
 use std::{
@@ -26,6 +29,7 @@ use crate::{
         VESTING_TRANCHE_BPS, VESTING_TRANCHE_MS,
     },
     block::Block,
+    burn,
     events::ChainEvent,
     fee, htlc,
     state::{AccountState, SYSTEM_FEE_RESERVE_ADDRESS},
@@ -84,7 +88,7 @@ fn devnet_setting<T: std::str::FromStr>(chain_id: &str, name: &str) -> Option<T>
 /// (devnets) may set `ANET_TEST_AIP2_HEIGHT`.
 fn activation_height(chain_id: &str) -> Option<u64> {
     #[cfg(test)]
-    if chain_id == TEST_CHAIN {
+    if chain_id == TEST_CHAIN || chain_id == crate::burn::TEST_CHAIN {
         return Some(TEST_HEIGHT);
     }
     match ACTIVATIONS.iter().find(|entry| entry.chain_id == chain_id) {
@@ -289,6 +293,8 @@ pub struct Ledger {
     escrowed: HashMap<String, Installments>,
     /// `epoch_end` of the last finished block.
     last_time: Option<i64>,
+    /// AIP-8: who receives each fee share (R1).
+    fees: burn::Rule,
 }
 
 impl Ledger {
@@ -302,6 +308,7 @@ impl Ledger {
             installments: HashMap::new(),
             escrowed: HashMap::new(),
             last_time: None,
+            fees: burn::Rule::new(chain_id),
         }
     }
 
@@ -438,6 +445,11 @@ impl Ledger {
                         moved,
                     );
                 }
+            }
+            // AIP-8: a retired seat's balance is burned, coins still vesting
+            // included.
+            burn::SEAT_RETIRED_EVENT => {
+                self.installments.remove(attr("address"));
             }
             // AIP-5: a settled lock's locked coins go to the wallet it pays,
             // with their unlock times.
@@ -613,8 +625,8 @@ impl Ledger {
         if block.total_fees_ants > 0 {
             let total = i128::from(block.total_fees_ants);
             let paid = i128::from(block.fee_per_miner) * block.miners.len() as i128;
-            for miner in &block.miners {
-                add(miner, -i128::from(block.fee_per_miner));
+            for recipient in self.fees.fee_recipients(block) {
+                add(recipient, -i128::from(block.fee_per_miner));
             }
             add(SYSTEM_FEE_RESERVE_ADDRESS, paid - total);
         }
@@ -732,7 +744,8 @@ impl Ledger {
     /// fees (rounded down; the few ANTS of rounding go to the miners in block
     /// order, up to `fee_per_miner` each), and the fee reserve takes what the
     /// miners' shares cannot hold, at most its own share. So no recipient is
-    /// credited more locked ANTS than ANTS, and none are unlocked early.
+    /// credited more locked ANTS than ANTS, and none are unlocked early. From
+    /// AIP-8's height a seat's share goes to the payout wallet (R1).
     fn share_locked_fees(&mut self, block: &Block, now: i64, mut locked_fees: Installments) {
         let total = locked(&locked_fees, now);
         if total == 0 {
@@ -741,15 +754,18 @@ impl Ledger {
         let share = block.fee_per_miner;
         let even = u128::from(total) * u128::from(share) / u128::from(block.total_fees_ants.max(1));
         let even = u64::try_from(even).unwrap_or(share).min(share);
-        for (miner, ants) in block
-            .miners
+        let recipients: Vec<String> = self.fees.fee_recipients(block).map(str::to_owned).collect();
+        for (recipient, ants) in recipients
             .iter()
-            .map(|miner| (miner, even))
-            .chain(block.miners.iter().map(|miner| (miner, share - even)))
+            .map(|recipient| (recipient, even))
+            .chain(recipients.iter().map(|recipient| (recipient, share - even)))
         {
             let part = take(&mut locked_fees, now, ants);
             if !part.is_empty() {
-                merge(self.installments.entry(miner.clone()).or_default(), part);
+                merge(
+                    self.installments.entry(recipient.clone()).or_default(),
+                    part,
+                );
             }
         }
         if !locked_fees.is_empty() {
@@ -1002,7 +1018,11 @@ mod tests {
             )?;
             self.height += 1;
             self.ledger.prepare(block.block_height, &self.accounts);
-            state::replay_block_incremental(&mut self.accounts, &block)?;
+            state::replay_block_incremental(
+                &mut self.accounts,
+                &block,
+                &burn::Rule::new(TEST_CHAIN),
+            )?;
             self.ledger.finish_block(&block, &self.accounts)?;
             self.blocks.push(block);
             Ok(())
@@ -1014,7 +1034,8 @@ mod tests {
             let mut accounts = HashMap::new();
             for block in &self.blocks {
                 ledger.prepare(block.block_height, &accounts);
-                state::replay_block_incremental(&mut accounts, block).unwrap();
+                state::replay_block_incremental(&mut accounts, block, &burn::Rule::new(TEST_CHAIN))
+                    .unwrap();
                 ledger.finish_block(block, &accounts).unwrap();
             }
             ledger
@@ -1041,7 +1062,7 @@ mod tests {
                 &self.miners,
             )?;
             let mut after = self.accounts.clone();
-            state::replay_block_incremental(&mut after, &draft)?;
+            state::replay_block_incremental(&mut after, &draft, &burn::Rule::new(TEST_CHAIN))?;
             let mut payers: Vec<&str> = fees.iter().map(|(payer, _)| *payer).collect();
             payers.dedup();
             let mut changes = Vec::new();
