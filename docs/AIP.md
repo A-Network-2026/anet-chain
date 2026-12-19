@@ -58,9 +58,9 @@ that changes what a node accepts never ships without an accepted AIP.
 | AIP-2 | Vesting follows the coins | 0.7.1 | Consensus, soft fork | height 48,000 |
 | AIP-3 | Followers derive the fee-recipient validator set | 0.9.0 | Consensus, soft fork | height 53,000 |
 | AIP-4 | Followers attribute every balance change; signed DEX and export records | 0.9.0 | Consensus, soft fork | height 58,000 |
-| AIP-5 | Hash time-locked transfers for P2P atomic swaps | 0.10.0 (release candidate) | Consensus, every node upgrades | height 60,000 (proposed) |
+| AIP-5 | Hash time-locked transfers for P2P atomic swaps | 0.10.0 | Consensus, every node upgrades | height 60,000 |
 | AIP-6 | Reversible bridge for miners (White Paper v6.0) | draft | Consensus | none yet |
-| AIP-7 | White Paper v6.0: circulating ANET for every wallet (DEX and atomic swaps), supply report | 0.10.0 (release candidate) | Consensus policy and interface | with AIP-5 (proposed) |
+| AIP-7 | White Paper v6.0: circulating ANET for every wallet (DEX and atomic swaps), supply report | 0.10.0 | Consensus policy and interface | height 60,000 (with AIP-5) |
 
 The texts are in `docs/AMENDMENT_v*.md` and `docs/aips/`; the post-quantum roadmap is
 `docs/QUANTUM_PLAN.md`.

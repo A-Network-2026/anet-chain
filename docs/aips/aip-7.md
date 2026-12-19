@@ -3,9 +3,9 @@
 | Field | Value |
 |---|---|
 | Kind | Consensus policy and interface. Ships with AIP-5 in ANET Core 0.10.0; every node upgrades before *H* because of AIP-5 (§3) |
-| Status | Implemented in the 0.10.0 release candidate; activation height awaits the owner's approval (§9) |
+| Status | Accepted: the owner approved activation at block 60,000 with AIP-5 and kept AIP-2's fee rule on 2026-12-19 (§9). Released in ANET Core 0.10.0 |
 | Addresses | Owner directive "A Network Version 6.0" (19 December 2026), §5 (restricted mining rewards vs circulating ANET), §6 (scenarios A–F), §8 (native P2P), §11 (supply data), §15 (consensus upgrade) |
-| Activation | With AIP-5: *H* = AIP-5's height, proposed block 60,000 on mainnet (a projection: about mid-January 2027) |
+| Activation | With AIP-5: *H* = AIP-5's height, block 60,000 on mainnet (a projection: about mid-January 2027) |
 | Changes to supply, issuance, fees or vesting | None |
 | Implementation | `src/state.rs` (`unlocked_anet_trades_freely`, DEX gate), `src/htlc.rs` (lock sender), `src/activation.rs` (unlock status), `src/ledger.rs` and `src/follower.rs` (supply report, `GET /supply`) |
 
@@ -39,7 +39,7 @@ From the block at height *H* (the first block governed by AIP-5):
 - **R4. Supply report (interface, any height).** A follower's `/node/status` ledger report adds
   `burned_ants` (native ANET destroyed by sealed exports and clawbacks), `locked_ants` (ANET still
   vesting at the last block's time, in wallets and HTLC escrow) and `tip_time`. ANET Core serves
-  `GET /supply`:
+  `GET /supply` (followers answer every origin's GET requests, so a website can read it):
 
   ```json
   {"chain_id", "height", "block_time", "max_supply_ants", "activation_issued_ants",
@@ -132,6 +132,8 @@ R3 read existing state, R4 sums existing verified state. No database migration.
 ## 9. Questions for the owner
 
 1. **Activation.** Activate AIP-5 and this AIP at block 60,000 with ANET Core 0.10.0?
+   *Answer (2026-12-19): yes.*
 2. **Fees from locked coins.** Keep AIP-2's rule (recommended: nothing unlocks early, and newly
    activated miners can still move their locked coins to eligible wallets), or require every fee to
    come from unlocked coins (a new consensus amendment)?
+   *Answer (2026-12-19): keep AIP-2's rule.*

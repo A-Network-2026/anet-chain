@@ -767,6 +767,12 @@ fn rpc_router(shared: Shared) -> Router {
         .route("/htlc", get(rpc_htlcs))
         .route("/htlc/:id", get(rpc_htlc))
         .route("/network/seeds", get(rpc_seeds))
+        // Read-only public data, so any website may read it (no credentials).
+        .layer(
+            tower_http::cors::CorsLayer::new()
+                .allow_origin(tower_http::cors::Any)
+                .allow_methods([axum::http::Method::GET]),
+        )
         .with_state(shared)
 }
 
@@ -1400,6 +1406,28 @@ mod tests {
         assert_eq!(
             status(rpc_health(State(shared)).await.into_response()),
             StatusCode::OK
+        );
+        let _ = std::fs::remove_dir_all(path);
+    }
+
+    #[tokio::test]
+    async fn any_website_may_read_the_verified_supply() {
+        let path = temp_path("cors");
+        let shared: Shared = Arc::new(RwLock::new(follower(&path)));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}/supply", listener.local_addr().unwrap());
+        tokio::spawn(async move { axum::serve(listener, super::rpc_router(shared)).await });
+        let response = reqwest::Client::new()
+            .get(&url)
+            .header("Origin", "https://a-network.net")
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(
+            response.headers()["access-control-allow-origin"],
+            "*",
+            "{url} answered {}",
+            response.status()
         );
         let _ = std::fs::remove_dir_all(path);
     }

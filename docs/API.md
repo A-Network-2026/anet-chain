@@ -19,6 +19,7 @@ applications use the RPC, with the TypeScript SDK: [DEVELOPER_GUIDE.md](DEVELOPE
 - `GET /network/treasury`
 - `GET /network/capabilities`
 - `GET /network/fee` — fixed network fee rules and whether they apply to the next block
+- `GET /supply` (ANET Core followers, 0.10.0) — native supply as the node verified it: activation and legacy issuance, burned, outstanding, locked, spendable, remaining (`docs/aips/aip-7.md`); any website may read it
 - `GET /identity/nft/id/:identity_id`, `GET /identity/nft/owner/:wallet` — native NFT Identity records
 
 Native DEX API (Layer 1):

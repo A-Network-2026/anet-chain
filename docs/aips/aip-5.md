@@ -3,9 +3,9 @@
 | Field | Value |
 |---|---|
 | Kind | Consensus: a new record kind that moves ANET. Not a soft fork: every node must upgrade before *H* (§3) |
-| Status | Purpose approved by the owner on 2026-12-16 (the website's P2P market); implemented and committed, not released |
+| Status | Accepted: purpose approved by the owner on 2026-12-16; activation at block 60,000 approved on 2026-12-19 with AIP-7 (White Paper v6.0). Released in ANET Core 0.10.0 |
 | Addresses | The P2P market: any wallet sells its Layer 1 ANET to buyers who pay USDT, USDC or wANET on BNB Chain, settled as a cross-chain atomic swap (White Paper v6.0, AIP-7); coins still vesting sell only to buyers with 1,000 sessions |
-| Activation | Mainnet (`anet-private-mainnet-1`): block 60,000, about 16 January 2027, 2,000 blocks after AIP-4 (§4) |
+| Activation | Mainnet (`anet-private-mainnet-1`): block 60,000, about mid-January 2027 (a projection), 2,000 blocks after AIP-4 (§4) |
 | Changes to supply, issuance, fees or vesting | None. A lock pays today's 25,000 ANTS network fee; coins still vesting keep their unlock times (AIP-2) |
 | Implementation | `src/htlc.rs` (rules, records, activation); `src/vesting.rs` (AIP-2), `src/attribution.rs` (AIP-4), `src/ledger.rs` (followers), `src/state.rs` (producer), `src/rpc.rs` and `src/follower.rs` (routes); devnets: `ANET_TEST_AIP5_HEIGHT` |
 
