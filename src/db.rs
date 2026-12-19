@@ -124,6 +124,9 @@ struct LedgerCapabilities {
     has_successful_sessions: bool,
     has_total_sessions: bool,
     has_referred_by: bool,
+    /// `users.l1_activation_hold`: the backend could not confirm that the
+    /// account's wallet can sign, so its rewards wait (never credited to it).
+    has_l1_activation_hold: bool,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -329,6 +332,7 @@ fn genesis_accounts_query(capabilities: &LedgerCapabilities) -> String {
         WHERE wallet_address IS NOT NULL
           AND is_deleted = false
           AND is_banned = false
+          AND activation_hold = false
                     AND effective_sessions >= {MIN_SESSIONS_FOR_ANET}::bigint
         ORDER BY wallet_address ASC
                 "#,
@@ -347,6 +351,7 @@ pub async fn load_eligible_validators(client: &Client) -> Result<Vec<String>> {
         WHERE wallet_address IS NOT NULL
           AND is_deleted = false
           AND is_banned = false
+          AND activation_hold = false
                     AND effective_sessions >= {MIN_SESSIONS_FOR_ANET}::bigint
         ORDER BY wallet_address ASC
                 "#,
@@ -421,7 +426,7 @@ pub async fn load_web2_account(client: &Client, address: &str) -> Result<Option<
             wallet_address,
             effective_sessions AS sessions,
             stored_ants_balance AS ants_balance,
-            (is_deleted = false AND is_banned = false AND effective_sessions >= {MIN_SESSIONS_FOR_ANET}::bigint) AS is_eligible,
+            (is_deleted = false AND is_banned = false AND activation_hold = false AND effective_sessions >= {MIN_SESSIONS_FOR_ANET}::bigint) AS is_eligible,
             {referrals_expr} AS referrals
         FROM ledger
         WHERE wallet_address = $1
@@ -970,6 +975,8 @@ async fn ledger_capabilities(client: &Client) -> Result<LedgerCapabilities> {
                     .await?,
                 has_total_sessions: table_has_column(client, "users", "total_sessions").await?,
                 has_referred_by: table_has_column(client, "users", "referred_by").await?,
+                has_l1_activation_hold: table_has_column(client, "users", "l1_activation_hold")
+                    .await?,
             })
         })
         .await?;
@@ -1072,6 +1079,11 @@ fn build_ledger_query_scoped(
     } else {
         "false"
     };
+    let activation_hold_expr = if capabilities.has_l1_activation_hold {
+        "COALESCE(u.l1_activation_hold, false)"
+    } else {
+        "false"
+    };
     let completed_sessions_filter = counted_sessions_filter(capabilities);
     let (users_source, session_scope) = if single_wallet {
         let users = format!("(SELECT * FROM users u WHERE {wallet_address_expr} = $1)");
@@ -1101,6 +1113,7 @@ fn build_ledger_query_scoped(
                 {stored_ants_balance_expr} AS stored_ants_balance,
                 {is_banned_expr} AS is_banned,
                 {is_deleted_expr} AS is_deleted,
+                {activation_hold_expr} AS activation_hold,
                 COALESCE(sc.completed_sessions, 0)::bigint AS effective_sessions
             FROM {users_source} u
             LEFT JOIN session_counts sc
@@ -2390,6 +2403,7 @@ mod tests {
         has_successful_sessions: true,
         has_total_sessions: true,
         has_referred_by: true,
+        has_l1_activation_hold: true,
     };
 
     #[test]
@@ -2442,5 +2456,21 @@ mod tests {
             .contains("LEAST(stored_ants_balance, 0::bigint) AS ants_balance"));
         // The shared ledger query that every other caller uses is unchanged.
         assert!(!build_ledger_query(&ALL, "SELECT * FROM ledger").contains("reward"));
+    }
+
+    /// A held account (its wallet is not confirmed to sign) is never
+    /// activated nor seated as a validator; its sessions still count.
+    #[test]
+    fn held_accounts_are_neither_activated_nor_validators() {
+        let full = build_ledger_query(&ALL, "SELECT * FROM ledger");
+        assert!(full.contains("COALESCE(u.l1_activation_hold, false) AS activation_hold"));
+        assert!(genesis_accounts_query(&ALL).contains("AND activation_hold = false"));
+        let without = LedgerCapabilities {
+            has_l1_activation_hold: false,
+            ..ALL
+        };
+        assert!(build_ledger_query(&without, "SELECT * FROM ledger")
+            .contains("false AS activation_hold"));
+        assert!(!build_ledger_query(&ALL, "SELECT * FROM ledger").contains("WHERE activation_hold"));
     }
 }
