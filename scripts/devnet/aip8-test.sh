@@ -1,28 +1,36 @@
 #!/usr/bin/env bash
 # AIP-8 devnet test (docs/aips/aip-8.md): retired bootstrap seats and native
 # burns. A producer on a throwaway PostgreSQL with two devnet bootstrap seats
-# (ANET_BOOTSTRAP_VALIDATORS) and a payout wallet (ANET_TEST_AIP8_PAYOUT), a
-# follower of this build (F1) and a follower of the previous release (F0)
+# (ANET_BOOTSTRAP_VALIDATORS), a payout wallet (ANET_TEST_AIP8_PAYOUT) and the
+# first seat's owner wallet (ANET_TEST_AIP8_MOVES; the second seat is burned),
+# a follower of this build (F1) and a follower of the previous release (F0)
 # cross AIP-2, AIP-3, AIP-4 and AIP-5 live in mainnet order, then AIP-8 at a
-# devnet height H8 (ANET_TEST_AIP8_HEIGHT; mainnet ignores both settings).
+# devnet height H8 (ANET_TEST_AIP8_HEIGHT; mainnet ignores these settings).
 # scripts/devnet/aip8-ops.ts drives the wallets with the TypeScript SDK:
-# - fee shares (R1): blocks H8-2 and H8-1 pay each seat its share; blocks H8
-#   and later pay both seats' shares to the payout wallet, with the seats
-#   still in `miners` and at 1,000 sealed sessions;
+# - fee shares (R1): blocks H8-2 and H8-1 pay each seat its share (H8-1's fee
+#   is paid with coins still vesting, so both seats hold vesting coins);
+#   blocks H8 and later pay both seats' shares to the payout wallet, with the
+#   seats still in `miners` and at 1,000 sealed sessions;
 # - the seat retirement (R2): block H8 starts with one SeatRetired record per
-#   seat that burns its balance after block H8-1, coins still vesting
-#   included; no other block retires a seat; the follower's burned_ants rises
-#   by exactly that and GET /supply reconciles;
+#   seat: the first seat's whole balance moved to its owner's wallet with its
+#   unlock dates, the second's burned, coins still vesting included; no other
+#   block retires a seat; burned_ants rises by the burned seat's balance only;
 # - native burns (R3): refused for block H8-2; accepted for unlocked ANET;
 #   refused for coins still vesting, above the balance, for a replayed signed
 #   request and for 0 ANTS, without charging a fee;
+# - supply (R5): issued and remaining capacity never change with a burn;
+#   GET /burns lists every burn (newest first) and sums to /supply's
+#   burned_ants; the producer's /supply and /burns equal the follower's;
+# - a wallet without sessions wraps and unwraps WANET (AIP-7), nothing issued;
+# - AnetScan shows the burn records and the supply section;
 # - nodes: F1 agrees with the producer on every balance; F0 stops at block
 #   H8-1 and keeps serving; a fresh follower of this build verifies the whole
-#   chain, one without the AIP-8 settings rejects block H8; the producer
-#   restarts after H8 and keeps paying the seats' shares to the payout wallet.
+#   chain; followers without the AIP-8 settings, or with another disposition
+#   of the seats, reject block H8; the producer restarts after H8 and keeps
+#   paying the seats' shares to the payout wallet.
 #
 # DEVNET_OLD_NODE names the previous release binary for F0 (such as ANET Core
-# 0.10.1); by default F0 runs this build without the AIP-8 settings.
+# 0.10.0 or 0.10.1); by default F0 runs this build without the AIP-8 settings.
 # Requirements: cargo, node >= 22.18, python3, psql, and PostgreSQL server
 # binaries (initdb, pg_ctl, postgres) on PATH or in $PG_BIN; the SDK's
 # dependencies installed (npm ci in sdk/typescript).
@@ -43,7 +51,9 @@ R=262144 # ANTS recorded per session (0.00262144 ANET)
 A=ANET7BD9723DB3CE4D6BFF7E02F4DEE5B0DCE36C # 1,000 sessions, activated for the burns: its coins still vest
 C=ANETC97F3D380594DB96CB67FF4202BC4E49CA98 # 4,000 sessions, activated first: pays the fees, burns unlocked ANET
 D=ANET3E024279A61F19CC36935094EAA0CAC04CB8 # 1,000 sessions, no mined coins
+L=ANET42BD97D0A859A07529C11F77CCE5B76E0065 # 1,000 sessions, activated before H8: pays block H8-1's fee with coins still vesting
 P=ANET03A7E40395613E2399AFEEC5E8456345E145 # the payout wallet (public test key 5a5edf98…), no sessions
+M=ANET55F4D76633104076B891E2DD56F391EC84BF # the first seat's owner wallet (public test key 1c3edf98…), no sessions
 S1="$(printf 'ANET%036X' $((0x5EA1)))" S2="$(printf 'ANET%036X' $((0x5EA2)))" # the seats; S2 also has mined coins
 FAILED=0
 PASSED=0
@@ -72,7 +82,7 @@ healthy() { for _ in $(seq 1 60); do curl -sf --max-time 3 "$1/health" >/dev/nul
 start_producer() { start producer "$NODE" --bootstrap --start-node --bind 127.0.0.1:18680; healthy "$PRODUCER"; }
 start_f1() { start f1 "$NODE" --follow-peer "$PRODUCER" --expect-chain-id "$CHAIN" --follower-store "$WORK/f1" --rpc-bind 127.0.0.1:18681; }
 start_f0() {
-  start f0 env -u ANET_TEST_AIP8_HEIGHT -u ANET_TEST_AIP8_PAYOUT "$OLD_NODE" --follow-peer "$PRODUCER" \
+  start f0 env -u ANET_TEST_AIP8_HEIGHT -u ANET_TEST_AIP8_PAYOUT -u ANET_TEST_AIP8_MOVES "$OLD_NODE" --follow-peer "$PRODUCER" \
     --expect-chain-id "$CHAIN" --follower-store "$WORK/f0" --rpc-bind 127.0.0.1:18682
 }
 converged() { # the producer is idle and every follower URL serves its head
@@ -132,7 +142,7 @@ export ANET_CHAIN_ID="$CHAIN" PGSSLMODE=disable ANET_EPOCH_SECONDS=2 ANET_WEB2_S
   ANET_GENESIS_PATH="$WORK/producer/genesis.json" ANET_CHAIN_PATH="$WORK/producer/chain.json" \
   ANET_TEST_AMENDMENT_HEIGHT=0 ANET_TEST_VESTING_MONTH_MS="${DEVNET_VESTING_MONTH_MS:-36000}" \
   ANET_SESSION_COMMIT_SECONDS=100000 ANET_SEED_NODES="$PRODUCER" ANET_BOOTSTRAP_VALIDATORS="$S1,$S2" \
-  ANET_TEST_AIP8_PAYOUT="$P"
+  ANET_TEST_AIP8_PAYOUT="$P" ANET_TEST_AIP8_MOVES="$S1=$M"
 unset ANET_TEST_AIP2_HEIGHT ANET_TEST_AIP3_HEIGHT ANET_TEST_AIP4_HEIGHT ANET_TEST_AIP5_HEIGHT ANET_TEST_AIP8_HEIGHT
 
 start_producer || { echo "producer did not start"; exit 2; }
@@ -160,13 +170,17 @@ ops fund
 add_user "$S2" 1000 1
 await_activation "$S2" $((1000 * R)) && pass "seat S2 activated: its coins vest" || fail "S2 not activated: $(activated "$S2")"
 converged "$F1" "$F0" || fail "no convergence after S2's activation"
+# L's coins still vest at H8-1, when it pays a fee with them.
+add_user "$L" 1000 1
+await_activation "$L" $((1000 * R)) && pass "L activated: its coins vest" || fail "L not activated: $(activated "$L")"
+converged "$F1" "$F0" || fail "no convergence after L's activation"
 
 # AIP-8 a few blocks ahead. The producer and F1 restart with the setting; F0,
 # which predates AIP-8, keeps running.
 tip="$(tip_of "$PRODUCER")"
 export ANET_TEST_AIP8_HEIGHT=$((tip + 8))
 H8=$ANET_TEST_AIP8_HEIGHT
-echo "INFO AIP-8 devnet height H8 = $H8 (producer tip $tip); payout wallet $P; seats $S1 $S2"
+echo "INFO AIP-8 devnet height H8 = $H8 (producer tip $tip); payout wallet $P; seats $S1 (moved to $M) $S2 (burned)"
 kill "$PID_producer" "$PID_f1"; sleep 3
 start_producer || { echo "producer did not restart"; exit 2; }
 start_f1
@@ -181,6 +195,8 @@ await_activation "$A" $((1000 * R)) && pass "A activated: all its coins vest" ||
 converged "$F1" || fail "no convergence after A's activation"
 ops burns
 ops compare "after the burns"
+ops unwrap
+ops explorer "$H8"
 
 # The follower of the previous release stopped cleanly at H8.
 ops old "$F0"
@@ -199,6 +215,13 @@ elif grep -q "block $H8 seals a seat retirement before AIP-8 activates" "$WORK/f
   pass "a follower without the AIP-8 settings stops at block $H8 (not a soft fork: every node upgrades before H8)"
 else
   fail "the follower without AIP-8 failed for another reason: $(grep -i error "$WORK/f-none.log" | tail -2)"
+fi
+if (unset ANET_TEST_AIP8_MOVES; "$NODE" --follow-peer "$PRODUCER" --expect-chain-id "$CHAIN" --follower-store "$WORK/f-burn" --follow-once) >"$WORK/f-burn.log" 2>&1; then
+  fail "a follower that burns both seats accepted block $H8"
+elif grep -q "block $H8 retires the bootstrap seats: its record 1 must retire $S1, which holds .* burning them" "$WORK/f-burn.log"; then
+  pass "a follower whose table burns both seats rejects block $H8 (followers require each seat's compiled disposition)"
+else
+  fail "the follower that burns both seats failed for another reason: $(grep -i error "$WORK/f-burn.log" | tail -2)"
 fi
 
 # The producer restarts after H8 (replaying the retirement) and keeps paying the payout wallet.

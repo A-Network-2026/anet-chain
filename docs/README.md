@@ -34,7 +34,7 @@ vulnerabilities privately), [CONTRIBUTING.md](../CONTRIBUTING.md),
 - [aips/aip-3.md](aips/aip-3.md) — AIP-3: followers derive the fee-recipient validator set (owner answers recorded; activation height 53,000, release 0.9.0)
 - [aips/aip-4.md](aips/aip-4.md) — AIP-4: followers attribute every balance change; DEX, wrap, unwrap and export records carry the wallet's signed request (accepted; activation height 58,000, release 0.9.0)
 - [aips/aip-5.md](aips/aip-5.md) — AIP-5: hash time-locked transfers for P2P atomic swaps with BNB Chain (committed, not released; activation height 60,000)
-- [aips/aip-8.md](aips/aip-8.md) — AIP-8: retired bootstrap seats and native burns (draft, awaiting owner approval; implemented, no mainnet height)
+- [aips/aip-8.md](aips/aip-8.md) — AIP-8: retired bootstrap seats, native burns and a burn-proof issuance cap (approved 20 Dec 2026; block 66,000, ANET Core 0.11.0)
 - [AMENDMENT_v4.9_NETWORK_FEE_AND_NFT_IDENTITY.md](AMENDMENT_v4.9_NETWORK_FEE_AND_NFT_IDENTITY.md) — fixed 25,000 ANTS network fee and native NFT Identity records (0.4.0)
 - [AMENDMENT_v5.2_VALUE_RANGE.md](AMENDMENT_v5.2_VALUE_RANGE.md) — value range: amount plus fee at most 21,000,000 ANET in every transaction (0.5.1)
 - [AMENDMENT_v5.3_BLOCK_SIGNING_AUTHORITY.md](AMENDMENT_v5.3_BLOCK_SIGNING_AUTHORITY.md) — block signing authority and the designated successor (0.6.0)

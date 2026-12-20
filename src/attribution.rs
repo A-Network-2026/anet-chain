@@ -713,7 +713,19 @@ impl<'a> Replay<'a> {
             // AIP-8: `burn::Ledger::check_retirement` and `burn::check_burn`
             // check the records; the ANTS leave the wallet and native supply.
             burn::SEAT_RETIRED_EVENT => {
-                self.debit(attr("address")?, number("amount_ants")?, "a seat retirement")?;
+                let (seat, amount) = (attr("address")?, number("amount_ants")?);
+                match attr("disposition")? {
+                    "burn" => self.debit(seat, amount, "a seat retirement")?,
+                    "move" => self.pay(
+                        &Payment {
+                            from: seat.to_owned(),
+                            to: attr("to")?.to_owned(),
+                            amount_ants: amount,
+                        },
+                        "a seat retirement",
+                    )?,
+                    other => bail!("a seat retirement with the disposition {other:?}"),
+                }
             }
             burn::BURN_EVENT => {
                 self.debit(attr("address")?, number("amount_ants")?, "a burn")?;

@@ -665,6 +665,15 @@ struct HtlcRefundRequest {
     id: String,
 }
 
+/// `GET /burns?limit=&offset=` (AIP-8).
+#[derive(Debug, Deserialize, Default)]
+struct BurnsQuery {
+    #[serde(default)]
+    limit: Option<String>,
+    #[serde(default)]
+    offset: Option<String>,
+}
+
 #[derive(Debug, Deserialize, Default)]
 struct HtlcListQuery {
     #[serde(default)]
@@ -1175,6 +1184,8 @@ pub async fn run_server(state: SharedState, bind_addr: SocketAddr) -> Result<()>
         .route("/htlc/refund", post(post_htlc_refund))
         .route("/htlc/:id", get(get_htlc))
         .route("/native/burn", post(post_native_burn))
+        .route("/burns", get(get_burns))
+        .route("/supply", get(get_supply))
         .route("/tokens/anrc20", get(get_anrc20_tokens))
         .route("/tokens/anrc20/:symbol", get(get_anrc20_token))
         .route("/tokens/anrc20/create", post(post_anrc20_create))
@@ -4988,6 +4999,42 @@ async fn post_native_burn(
         .into_response())
 }
 
+/// `GET /supply`: the native supply as this node verified its own blocks,
+/// the same JSON as a follower's (AIP-7 R4; AIP-8: issuance is cumulative).
+async fn get_supply(
+    AxumState(context): AxumState<RpcContext>,
+) -> Result<impl IntoResponse, (StatusCode, Json<ApiError>)> {
+    context
+        .state
+        .read()
+        .await
+        .supply_json()
+        .map(Json)
+        .ok_or_else(|| service_unavailable("the supply ledger of this node is unavailable"))
+}
+
+/// `GET /burns?limit=&offset=` (AIP-8): every burn and seat-retirement
+/// record, newest first, with totals equal to `/supply`'s `burned_ants`.
+async fn get_burns(
+    Query(query): Query<BurnsQuery>,
+    AxumState(context): AxumState<RpcContext>,
+) -> Result<impl IntoResponse, (StatusCode, Json<ApiError>)> {
+    let state = context.state.read().await;
+    let ledger = state
+        .supply_ledger()
+        .ok_or_else(|| service_unavailable("the supply ledger of this node is unavailable"))?;
+    ledger
+        .burns()
+        .json(
+            &state.chain_id,
+            state.blocks.last().map(|block| block.block_height),
+            query.limit.as_deref(),
+            query.offset.as_deref(),
+        )
+        .map(Json)
+        .map_err(bad_request)
+}
+
 /// `POST /htlc/claim` (AIP-5): unsigned and free, from anyone (a keeper).
 /// The preimage is exactly the 32-byte secret, 64 hex characters (either
 /// case, `0x` optional), as the BNB Chain contract takes it; the coins go to
@@ -6131,10 +6178,17 @@ async fn explorer_dashboard(
 ) -> impl IntoResponse {
     let _ = headers;
 
-    let (summary, latest_blocks) = {
+    let (summary, latest_blocks, supply_report) = {
         let state = context.state.read().await;
-        (state.network_summary(), state.latest_blocks(8))
+        (
+            state.network_summary(),
+            state.latest_blocks(8),
+            state
+                .supply_ledger()
+                .map(crate::ledger::LedgerVerifier::report),
+        )
     };
+    let supply_html = render_supply_section(supply_report.as_ref());
 
     let session_committed_count = {
         let state = context.state.read().await;
@@ -6245,7 +6299,7 @@ async fn explorer_dashboard(
             <strong>{epoch_label}</strong>
         </div>
         <div>
-            <span>Activated Supply</span>
+            <span>Wallet Balances (L1)</span>
             <strong>{total_anet} ANET</strong>
         </div>
         <div>
@@ -6270,22 +6324,22 @@ async fn explorer_dashboard(
         format!(
             r#"
     <article class="card stat-card-pro spotlight-card">
-        <div class="detail-kicker">Production Accumulated Output</div>
+        <div class="detail-kicker">Mining Ledger Total (Off-Chain)</div>
         <p class="metric metric-finance"><span class="metric-amount">{accumulated_anet}</span><span class="metric-unit">ANET</span></p>
         <p class="metric-sub mono">{accumulated_ants} ANTS</p>
-        <p class="metric-note">Production-database total mined or worked output across the colony economy.</p>
+        <p class="metric-note">Every reward the app has recorded off-chain, including rewards already activated and rewards of accounts that may never reach 1,000 sessions.</p>
     </article>
     <article class="card stat-card-pro spotlight-card">
-        <div class="detail-kicker">Confirmed Layer 1 Supply</div>
+        <div class="detail-kicker">Wallet Balances (L1)</div>
         <p class="metric metric-finance"><span class="metric-amount">{activated_anet}</span><span class="metric-unit">ANET</span></p>
         <p class="metric-sub mono">{activated_ants} ANTS</p>
-        <p class="metric-note">Already settled into the live Layer 1 ledger and reflected in wallet balances.</p>
+        <p class="metric-note">Native ANET held in Layer 1 wallets. It excludes the ANET in DEX pools and backing WANET; the native supply is under Supply and Burns.</p>
     </article>
     <article class="card stat-card-pro spotlight-card">
-        <div class="detail-kicker">Source Reconciliation Delta</div>
+        <div class="detail-kicker">Off-Chain Ledger vs Wallets</div>
         <p class="metric metric-finance"><span class="metric-amount">{delta_anet}</span><span class="metric-unit">ANET</span></p>
         <p class="metric-sub mono">{delta_ants} ANTS</p>
-        <p class="metric-note">Current difference between production accumulated output and confirmed Layer 1 supply.</p>
+        <p class="metric-note">Not comparable: Layer 1 balances are mostly legacy-era issuance, and mining rewards activate on chain only at 1,000 sessions.</p>
     </article>
     <article class="card stat-card-pro spotlight-card">
         <div class="detail-kicker">Worldwide Worker Base</div>
@@ -6295,7 +6349,7 @@ async fn explorer_dashboard(
     <article class="card stat-card-pro spotlight-card">
         <div class="detail-kicker">Live Mining Activity</div>
         <p class="metric mono">{active_miners}</p>
-        <p class="metric-note">Workers mining now. {online_users} ants online and {eligible_users} workers already halving-eligible.</p>
+        <p class="metric-note">Workers mining now. {online_users} ants online; {eligible_users} accounts with 1,000+ sessions (Genesis Unlock eligible).</p>
     </article>
     <article class="card stat-card-pro spotlight-card">
         <div class="detail-kicker">Sessions To Next Halving</div>
@@ -6331,9 +6385,9 @@ async fn explorer_dashboard(
         )
     } else {
         let supply_note = if summary.used_supply_history_fallback {
-            "Already settled into the Layer 1 activated ledger. Source: chain-history fallback while live account sync is rebuilding."
+            "Native ANET held in Layer 1 wallets. Source: chain-history fallback while live account sync is rebuilding."
         } else {
-            "Already settled into the Layer 1 activated ledger."
+            "Native ANET held in Layer 1 wallets; it excludes the ANET in DEX pools and backing WANET."
         };
 
         let validator_note = if summary.used_validator_history_fallback {
@@ -6365,7 +6419,7 @@ async fn explorer_dashboard(
         format!(
             r#"
     <article class="card stat-card-pro spotlight-card">
-        <div class="detail-kicker">Activated On-Chain Supply</div>
+        <div class="detail-kicker">Wallet Balances (L1)</div>
         <p class="metric metric-finance"><span class="metric-amount">{activated_anet}</span><span class="metric-unit">ANET</span></p>
         <p class="metric-sub mono">{activated_ants} ANTS</p>
         <p class="metric-note">{supply_note}</p>
@@ -6398,9 +6452,9 @@ async fn explorer_dashboard(
         let supply_delta_ants = summary.total_ants.abs_diff(metrics.total_accumulated_ants);
         let supply_delta_anet = format_anet_display(supply_delta_ants);
         let supply_delta_direction = if summary.total_ants >= metrics.total_accumulated_ants {
-            "Layer 1 is ahead of the production accumulation feed"
+            "Layer 1 wallet balances are larger than the off-chain mining ledger (not comparable)"
         } else {
-            "Production accumulation feed is ahead of Layer 1"
+            "The off-chain mining ledger is larger than Layer 1 wallet balances (not comparable)"
         };
         let activated_share = percentage(summary.total_ants, metrics.total_accumulated_ants.max(1));
         let claimed_share = percentage(
@@ -6416,14 +6470,14 @@ async fn explorer_dashboard(
     <article class="card executive-card">
         <p class="eyebrow">Executive Supply View</p>
         <h2>Capital Visibility</h2>
-        <p class="muted">A fast reading layer for investors covering production-db accumulation, confirmed Layer 1 supply, claimed value, and the live worker engine behind the colony.</p>
+        <p class="muted">A fast reading layer for investors covering the off-chain mining ledger, Layer 1 wallet balances, claimed value, and the live worker engine behind the colony.</p>
         <div class="executive-grid">
-            <div><span>Source Delta</span><strong class="mono">{supply_delta_anet} ANET</strong></div>
-            <div><span>Delta Direction</span><strong>{supply_delta_direction}</strong></div>
+            <div><span>Difference (Not Comparable)</span><strong class="mono">{supply_delta_anet} ANET</strong></div>
+            <div><span>Which Is Larger</span><strong>{supply_delta_direction}</strong></div>
         </div>
         <div class="executive-stack">
             <div class="executive-meter">
-                <div class="executive-head"><strong>Confirmed Layer 1 vs production accumulation</strong><span>{activated_share}</span></div>
+                <div class="executive-head"><strong>Wallet balances vs off-chain mining ledger (not comparable)</strong><span>{activated_share}</span></div>
                 <div class="progress-track executive-track"><span style="width: {activated_share};"></span></div>
             </div>
             <div class="executive-meter">
@@ -6802,7 +6856,7 @@ async fn explorer_dashboard(
         })
         .unwrap_or_else(|| {
             format!(
-                "At least {} ANET ({} ANTS) [on-chain confirmed floor; Web2 metrics offline]",
+                "Unavailable while Web2 metrics are offline (Layer 1 wallet balances: {} ANET, {} ANTS)",
                 format_anet_display(summary.total_ants),
                 format_integer(summary.total_ants)
             )
@@ -6832,11 +6886,11 @@ async fn explorer_dashboard(
     </div>
     <div class="details details-strong" style="margin-bottom: 16px;">
         <div>
-            <span>Global User Mined</span>
+            <span>Mining Ledger Total (Off-Chain)</span>
             <strong class="mono break-anywhere">{global_user_mined}</strong>
         </div>
         <div>
-            <span>Activated On-Chain</span>
+            <span>Wallet Balances (L1)</span>
             <strong class="mono break-anywhere">{activated_on_chain}</strong>
         </div>
         <div>
@@ -6891,7 +6945,7 @@ async fn explorer_dashboard(
     <div class="hero-copy">
         <p class="eyebrow">ANET Ant Colony</p>
         <h1>Colony Intelligence Dashboard</h1>
-        <p class="hero-sub muted">A detailed production view for investors and operators, combining activated Layer 1 supply, accumulated worker output, halving readiness, global worker reach, and live colony-group adoption.</p>
+        <p class="hero-sub muted">A detailed production view for investors and operators, combining Layer 1 balances, the off-chain mining ledger, halving readiness, global worker reach, and live colony-group adoption.</p>
         <div class="hero-tags">
             <span class="pill">Genesis Activation</span>
             <span class="pill">TPoW Consensus</span>
@@ -6915,6 +6969,7 @@ async fn explorer_dashboard(
 <section class="grid grid-metrics">
     {investor_cards_html}
 </section>
+{supply_html}
 {executive_panel_html}
 {strategic_sections_html}
 {block_diagnostics_html}
@@ -6927,6 +6982,7 @@ async fn explorer_dashboard(
         chain_id = summary.chain_id,
         hero_metrics_html = hero_metrics_html,
         investor_cards_html = investor_cards_html,
+        supply_html = supply_html,
         executive_panel_html = executive_panel_html,
         strategic_sections_html = strategic_sections_html,
         block_diagnostics_html = block_diagnostics_html,
@@ -7647,7 +7703,7 @@ async fn explorer_api(AxumState(context): AxumState<RpcContext>) -> Html<String>
     let sample_account_link = sample_account
         .as_ref()
         .map(|address| wallet_pill(address))
-        .unwrap_or_else(|| "<span class=\"pill\">No activated wallet yet</span>".to_owned());
+        .unwrap_or_else(|| "<span class=\"pill\">No wallet yet</span>".to_owned());
 
     let body = format!(
         r#"
@@ -7671,6 +7727,8 @@ async fn explorer_api(AxumState(context): AxumState<RpcContext>) -> Html<String>
             <a class="list-row" href="/blocks"><span>GET /blocks</span><span>Latest 128 blocks</span><span>Raw JSON</span><span>Ledger feed</span></a>
             <a class="list-row" href="/explorer/blocks"><span>/explorer/blocks</span><span>Human view</span><span>Styled</span><span>Ledger explorer</span></a>
             <a class="list-row" href="/stats/investor"><span>GET /stats/investor</span><span>Metrics</span><span>Raw JSON</span><span>Investor data</span></a>
+            <a class="list-row" href="/supply"><span>GET /supply</span><span>Native supply</span><span>Raw JSON</span><span>Verified from every block</span></a>
+            <a class="list-row" href="/burns"><span>GET /burns</span><span>Burn records</span><span>Raw JSON</span><span>Burns and seat retirements</span></a>
             <a class="list-row" href="{account_endpoint}"><span>{account_endpoint}</span><span>Wallet state</span><span>Raw JSON</span><span>Account endpoint</span></a>
         </div>
     </article>
@@ -7684,7 +7742,7 @@ async fn explorer_api(AxumState(context): AxumState<RpcContext>) -> Html<String>
             <div><span>Latest Block</span><strong class="mono">{latest_block}</strong></div>
             <div><span>Transfer Block End</span><strong class="mono break-anywhere">{epoch_end}</strong></div>
             <div><span>Transfer Cadence</span><strong class="mono">{epoch_label}</strong></div>
-            <div><span>Activated Supply</span><strong class="mono">{activated_supply}</strong></div>
+            <div><span>Wallet Balances (L1)</span><strong class="mono">{activated_supply}</strong></div>
         </div>
         <div class="account-actions">
             <a class="action-link" href="/explorer/health">Open Health Dashboard</a>
@@ -7707,7 +7765,7 @@ async fn explorer_api(AxumState(context): AxumState<RpcContext>) -> Html<String>
 <section class="card section-surface">
     <div class="section-head"><div><p class="eyebrow">Sample</p><h2>Account Payload</h2></div><a class="action-ghost" href="{account_endpoint}">Open Raw</a></div>
     <div class="tx-result"><pre class="mono break-anywhere">{account_preview}</pre></div>
-    <div class="section-head" style="margin-top: 18px;"><div><p class="eyebrow">Wallet Link</p><h2>Sample Activated Wallet</h2></div></div>
+    <div class="section-head" style="margin-top: 18px;"><div><p class="eyebrow">Wallet Link</p><h2>Sample Wallet</h2></div></div>
     <div class="wallet-list">{sample_account_link}</div>
 </section>
 "#,
@@ -8100,6 +8158,12 @@ async fn explorer_block(
             .collect::<Vec<_>>()
             .join("")
     };
+    let burn_records = crate::burn::records_of(&block).unwrap_or_default();
+    let burns_html = render_burn_section(
+        "Burns and Seat Retirements",
+        "Records of this block that take native ANET out of supply (AIP-8: native burns and retired bootstrap seats; exports; clawbacks), and seat balances moved to their owners' signing wallets.",
+        &burn_records.iter().collect::<Vec<_>>(),
+    );
     let miner_wallets = if block.miners.is_empty() {
         "<p class=\"muted\">No validator wallets were recorded for this block.</p>".to_owned()
     } else {
@@ -8146,6 +8210,7 @@ async fn explorer_block(
     {miner_wallets}
 </section>
 <section class="card section-surface"><div class="section-head"><div><p class="eyebrow">Transfers</p><h2>Worker Transactions</h2></div></div>{transactions}</section>
+{burns_html}
 "#,
             height = block.block_height,
             block_kind = if let Some(ref event) = block.block_event {
@@ -8175,6 +8240,7 @@ async fn explorer_block(
             miner_count = format_integer(block.miners.len() as u64),
             miner_wallets = miner_wallets,
             transactions = transactions,
+            burns_html = burns_html,
         ),
     )))
 }
@@ -8242,10 +8308,18 @@ async fn explorer_account(
     let mut pending_incoming_history = Vec::new();
     let mut pending_outgoing_history = Vec::new();
 
+    let mut burn_records = Vec::new();
     // Scan in place: cloning every block per page view was ~90 MB.
     let state = context.state.read().await;
     for block in &state.blocks {
         let mut touched = false;
+
+        for record in crate::burn::records_of(block).unwrap_or_default() {
+            if record.wallet_or_seat == address || record.to.as_deref() == Some(address.as_str()) {
+                burn_records.push(record);
+                touched = true;
+            }
+        }
 
         if block.miners.iter().any(|miner| miner == &address) {
             validated_blocks = validated_blocks.saturating_add(1);
@@ -8283,6 +8357,12 @@ async fn explorer_account(
         }
     }
     drop(state);
+    burn_records.reverse();
+    let burns_html = render_burn_section(
+        "Burns and Seat Retirements",
+        "Records that burned this wallet's ANET or moved a retired bootstrap seat's balance from or to it (AIP-8), newest first.",
+        &burn_records.iter().collect::<Vec<_>>(),
+    );
 
     for tx in &mempool {
         if tx.from == address {
@@ -8410,6 +8490,7 @@ async fn explorer_account(
         <div><span>Last Chain Activity</span><strong class="mono break-anywhere">{last_activity}</strong></div>
     </div>
 </section>
+{burns_html}
 {incoming_history_html}
 {outgoing_history_html}
 {pending_incoming_html}
@@ -8444,6 +8525,7 @@ async fn explorer_account(
             outgoing_history_html = outgoing_history_html,
             pending_incoming_html = pending_incoming_html,
             pending_outgoing_html = pending_outgoing_html,
+            burns_html = burns_html,
         ),
     )))
 }
@@ -9616,6 +9698,119 @@ const VESTING_CSS: &str = ".vesting .balance-card { position: relative; } \
 /// An (i) button that opens a short explanation.
 fn info_tip(topic: &str, text: &str) -> String {
     format!("<details class=\"info-tip\"><summary aria-label=\"About {topic}\">i</summary><p>{text}</p></details>")
+}
+
+/// What a burn record is, in the explorer's words.
+fn burn_kind_label(kind: &str) -> &'static str {
+    match kind {
+        crate::burn::EXPORT_KIND => "Export (burned for a bridge release)",
+        crate::burn::CLAWBACK_KIND => "Activation clawback",
+        crate::burn::NATIVE_BURN_KIND => "Native burn",
+        crate::burn::SEAT_BURN_KIND => "Seat retired: burned",
+        crate::burn::SEAT_MOVE_KIND => "Seat retired: moved",
+        _ => "Burn",
+    }
+}
+
+/// Burn and seat-retirement records (AIP-8) as explorer rows.
+fn render_burn_rows(records: &[&crate::burn::BurnRecord]) -> String {
+    records
+        .iter()
+        .map(|record| {
+            let destination = record
+                .to
+                .as_deref()
+                .map(|to| format!("<span>to</span><strong>{}</strong>", wallet_link(&escape_html(to))))
+                .unwrap_or_default();
+            let request = record
+                .request_id
+                .as_deref()
+                .map(|id| format!("<span class=\"tx-memo mono\">Signed request {}</span>", escape_html(id)))
+                .unwrap_or_default();
+            let effect = if record.burned() {
+                "burned: left native supply"
+            } else {
+                "moved, not burned"
+            };
+            format!(
+                "<div class=\"tx-row\"><span class=\"pill\">{kind}</span><strong>{wallet}</strong><span>{anet} ANET ({ants} ANTS) {effect}</span>{destination}<a class=\"tx-status confirmed\" href=\"/explorer/blocks/{height}\">Block #{height}</a>{request}</div>",
+                kind = burn_kind_label(record.kind),
+                wallet = wallet_link(&escape_html(&record.wallet_or_seat)),
+                anet = state::format_anet_fixed(record.ants),
+                ants = format_integer(record.ants),
+                height = record.height,
+            )
+        })
+        .collect()
+}
+
+/// A section of burn and seat-retirement records; empty without records.
+fn render_burn_section(title: &str, note: &str, records: &[&crate::burn::BurnRecord]) -> String {
+    if records.is_empty() {
+        return String::new();
+    }
+    format!(
+        r#"
+<section class="card section-surface">
+    <div class="section-head"><div><p class="eyebrow">Supply</p><h2>{title}</h2></div><a class="action-ghost" href="/burns">Burn records JSON</a></div>
+    <p class="muted section-note">{note}</p>
+    {rows}
+</section>"#,
+        rows = render_burn_rows(records),
+    )
+}
+
+/// The verified native supply: what this node's follower ledger computes
+/// from its sealed blocks, as `GET /supply` reports it (AIP-7 R4, AIP-8).
+fn render_supply_section(report: Option<&crate::ledger::LedgerReport>) -> String {
+    let Some(report) = report else {
+        return r#"
+<section class="card section-surface">
+    <div class="section-head"><div><p class="eyebrow">Native Supply (L1)</p><h2>Supply and Burns</h2></div></div>
+    <p class="muted">The verified supply is unavailable on this node. Every ANET Core follower reports it at <span class="mono">/supply</span>.</p>
+</section>"#
+            .to_owned();
+    };
+    let issued = report
+        .activation_credited_ants
+        .saturating_add(report.legacy_issuance_ants);
+    let remaining = report.max_supply_ants.saturating_sub(issued);
+    let reconciles = issued.checked_sub(report.burned_ants) == Some(report.native_supply_ants);
+    let amount = |ants: u64| {
+        format!(
+            "{} ANET ({} ANTS)",
+            format_anet_display(ants),
+            format_integer(ants)
+        )
+    };
+    format!(
+        r#"
+<section class="card section-surface">
+    <div class="section-head"><div><p class="eyebrow">Native Supply (L1)</p><h2>Supply and Burns</h2></div><a class="action-ghost" href="/supply">Supply JSON</a></div>
+    <div class="details details-strong">
+        <div><span>Outstanding</span><strong class="mono break-anywhere">{outstanding}</strong></div>
+        <div><span>Cumulative Burned</span><strong class="mono break-anywhere">{burned}</strong></div>
+        <div><span>Cumulative Issued</span><strong class="mono break-anywhere">{issued}</strong></div>
+        <div><span>Remaining Capacity</span><strong class="mono break-anywhere">{remaining}</strong></div>
+        <div><span>Reconciliation</span><strong>{reconciliation}</strong></div>
+        <div><span>Burn Records</span><strong class="mono"><a class="stat-link" href="/burns">{records}</a></strong></div>
+    </div>
+    <p class="muted section-note">Verified by this node from every sealed block. Issued: mining activation {activation} plus legacy-era issuance {legacy}. Outstanding: wallets, DEX pools and the ANET backing WANET. A burn lowers outstanding, never issued, so it never makes room under the 21,000,000 ANET cap; seat moves are not burns ({moved} moved).</p>
+</section>"#,
+        outstanding = amount(report.native_supply_ants),
+        burned = amount(report.burned_ants),
+        issued = amount(issued),
+        remaining = amount(remaining),
+        reconciliation = if reconciles {
+            "Reconciles: issued − burned = outstanding"
+        } else {
+            "Does not reconcile"
+        },
+        records = format_integer(report.burns.records),
+        activation = amount(report.activation_credited_ants),
+        legacy = amount(report.legacy_issuance_ants),
+        moved = amount(report.burns.moved_ants),
+    )
 }
 
 /// AIP-2, once active: the wallet's locked, unlocked and spendable ANET and

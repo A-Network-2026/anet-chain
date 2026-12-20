@@ -39,6 +39,8 @@ Read endpoints are served by the producer and by follower nodes (marked F).
 | GET | `/network/capabilities`, `/network/consensus` | Published protocol rules |
 | GET | `/network/seeds` (F), `/network/discovery` | Peers |
 | GET | `/node/status` (F only) | Independent verification report |
+| GET | `/supply` (F) | Verified native supply: issued, burned, outstanding, locked, remaining, `reconciles` (followers answer any website) |
+| GET | `/burns?limit=&offset=` (F) | Burn records newest first, totals equal to `/supply`'s `burned_ants` (0.11.0, [API](API.md#supply-and-burn-reports-0110)) |
 | POST | `/transactions` | Signed native ANET transfer |
 | POST | `/tokens/anrc20/create` | Signed token creation |
 | POST | `/tokens/anrc20/mint` | Signed mint (owner) |
@@ -46,7 +48,7 @@ Read endpoints are served by the producer and by follower nodes (marked F).
 | POST | `/domains/register`, `/domains/transfer`, `/domains/resolver`, `/domains/primary` | Signed `.ant` name operations |
 | POST | `/domains/market/list`, `/cancel`, `/buy`, `/bid`, `/settle` | Signed `.ant` marketplace operations |
 | POST | `/htlc/lock`, `/htlc/claim`, `/htlc/refund` | AIP-5: signed lock; unsigned claim (32-byte preimage) and refund ([AIP-5](aips/aip-5.md)) |
-| POST | `/native/burn` | AIP-8 (draft, no mainnet height): signed `native_burn` of the wallet's unlocked ANET, with the network fee ([AIP-8](aips/aip-8.md)) |
+| POST | `/native/burn` | AIP-8 (from block 66,000): signed `native_burn` of the wallet's unlocked ANET, with the network fee ([AIP-8](aips/aip-8.md)) |
 
 Errors return `{"error": "..."}` with HTTP 400 (rule violation), 401 (bad signature or payload mismatch), 404, 409 (replayed nonce) or 503.
 

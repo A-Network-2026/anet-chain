@@ -23,6 +23,7 @@ use crate::{
     domain::{self, DomainRegistry, DomainView},
     events::ChainEvent,
     fee, htlc,
+    ledger::LedgerVerifier,
     nft_identity::{self, IdentityRegistry},
     session_commit::{SessionInclusionProof, SessionTree},
     token::{Anrc20Token, Anrc20TokenView},
@@ -483,6 +484,13 @@ pub struct NodeState {
     /// AIP-8: the fee recipients of the seats and whether they are retired
     /// (`burn::Ledger`).
     aip8: burn::Ledger,
+    /// ANTS that the sealed blocks' records destroyed (`burn::records_of`):
+    /// the cap counts them as issued.
+    destroyed_ants: u64,
+    /// A follower ledger over this node's own blocks, which reports the
+    /// verified supply and burn records (`GET /supply`, `GET /burns`, the
+    /// explorer). `None` if it rejected a block, which it never should.
+    supply: Option<LedgerVerifier>,
 }
 
 /// One sealed or pending operation on a `.ant` name.
@@ -632,6 +640,14 @@ impl NodeState {
         let creator_nfts =
             rebuild_creator_nfts_from_blocks(&blocks, &genesis.chain_id, &nft_identities)?;
         let htlcs = rebuild_htlcs_from_blocks(&blocks, &genesis.chain_id)?;
+        let destroyed_ants = blocks.iter().try_fold(0_u64, |total, block| {
+            let destroyed = burn::records_of(block)?
+                .iter()
+                .filter(|record| record.burned())
+                .fold(0_u64, |sum, record| sum.saturating_add(record.ants));
+            anyhow::Ok(total.saturating_add(destroyed))
+        })?;
+        let supply = verify_own_blocks(&genesis.chain_id, &blocks);
 
         // Load the completed (revealed) migration map so credits to an
         // already-migrated legacy address are forwarded to its signable secp
@@ -703,6 +719,8 @@ impl NodeState {
             vesting_pending,
             validator_set,
             aip8,
+            destroyed_ants,
+            supply,
         })
     }
 
@@ -1159,10 +1177,10 @@ impl NodeState {
         // Running total of all issued ANTS, used to enforce the hard supply cap
         // on-chain as accounts are credited below. The chain validates issuance
         // independently of Web2: even a buggy or compromised Web2 feed can never
-        // mint ANET past `MAX_SUPPLY_ANTS` (21,000,000 ANET).
-        let mut current_supply_ants = self.accounts.values().fold(0_u64, |total, account| {
-            total.saturating_add(account.ants_balance)
-        });
+        // mint ANET past `MAX_SUPPLY_ANTS` (21,000,000 ANET). Issuance is
+        // cumulative: the ANET outstanding plus every ANT ever burned, so a
+        // burn never makes room for new issuance (AIP-8).
+        let mut current_supply_ants = self.cumulative_issuance_ants();
         let mut supply_cap_logged = false;
         let mut over_bound_accounts = 0_usize;
         let mut withheld_ants = 0_u64;
@@ -1498,21 +1516,38 @@ impl NodeState {
     /// All native ANET: wallet balances, DEX pool reserves and the ANET backing
     /// WANET, the same total followers report as `native_supply_ants`.
     pub fn native_supply_ants(&self) -> u64 {
-        let wallets: u128 = self
-            .accounts
-            .values()
-            .map(|account| u128::from(account.ants_balance))
-            .sum();
-        let pools: u128 = self
-            .dex_pools
-            .values()
-            .map(|pool| pool.anet_reserve_ants)
-            .sum();
-        let wanet = self
-            .token_registry
-            .get(WANET_SYMBOL)
-            .map_or(0, |token| u128::from(token.total_supply));
-        u64::try_from(wallets + pools + wanet).unwrap_or(u64::MAX)
+        native_supply_of(&self.accounts, &self.dex_pools, &self.token_registry)
+    }
+
+    /// Cumulative issuance as the 21,000,000 ANET cap counts it: the native
+    /// ANET outstanding, pending operations included, plus every ANT that a
+    /// sealed or pending record destroyed (`cumulative_issuance`).
+    pub fn cumulative_issuance_ants(&self) -> u64 {
+        cumulative_issuance(
+            self.native_supply_ants(),
+            self.destroyed_ants,
+            &self.pending_events,
+        )
+    }
+
+    /// `GET /supply` from this node's own verification of its blocks (the
+    /// follower ledger it runs on them); `None` if it is unavailable.
+    pub fn supply_json(&self) -> Option<serde_json::Value> {
+        let ledger = self.supply.as_ref()?;
+        let mut supply = crate::ledger::supply_json(
+            &self.chain_id,
+            self.blocks.last().map(|block| block.block_height),
+            &ledger.report(),
+        );
+        supply["source"] = serde_json::json!(
+            "ANET Core producer: every sealed block replayed and verified by this node's follower ledger"
+        );
+        Some(supply)
+    }
+
+    /// The follower ledger this node runs on its own blocks.
+    pub fn supply_ledger(&self) -> Option<&LedgerVerifier> {
+        self.supply.as_ref()
     }
 
     pub fn network_summary(&self) -> NetworkSummary {
@@ -3805,6 +3840,12 @@ impl NodeState {
                 &next_accounts,
             )
             .context("refusing to seal a block that breaks the AIP-4 attribution rule")?;
+        // What this block's records destroy: the cap counts it as issued.
+        let destroyed = burn::records_of(&block)
+            .context("refusing to seal a block with an invalid burn record")?
+            .iter()
+            .filter(|record| record.burned())
+            .fold(0_u64, |sum, record| sum.saturating_add(record.ants));
         block.hash = block.compute_hash()?;
 
         if !block.validate_hash()? {
@@ -3837,6 +3878,17 @@ impl NodeState {
         }
         self.blocks.push(block.clone());
         let block_index = self.blocks.len() - 1;
+        self.destroyed_ants = self.destroyed_ants.saturating_add(destroyed);
+        if let Some(ledger) = self.supply.as_mut() {
+            if let Err(error) = ledger.apply(block_index as u64, &block) {
+                tracing::error!(
+                    block_height = block.block_height,
+                    error = %format!("{error:#}"),
+                    "this node's follower ledger rejects its own block; supply reports are off until a restart"
+                );
+                self.supply = None;
+            }
+        }
         for (event_index, event) in block.events.iter().enumerate() {
             if event.event_type == nft_identity::EVENT_TYPE {
                 self.nft_identities
@@ -3890,6 +3942,51 @@ pub async fn bootstrap_chain_store(
 ) -> Result<()> {
     let chain_db = db::connect().await?;
     db::ensure_chain_initialized(chain_db.as_ref(), &genesis.chain_id, genesis.genesis_time).await
+}
+
+/// All native ANET in `accounts`, DEX `pools` and backing WANET: the
+/// outstanding supply followers report as `native_supply_ants`.
+pub(crate) fn native_supply_of(
+    accounts: &HashMap<String, AccountState>,
+    pools: &HashMap<String, DexPool>,
+    tokens: &HashMap<String, Anrc20Token>,
+) -> u64 {
+    let wallets: u128 = accounts
+        .values()
+        .map(|account| u128::from(account.ants_balance))
+        .sum();
+    let pools: u128 = pools.values().map(|pool| pool.anet_reserve_ants).sum();
+    let wanet = tokens
+        .get(WANET_SYMBOL)
+        .map_or(0, |token| u128::from(token.total_supply));
+    u64::try_from(wallets + pools + wanet).unwrap_or(u64::MAX)
+}
+
+/// Cumulative issuance as the producer's 21,000,000 ANET cap counts it
+/// (AIP-8): `outstanding` ANTS plus every ANT that sealed (`destroyed`) or
+/// pending records destroyed. A burn moves ANTS from the first term to the
+/// others, so it never makes room for new issuance.
+pub(crate) fn cumulative_issuance(outstanding: u64, destroyed: u64, pending: &[ChainEvent]) -> u64 {
+    outstanding
+        .saturating_add(destroyed)
+        .saturating_add(burn::destroyed_by(pending))
+}
+
+/// A follower ledger over the producer's own stored blocks, for the supply
+/// and burn reports; `None` (logged) if it rejects one.
+fn verify_own_blocks(chain_id: &str, blocks: &[Block]) -> Option<LedgerVerifier> {
+    let mut ledger = LedgerVerifier::new(chain_id);
+    for (position, block) in blocks.iter().enumerate() {
+        if let Err(error) = ledger.apply(position as u64, block) {
+            tracing::error!(
+                position,
+                error = %format!("{error:#}"),
+                "this node's follower ledger rejects a stored block; supply reports are off"
+            );
+            return None;
+        }
+    }
+    Some(ledger)
 }
 
 fn replay_blocks(

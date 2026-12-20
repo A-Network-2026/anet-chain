@@ -124,6 +124,9 @@ pub struct LedgerReport {
     /// Native ANET that sealed records destroyed (bridge exports, clawbacks,
     /// and from AIP-8's height retired seats and native burns).
     pub burned_ants: u64,
+    /// The burn records behind `burned_ants`, by kind, and the seat moves
+    /// (`GET /burns`).
+    pub burns: burn::BurnTotals,
     /// Native ANET still vesting at the last block's time (AIP-2).
     pub locked_ants: u64,
     /// `epoch_end` of the last verified block.
@@ -132,7 +135,9 @@ pub struct LedgerReport {
 
 /// `GET /supply`: the native supply as this follower verified it. Issued
 /// minus burned equals outstanding unless coins left without a sealed
-/// record before the issuance checkpoint (`reconciles`).
+/// record before the issuance checkpoint (`reconciles`). Issuance is
+/// cumulative: a burn lowers outstanding, never issued, so the remaining
+/// capacity under the 21,000,000 ANET cap never grows (AIP-8).
 pub fn supply_json(
     chain_id: &str,
     height: Option<u64>,
@@ -148,11 +153,16 @@ pub fn supply_json(
         "max_supply_ants": report.max_supply_ants,
         "activation_issued_ants": report.activation_credited_ants,
         "legacy_issuance_ants": report.legacy_issuance_ants,
+        "issued_ants": issued,
         "burned_ants": report.burned_ants,
+        "burned_by_kind": report.burns.by_kind,
+        "burn_records": report.burns.records,
+        "seat_moved_ants": report.burns.moved_ants,
         "outstanding_ants": report.native_supply_ants,
         "locked_ants": report.locked_ants,
         "spendable_ants": report.native_supply_ants.saturating_sub(report.locked_ants),
         "remaining_ants": report.max_supply_ants.saturating_sub(issued),
+        "remaining_basis": "max_supply_ants - issued_ants: cumulative issuance, which burns never lower",
         "reconciles": issued.checked_sub(report.burned_ants) == Some(report.native_supply_ants),
         "source": "ANET Core follower: every block replayed and verified by this node",
     })
@@ -177,7 +187,19 @@ pub struct LedgerVerifier {
     validators: validator_set::Ledger,
     aip4: attribution::Rule,
     aip8: burn::Ledger,
+    /// Every burn and seat-retirement record verified so far (`GET /burns`).
+    burns: burn::BurnIndex,
     report: LedgerReport,
+}
+
+impl std::fmt::Debug for LedgerVerifier {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("LedgerVerifier")
+            .field("chain_id", &self.chain_id)
+            .field("blocks_replayed", &self.report.blocks_replayed)
+            .finish_non_exhaustive()
+    }
 }
 
 struct TokenOp {
@@ -225,6 +247,7 @@ impl LedgerVerifier {
             validators,
             aip4,
             aip8,
+            burns: burn::BurnIndex::default(),
         }
     }
 
@@ -256,6 +279,7 @@ impl LedgerVerifier {
             validators: self.validators.clone(),
             aip4: self.aip4.clone(),
             aip8: self.aip8.clone(),
+            burns: self.burns.clone(),
             report: self.report.clone(),
         }
     }
@@ -286,6 +310,11 @@ impl LedgerVerifier {
 
     pub fn creator_nfts(&self) -> &CreatorNftRegistry {
         &self.creator_nfts
+    }
+
+    /// Every burn and seat-retirement record verified so far.
+    pub fn burns(&self) -> &burn::BurnIndex {
+        &self.burns
     }
 
     pub fn htlcs(&self) -> &htlc::Registry {
@@ -335,6 +364,17 @@ impl LedgerVerifier {
     /// must already have checked the block hash and its link to the previous
     /// block; on error the verifier state must be discarded.
     pub fn apply(&mut self, position: u64, block: &Block) -> Result<()> {
+        self.apply_checked(position, block, true)
+    }
+
+    /// `apply` without the block signing rule: rehearsals of a block that the
+    /// producer has not signed (`docs/aips/aip-8.md` §6).
+    #[cfg(test)]
+    pub(crate) fn apply_unsigned_for_test(&mut self, position: u64, block: &Block) -> Result<()> {
+        self.apply_checked(position, block, false)
+    }
+
+    fn apply_checked(&mut self, position: u64, block: &Block, signed: bool) -> Result<()> {
         let strict = match self.checkpoint {
             Some(checkpoint) if position < checkpoint.position => false,
             Some(checkpoint) if position == checkpoint.position => {
@@ -350,10 +390,13 @@ impl LedgerVerifier {
 
         let activated = check_activation_receipts(block)?;
         self.check_transfers(position, block, strict)?;
-        crate::authority::check(&self.chain_id, position, block).with_context(|| {
-            format!("block at position {position} breaks the block signing rule")
-        })?;
-        let destroyed = recorded_destruction(block)?;
+        if signed {
+            crate::authority::check(&self.chain_id, position, block).with_context(|| {
+                format!("block at position {position} breaks the block signing rule")
+            })?;
+        }
+        let burn_records = burn::records_of(block)?;
+        let destroyed = recorded_destruction(&burn_records)?;
         let touched = touched_accounts(block, self.aip8.rule());
         let before = self.native_total(&touched)?;
         state::validate_amendment_rules(&self.chain_id, block).with_context(|| {
@@ -458,7 +501,8 @@ impl LedgerVerifier {
             bail!("block at position {position} pushes native ANET above the 21,000,000 ANET cap");
         }
         // Gross creation = net change + sealed destruction (bridge exports,
-        // clawbacks), so a mint cannot hide behind a burn in the same block.
+        // clawbacks, AIP-8 burns), so a mint cannot hide behind a burn in the
+        // same block.
         let created = (after + u128::from(destroyed)).saturating_sub(before);
         if created > u128::from(activated) {
             let unexplained = u64::try_from(created - u128::from(activated))
@@ -478,6 +522,17 @@ impl LedgerVerifier {
                 ants: unexplained,
             });
         }
+        // AIP-8: from its height the cap counts cumulative issuance, which
+        // burns never lower, not only the ANET outstanding.
+        let issued = u128::from(self.report.activation_credited_ants)
+            + u128::from(activated)
+            + u128::from(self.report.legacy_issuance_ants);
+        self.aip8
+            .rule()
+            .check_issuance(block.block_height, issued)
+            .with_context(|| {
+                format!("block at position {position} breaks the AIP-8 issuance cap")
+            })?;
 
         self.report.native_supply_ants =
             u64::try_from(native_supply).map_err(|_| anyhow!("native supply overflowed"))?;
@@ -495,6 +550,8 @@ impl LedgerVerifier {
         self.report.tip_time = Some(block.epoch_end.to_rfc3339());
         self.report.blocks_replayed += 1;
         self.aip8.apply_block(block);
+        self.burns.extend(burn_records);
+        self.report.burns = self.burns.totals().clone();
         Ok(())
     }
 
@@ -943,22 +1000,17 @@ fn check_activation_receipts(block: &Block) -> Result<u64> {
     Ok(credited_total)
 }
 
-/// ANTS that the block's sealed records say left native supply.
-fn recorded_destruction(block: &Block) -> Result<u64> {
-    let mut destroyed = 0_u64;
-    for event in &block.events {
-        let amount = match event.event_type.as_str() {
-            "NativeBurned" | burn::SEAT_RETIRED_EVENT | burn::BURN_EVENT => {
-                attr_u64(event, "amount_ants")?
-            }
-            "SessionActivationClawback" => attr_u64(event, "removed_ants")?,
-            _ => continue,
-        };
-        destroyed = destroyed
-            .checked_add(amount)
-            .ok_or_else(|| anyhow!("recorded destruction overflowed"))?;
-    }
-    Ok(destroyed)
+/// ANTS that the block's sealed records say left native supply: its burn
+/// records (`burn::records_of`) except seat moves.
+fn recorded_destruction(records: &[burn::BurnRecord]) -> Result<u64> {
+    records
+        .iter()
+        .filter(|record| record.burned())
+        .try_fold(0_u64, |destroyed, record| {
+            destroyed
+                .checked_add(record.ants)
+                .ok_or_else(|| anyhow!("recorded destruction overflowed"))
+        })
 }
 
 fn touched_accounts(block: &Block, aip8: &burn::Rule) -> HashSet<String> {
@@ -969,6 +1021,14 @@ fn touched_accounts(block: &Block, aip8: &burn::Rule) -> HashSet<String> {
     }
     touched.extend(block.miners.iter().cloned());
     touched.extend(aip8.fee_recipients(block).map(str::to_owned));
+    // A seat retirement's move destination (AIP-8 R2).
+    touched.extend(
+        block
+            .events
+            .iter()
+            .filter(|event| event.event_type == burn::SEAT_RETIRED_EVENT)
+            .filter_map(|event| event.attributes.get("to").cloned()),
+    );
     touched.insert(SYSTEM_FEE_RESERVE_ADDRESS.to_owned());
     touched
 }

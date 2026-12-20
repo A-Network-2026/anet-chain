@@ -743,6 +743,7 @@ fn rpc_router(shared: Shared) -> Router {
         .route("/blocks", get(rpc_blocks))
         .route("/node/status", get(rpc_status))
         .route("/supply", get(rpc_supply))
+        .route("/burns", get(rpc_burns))
         .route("/accounts/eligible", get(rpc_eligible_accounts))
         .route("/accounts/:address", get(rpc_account))
         .route("/tokens/anrc20", get(rpc_tokens))
@@ -916,6 +917,30 @@ async fn rpc_supply(State(shared): State<Shared>) -> Response {
         &ledger.report(),
     ))
     .into_response()
+}
+
+/// `GET /burns?limit=&offset=`: every burn and seat-retirement record this
+/// node verified, newest first, with totals equal to `/supply`'s
+/// `burned_ants` (AIP-8).
+async fn rpc_burns(State(shared): State<Shared>, Query(query): Query<PageQuery>) -> Response {
+    let follower = shared.read().await;
+    let Some(ledger) = follower.ledger.as_ref() else {
+        return (
+            StatusCode::SERVICE_UNAVAILABLE,
+            "the ledger is not verified yet",
+        )
+            .into_response();
+    };
+    let head = head_of(&follower);
+    match ledger.burns().json(
+        &head.chain_id,
+        head.tip_height,
+        query.limit.as_deref(),
+        query.offset.as_deref(),
+    ) {
+        Ok(burns) => Json(burns).into_response(),
+        Err(error) => bad_request(error),
+    }
 }
 
 async fn rpc_account(State(shared): State<Shared>, UrlPath(address): UrlPath<String>) -> Response {
@@ -1411,24 +1436,48 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn any_website_may_read_the_verified_supply() {
+    async fn any_website_may_read_the_verified_supply_and_burns() {
         let path = temp_path("cors");
+        {
+            let store = FollowerStore::open(&path).unwrap();
+            store.set_chain_id(CHAIN).unwrap();
+            store.append(0, &chain(3)).unwrap();
+        }
         let shared: Shared = Arc::new(RwLock::new(follower(&path)));
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let url = format!("http://{}/supply", listener.local_addr().unwrap());
+        let base = format!("http://{}", listener.local_addr().unwrap());
         tokio::spawn(async move { axum::serve(listener, super::rpc_router(shared)).await });
-        let response = reqwest::Client::new()
-            .get(&url)
-            .header("Origin", "https://a-network.net")
+        let client = reqwest::Client::new();
+        let mut answers = Vec::new();
+        for path in ["/supply", "/burns?limit=1&offset=0"] {
+            let url = format!("{base}{path}");
+            let response = client
+                .get(&url)
+                .header("Origin", "https://a-network.net")
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(response.status(), reqwest::StatusCode::OK, "{url}");
+            assert_eq!(
+                response.headers()["access-control-allow-origin"],
+                "*",
+                "{url}"
+            );
+            answers.push(response.json::<serde_json::Value>().await.unwrap());
+        }
+        let (supply, burns) = (&answers[0], &answers[1]);
+        assert_eq!(burns["burned_ants_total"], supply["burned_ants"]);
+        assert_eq!(burns["count"], supply["burn_records"]);
+        assert_eq!(
+            (&burns["limit"], &burns["records"]),
+            (&serde_json::json!(1), &serde_json::json!([]))
+        );
+        let refused = client
+            .get(format!("{base}/burns?limit=ten"))
             .send()
             .await
             .unwrap();
-        assert_eq!(
-            response.headers()["access-control-allow-origin"],
-            "*",
-            "{url} answered {}",
-            response.status()
-        );
+        assert_eq!(refused.status(), reqwest::StatusCode::BAD_REQUEST);
         let _ = std::fs::remove_dir_all(path);
     }
 

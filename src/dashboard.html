@@ -92,6 +92,15 @@ h1 { margin: 0; font-size: clamp(28px, 7.4vw, 36px); line-height: 1.15; font-wei
       <li><span class="row-label">Update <button type="button" class="tip-btn" aria-label="About updates" aria-expanded="false" aria-controls="tip-update"></button></span><span id="update" class="row-value">–</span></li>
     </ul>
   </section>
+  <section class="card" aria-label="Native supply">
+    <ul class="list">
+      <li><span class="row-label">Outstanding <button type="button" class="tip-btn" aria-label="About the supply" aria-expanded="false" aria-controls="tip-supply"></button></span><span id="outstanding" class="row-value">–</span></li>
+      <li><span class="row-label">Burned <button type="button" class="tip-btn" aria-label="About burns" aria-expanded="false" aria-controls="tip-burned"></button></span><span id="burned" class="row-value">–</span></li>
+      <li><span class="row-label">Issued</span><span id="issued" class="row-value">–</span></li>
+      <li><span class="row-label">Remaining capacity</span><span id="remaining" class="row-value">–</span></li>
+      <li><span class="row-label">Reconciles</span><span id="reconciles" class="row-value">–</span></li>
+    </ul>
+  </section>
   <p class="foot"><a href="https://a-network.net" target="_blank" rel="noopener noreferrer">a-network.net</a> · <a href="https://a-network.net/guide/" target="_blank" rel="noopener noreferrer">Guide</a> · <a href="https://github.com/A-Network-2026/anet-chain/blob/main/docs/NODE_OPERATOR_GUIDE.md" target="_blank" rel="noopener noreferrer">Node guide</a></p>
 </main>
 
@@ -127,8 +136,29 @@ h1 { margin: 0; font-size: clamp(28px, 7.4vw, 36px); line-height: 1.15; font-wei
   <ul>
     <li>The blocks this node has checked and stored, from the first block (genesis) on.</li>
     <li>For every block it checks the block's hash and its link to the block before it, the signature of every transaction, and from height 44,677 the signature of the A Network block producer.</li>
-    <li>It replays every account and checks the ledger rules: no ANET is created outside sealed mining activation, and the supply never exceeds 21,000,000 ANET.</li>
+    <li>It replays every account and checks the ledger rules: after the issuance checkpoint (block position 4,777) no ANET is created outside sealed mining activation; the 251.89 ANET issued before it is itemized as legacy issuance. Issuance never exceeds 21,000,000 ANET, and burned ANET never makes room for more.</li>
     <li>A block that fails any check is rejected and never stored, whether it came from the chain archive or from another node.</li>
+  </ul>
+</div>
+
+<div id="tip-supply" class="tip" role="dialog" aria-labelledby="tip-supply-title" tabindex="-1" hidden>
+  <button type="button" class="tip-close" aria-label="Close">×</button>
+  <h3 id="tip-supply-title">Native supply</h3>
+  <ul>
+    <li>Computed by this node from the blocks it verified (<span class="mono">/supply</span>).</li>
+    <li><strong>Outstanding</strong>: native ANET in wallets, DEX pools and backing WANET on Layer 1.</li>
+    <li><strong>Issued</strong>: everything ever issued, mining activation plus legacy-era issuance. Burns never lower it.</li>
+    <li><strong>Remaining capacity</strong>: 21,000,000 ANET minus issued. A burn never makes room for new issuance.</li>
+    <li><strong>Reconciles</strong>: issued minus burned equals outstanding.</li>
+  </ul>
+</div>
+
+<div id="tip-burned" class="tip" role="dialog" aria-labelledby="tip-burned-title" tabindex="-1" hidden>
+  <button type="button" class="tip-close" aria-label="Close">×</button>
+  <h3 id="tip-burned-title">Burned</h3>
+  <ul>
+    <li>Native ANET that sealed records took out of supply for good: exports, activation clawbacks, and from AIP-8 native burns and the retired bootstrap seat.</li>
+    <li>Every record is listed, newest first, at <span class="mono">/burns</span>; their sum is this figure.</li>
   </ul>
 </div>
 
@@ -276,13 +306,32 @@ function render(status) {
   }
 }
 
+// ANTS amounts stay below 2^53, so plain numbers are exact.
+const anet = (ants) => {
+  const value = Number(ants || 0);
+  return Math.floor(value / 1e8).toLocaleString('en-US') + '.' + String(value % 1e8).padStart(8, '0') + ' ANET';
+};
+
+function renderSupply(supply) {
+  if (!supply) return;
+  $('outstanding').textContent = anet(supply.outstanding_ants);
+  $('burned').textContent = anet(supply.burned_ants);
+  $('issued').textContent = anet(supply.issued_ants);
+  $('remaining').textContent = anet(supply.remaining_ants);
+  $('reconciles').textContent = supply.reconciles ? 'Yes' : 'No';
+  $('reconciles').className = 'row-value ' + (supply.reconciles ? 'good' : 'bad');
+}
+
 async function poll() {
-  let status = null;
+  let status = null, supply = null;
   try {
     const response = await fetch('/node/status', { cache: 'no-store' });
     if (response.ok) status = await response.json();
+    const answer = await fetch('/supply', { cache: 'no-store' });
+    if (answer.ok) supply = await answer.json();
   } catch (_) { /* shown as Error */ }
   render(status);
+  renderSupply(supply);
   setTimeout(poll, 5000);
 }
 

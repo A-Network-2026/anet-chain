@@ -11,9 +11,9 @@
 //! and then in the wallet its claim or refund pays. From AIP-8's height a
 //! bootstrap seat's fee share, locked coins included, goes to the chain's
 //! payout wallet, and the block that retires the seats burns their
-//! installments with their balances. Time is the sealing block's
-//! `epoch_end`, so the producer and every follower derive the same
-//! installments from the sealed blocks alone.
+//! installments with their balances, or moves them with their unlock times.
+//! Time is the sealing block's `epoch_end`, so the producer and every
+//! follower derive the same installments from the sealed blocks alone.
 
 use std::{
     collections::{BTreeMap, HashMap, HashSet},
@@ -446,10 +446,26 @@ impl Ledger {
                     );
                 }
             }
-            // AIP-8: a retired seat's balance is burned, coins still vesting
-            // included.
+            // AIP-8: a retired seat's installments leave with its balance:
+            // burned with it, or moved with it keeping their unlock times.
+            // A move carries what the record lists: the installments still
+            // locked, at most the ANTS moved (`Ledger::unlocks`).
             burn::SEAT_RETIRED_EVENT => {
-                self.installments.remove(attr("address"));
+                let Some(mut held) = self.installments.remove(attr("address")) else {
+                    return;
+                };
+                if attr("disposition") == "move" {
+                    let moved = attr("amount_ants").parse().unwrap_or(0);
+                    let over = locked(&held, now_ms).saturating_sub(moved);
+                    take(&mut held, now_ms, over);
+                    held.retain(|unlock, _| *unlock > now_ms);
+                    if !held.is_empty() {
+                        merge(
+                            self.installments.entry(attr("to").to_owned()).or_default(),
+                            held,
+                        );
+                    }
+                }
             }
             // AIP-5: a settled lock's locked coins go to the wallet it pays,
             // with their unlock times.

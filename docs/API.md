@@ -19,7 +19,8 @@ applications use the RPC, with the TypeScript SDK: [DEVELOPER_GUIDE.md](DEVELOPE
 - `GET /network/treasury`
 - `GET /network/capabilities`
 - `GET /network/fee` — fixed network fee rules and whether they apply to the next block
-- `GET /supply` (ANET Core followers, 0.10.0) — native supply as the node verified it: activation and legacy issuance, burned, outstanding, locked, spendable, remaining (`docs/aips/aip-7.md`); any website may read it. From the AIP-8 height `burned_ants` also counts retired bootstrap seats and native burns
+- `GET /supply` (ANET Core followers since 0.10.0, the producer too from 0.11.0) — native supply as the node verified it from every block: issuance, burned, outstanding, locked, spendable, remaining (`docs/aips/aip-7.md`, `docs/aips/aip-8.md`); any website may read a follower's. Fields: [Supply and burn reports](#supply-and-burn-reports-0110)
+- `GET /burns?limit=50&offset=0` (0.11.0, every node) — every sealed record that burned native ANET, newest first, with the retired bootstrap seats' moves; the burned total equals `/supply`'s `burned_ants`. Fields: [Supply and burn reports](#supply-and-burn-reports-0110)
 - `GET /identity/nft/id/:identity_id`, `GET /identity/nft/owner/:wallet` — native NFT Identity records
 
 Native DEX API (Layer 1):
@@ -59,9 +60,63 @@ Hash time-locked transfers API (AIP-5, from block 60,000 on mainnet, see `docs/a
 - `GET /htlc/:id`, `GET /htlc?wallet=&status=` — locks, with `"pending": true` for an operation not yet sealed
 - `GET /accounts/eligible?offset=&limit=` — wallets with 1,000 sealed sessions (the sellers), at every height
 
-Native burns API (AIP-8, draft: no mainnet height yet, see `docs/aips/aip-8.md` §2.4):
+Native burns API (AIP-8, from block 66,000 on mainnet, see `docs/aips/aip-8.md` §2.4):
 
-- `POST /native/burn` — signed (`native_burn`, pays the network fee): `{"wallet", "amount_ants", "auth"}` burns that much of the wallet's unlocked ANET for good (sealed as `AnetBurned`; never an export, so no wANET is released). Coins still vesting cannot be burned. Before the AIP-8 height it answers that AIP-8 is not active
+- `POST /native/burn` — signed (`native_burn`, pays the network fee): `{"wallet", "amount_ants", "auth"}` burns that much of the wallet's unlocked ANET for good (sealed as `AnetBurned`; never an export, so no wANET is released). Payload: `{"route": "native_burn", "wallet", "amount_ants", "network_fee_ants": 25000}`. Answer: `{"wallet", "amount_ants", "ants_balance", "anet_balance", "block_height", "pending": true}`. Coins still vesting cannot be burned (400), nor more than the wallet's unlocked ANTS after the fee and its queued transfers (400); a replayed or stale nonce is 409. Before the AIP-8 height it answers 400 "AIP-8 (native burns) is not active yet: it activates at block 66000"
+
+### Supply and burn reports (0.11.0)
+
+`GET /supply` (unchanged fields kept; new fields marked *0.11.0*):
+
+| Field | Meaning |
+|---|---|
+| `chain_id`, `height`, `block_time` | The chain and the last verified block |
+| `max_supply_ants` | 21,000,000 ANET in ANTS |
+| `activation_issued_ants` | ANTS credited by sealed mining activation |
+| `legacy_issuance_ants` | ANTS issued before the issuance checkpoint (position 4,777), itemized |
+| `issued_ants` *0.11.0* | Cumulative issuance: `activation_issued_ants` + `legacy_issuance_ants`. Burns never lower it |
+| `burned_ants` | Every ANT a sealed record destroyed: exports (`NativeBurned`), activation clawbacks, and from AIP-8 native burns (`AnetBurned`) and the burned bootstrap seat (`SeatRetired`, `disposition: burn`) |
+| `burned_by_kind` *0.11.0* | `burned_ants` by record kind (`export`, `activation_clawback`, `native_burn`, `seat_burn`) |
+| `burn_records` *0.11.0* | Records `GET /burns` lists (seat moves included) |
+| `seat_moved_ants` *0.11.0* | ANTS the retirement block moved from a seat to its owner's wallet (not burned) |
+| `outstanding_ants` | Native ANET that exists: wallets, DEX pool reserves and the ANET backing WANET |
+| `locked_ants`, `spendable_ants` | AIP-2: still vesting; the rest of `outstanding_ants` |
+| `remaining_ants` | `max_supply_ants` − `issued_ants`: what mining may still issue. Burned ANET never makes room for new issuance (from 0.11.0; before, max − activation − legacy, the same value) |
+| `remaining_basis` *0.11.0* | How `remaining_ants` is computed, in words |
+| `reconciles` | `issued_ants` − `burned_ants` = `outstanding_ants` |
+| `source` | The node that verified it: a follower, or the producer's own follower ledger over its sealed blocks |
+
+`GET /burns?limit=&offset=`: `limit` 50 by default, 1 to 500; `offset` 0 by default; 400 if either is
+not a whole number; 503 until the node's ledger is verified.
+
+```json
+{"chain_id": "anet-private-mainnet-1", "height": 66000, "count": 2,
+ "burned_ants_total": 26000, "moved_ants_total": 27000,
+ "burned_by_kind": {"seat_burn": 26000}, "offset": 0, "limit": 50,
+ "records": [
+  {"height": 66000, "block_hash": "…", "kind": "seat_burn",
+   "wallet_or_seat": "ANETE53B24FD164529753D5B2CEA1251D616C923", "ants": 26000,
+   "to": null, "request_id": null, "bridge_burn_id": null, "sealed_at": "2027-…Z"},
+  {"height": 66000, "block_hash": "…", "kind": "seat_move",
+   "wallet_or_seat": "ANET0F4BD255A4B665F4E702DA3508AB2C0FCA44", "ants": 27000,
+   "to": "ANET6944C13C29BAD50748B19D83E7B79CB06CC1", "request_id": null,
+   "bridge_burn_id": null, "sealed_at": "2027-…Z"}]}
+```
+
+(Amounts as of block 50,150; the real ones include the seats' fee shares until block 65,999.)
+`kind`: `export` (`NativeBurned`; `bridge_burn_id` is its `burn_id`), `activation_clawback`
+(`SessionActivationClawback`), `native_burn` (`AnetBurned`; `request_id` is the signed request's
+`action_hash`), `seat_burn` and `seat_move` (`SeatRetired`). Every kind but `seat_move` is a burn;
+`count` and `burned_ants_total` cover all records, not only the page.
+
+Records (AIP-8, from block 66,000):
+
+- `SeatRetired`: `address` (the seat), `disposition` (`burn` or `move`), `to` (a move's destination),
+  `amount_ants` (the seat's whole balance), `locked_ants` and `installments` (`[{"ants", "unlock_ms"}]`,
+  its coins still vesting; a move keeps their dates at the destination). Only in the first block at or
+  above the AIP-8 height, one per bootstrap seat, first in the block.
+- `AnetBurned`: `address`, `amount_ants`, `auth` (the signed `native_burn` request), with its
+  `NetworkFee` record.
 
 Notes:
 

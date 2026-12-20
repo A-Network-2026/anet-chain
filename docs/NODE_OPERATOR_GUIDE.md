@@ -171,6 +171,8 @@ To let other computers sync from you, bind the RPC to a reachable address (for e
 | `GET /blocks?from=N&to=M` | Up to 256 blocks by chain position |
 | `GET /` | Dashboard: one page for a browser (from 0.8.1) |
 | `GET /node/status` | Role, peers, ledger report (supply, issuance, tokens, the AIP heights such as `aip8_height`, `null` while unset); from 0.8.1 also `version` and `target_block_count` (the network's block count, for progress) |
+| `GET /supply` | Native supply verified by this node: issued, burned, outstanding, locked, remaining, `reconciles` ([API](API.md#supply-and-burn-reports-0110)); any website may read it |
+| `GET /burns?limit=&offset=` | From 0.11.0: every burn record (exports, clawbacks, native burns, the retired bootstrap seats' burn and move), newest first; its total equals `/supply`'s `burned_ants` |
 | `GET /accounts/{address}` | Replayed account state; from the AIP-2 height also `locked_ants`, `unlocked_ants` and `unlocks` ([AIP-2](aips/aip-2.md)) |
 | `GET /tokens/anrc20` and `/tokens/anrc20/{symbol}` | Verified token registry |
 | `GET /htlc/{id}` and `/htlc?wallet=&status=` | Verified hash time-locked transfers, the same JSON as the producer's for sealed data ([AIP-5](aips/aip-5.md)) |
