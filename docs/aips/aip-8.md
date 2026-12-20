@@ -343,9 +343,12 @@ and a fee route:
     `mainnet_activates_aip8_at_66000_with_its_compiled_tables`: height 66,000, *P*, *B*, *D*, the fee
     split at 65,999 and 66,000, the cap from 66,000.
   - `rehearse_aip8_on_downloaded_history` (ignored; `ANET_VERIFY_DIR`): §5.
+  - `the_aip8_block_seals_with_a_web2_credit_pending_for_a_seat`: both seats credited in block *H8*
+    (holding fee shares they never activated) keep exactly those credits, the block seals, and from
+    *H8* the producer credits a retired seat nothing more (R6).
   - `follower::tests::any_website_may_read_the_verified_supply_and_burns`: `/supply` and `/burns` over
     HTTP with CORS, totals consistent, 400 for a bad limit.
-- **Full suite** (ANET Core 0.11.0): `cargo test --workspace` 253 + 2 + 2 tests pass;
+- **Full suite** (ANET Core 0.11.0): `cargo test --workspace` 254 + 2 + 2 tests pass;
   `cargo clippy --release --locked --workspace --all-targets -- -D warnings` and `cargo fmt --all
   --check` are clean.
 - **Full-history replay** (`verify_downloaded_history`): all 50,170 mainnet blocks (tip height 50,162,
