@@ -304,6 +304,13 @@ impl Rule {
             .map(|miner| self.fee_recipient(block.block_height, miner))
     }
 
+    /// Producer policy: from *H8* a retired seat takes no new activation
+    /// credit. Its key cannot sign, so the coins would strand; the Web2 row
+    /// stays pending instead.
+    pub fn takes_activation_credit(&self, height: u64, address: &str) -> bool {
+        !(self.is_active(height) && self.seats.iter().any(|seat| seat == address))
+    }
+
     /// What the route answers for the block at `height` before *H8*.
     pub fn check_active(&self, height: u64) -> Result<()> {
         match self.height {
@@ -438,12 +445,16 @@ pub fn retirement_event(
         .attr("installments", installments_json(unlocks))
 }
 
-/// Producer: applies the retirement `records` to the accounts its block
-/// starts from, as `state::debit_anet` and `credit_anet` do (a debit takes
+/// Producer: applies the retirement `records` to `accounts`, the next block's
+/// accounts, as `state::debit_anet` and `credit_anet` do (a debit takes
 /// activated ANTS first; total activated ANTS stay, so the Web2 sync never
-/// credits the burned coins again).
+/// credits the burned coins again). Followers replay the records before the
+/// block's other operations, so a seat spends only the activated ANTS it held
+/// in `sealed`, the accounts after the previous block, never a credit pending
+/// in this block.
 pub fn apply_retirement(
     accounts: &mut HashMap<String, AccountState>,
+    sealed: &HashMap<String, AccountState>,
     records: &[ChainEvent],
 ) -> Result<()> {
     for record in records {
@@ -461,7 +472,8 @@ pub fn apply_retirement(
         account.ants_balance = account.ants_balance.checked_sub(amount).ok_or_else(|| {
             anyhow!("the retired bootstrap seat {seat} cannot lose {amount} ANTS")
         })?;
-        account.activated_ants = account.activated_ants.saturating_sub(amount);
+        let activated = sealed.get(seat).map_or(0, |held| held.activated_ants);
+        account.activated_ants = account.activated_ants.saturating_sub(activated.min(amount));
         if attr("disposition") == "move" {
             let to = attr("to");
             let account = accounts
@@ -994,7 +1006,7 @@ mod tests {
             )
             .unwrap();
             let mut next = self.accounts.clone();
-            apply_retirement(&mut next, &retirement).unwrap();
+            apply_retirement(&mut next, &self.sealed, &retirement).unwrap();
             state::replay_block_incremental(&mut next, &block, fees).unwrap();
             block.account_state_changes = state::post_states(&self.sealed, &next, &block, fees);
             (block, next)
@@ -1308,6 +1320,50 @@ mod tests {
         );
         chain.refused(verdict, "only the first block at or above the AIP-8 height");
         chain.seal(vec![], &miners);
+    }
+
+    #[test]
+    fn the_aip8_block_seals_with_a_web2_credit_pending_for_a_seat() {
+        let [s1, s2] = seats();
+        let (m, d) = (wallet(KEY_M), wallet(KEY_D));
+        let miners = [m.clone(), s1.clone(), s2.clone()];
+        let mut chain = Chain::new(H8 - 2);
+        chain.activate(&m, CREDIT);
+        chain.account(&s1).sessions = 1_000;
+        chain.account(&s2).sessions = 1_000;
+        chain.account(&d).sessions = 1_000;
+        chain.seal(vec![], &miners);
+        // Fee shares: the seats hold more ANTS than they activated.
+        let pay = chain.transfer(KEY_M, &d, ANET);
+        chain.seal(vec![pay], &miners);
+        assert_eq!(chain.height, H8);
+        let (b1, b2) = (chain.balance(&s1), chain.balance(&s2));
+        assert!(b1 > 0 && b2 > 0, "{b1} {b2}");
+        let burned = chain.follower.report().burned_ants;
+
+        // Web2 credits for both seats are pending when the producer seals H8:
+        // the records retire what the seats held after the previous block,
+        // and the credits stay, as followers replay them after the records.
+        chain.activate(&s1, 300);
+        chain.activate(&s2, 500);
+        chain.seal(vec![], &miners);
+        for (seat, credit) in [(&s1, 300), (&s2, 500)] {
+            let account = &chain.sealed[seat];
+            assert_eq!(
+                (account.ants_balance, account.activated_ants),
+                (credit, credit)
+            );
+        }
+        assert_eq!(chain.balance(TEST_MOVE_TO), b1);
+        assert_eq!(chain.follower.report().burned_ants, burned + b2);
+        chain.check_burn_totals();
+
+        // From H8 the producer credits a retired seat nothing more.
+        let rule = chain.aip8.rule();
+        assert!(rule.takes_activation_credit(H8 - 1, &s2));
+        assert!(!rule.takes_activation_credit(H8, &s1));
+        assert!(!rule.takes_activation_credit(H8, &s2));
+        assert!(rule.takes_activation_credit(H8, &m));
     }
 
     #[test]
@@ -1774,7 +1830,7 @@ mod tests {
         )
         .unwrap();
         let mut next = accounts.clone();
-        apply_retirement(&mut next, &records).unwrap();
+        apply_retirement(&mut next, &accounts, &records).unwrap();
         state::replay_block_incremental(&mut next, &block, &rule).unwrap();
         block.account_state_changes = state::post_states(&accounts, &next, &block, &rule);
 

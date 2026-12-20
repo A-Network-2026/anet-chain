@@ -1193,6 +1193,7 @@ impl NodeState {
         // cap; the events only make each activation an explicit, immutable,
         // independently-replayable on-chain record.
         let mut session_events: Vec<ChainEvent> = Vec::new();
+        let next_height = self.next_block_height();
 
         for mut activated in activated_accounts {
             // A credit can only go to an address a wallet can spend from.
@@ -1202,6 +1203,10 @@ impl NodeState {
                 continue;
             }
             active_addresses.insert(activated.address.clone());
+            let credit_open = self
+                .aip8
+                .rule()
+                .takes_activation_credit(next_height, &activated.address);
             let entry = self
                 .accounts
                 .entry(activated.address.clone())
@@ -1222,7 +1227,7 @@ impl NodeState {
             }
 
             let mut credited_delta = 0_u64;
-            if activated.ants_balance > entry.total_activated_ants {
+            if credit_open && activated.ants_balance > entry.total_activated_ants {
                 let requested = activated
                     .ants_balance
                     .checked_sub(entry.total_activated_ants)
@@ -3805,7 +3810,7 @@ impl NodeState {
         )?;
 
         let mut next_accounts = self.accounts.clone();
-        burn::apply_retirement(&mut next_accounts, &retirement)
+        burn::apply_retirement(&mut next_accounts, &self.persisted_accounts, &retirement)
             .context("refusing to seal a block that retires a seat it cannot debit")?;
         apply_block(&mut next_accounts, &block, self.aip8.rule())?;
         block.account_state_changes = post_states(

@@ -188,7 +188,10 @@ insufficient balance, 0 ANTS), 401 (signature or payload), 409 (replayed or stal
   sealed state (`persisted_accounts`), its compiled *D* and the vesting ledger prepared for the block,
   puts them first, applies them (`burn::apply_retirement`: debit, and for a move the credit to the
   destination) and checks the block as followers do (`burn::Ledger::check_retirement`) before signing;
-  its startup replay checks every stored block the same way. The block is labeled "AIP-8: Bootstrap
+  its startup replay checks every stored block the same way. Followers replay the records before the
+  block's other operations, so the debit spends only the activated ANTS the seat held after *H8* − 1:
+  a Web2 credit still pending for a seat when block *H8* is sealed stays in the seat, and the block
+  seals. The block is labeled "AIP-8: Bootstrap
   Seats Retired" when nothing else labels it. A block is sealed only when there is work, so block *H8*
   is whichever block comes next after *H8* − 1.
 - **R3.** `POST /native/burn` checks the height, the signature (`verify_bound_action`, which also
@@ -203,6 +206,9 @@ insufficient balance, 0 ANTS), 401 (signature or payload), 409 (replayed or stal
   destroyed (`state::cumulative_issuance`). A burn moves ANTS from the first term to the second, so the
   room never grows. Before, the room was 21,000,000 ANET minus wallet balances only, which is never
   tighter than this.
+- **R6 (policy, from *H8*).** `sync_activated_accounts` credits no new activation to a retired seat
+  (`burn::Rule::takes_activation_credit`): its key cannot sign, so the coins would strand. The Web2 row
+  stays pending; nothing is minted for it. Followers do not check this: it only withholds credits.
 - **Supply ledger.** The producer runs the follower ledger over its own blocks (at startup, about 2
   seconds for mainnet's history, then on each block it seals) and serves `GET /supply` and `GET /burns`
   from it, so the producer and every follower report the same figures. If that ledger ever rejected a
@@ -388,7 +394,7 @@ and a fee route:
 | It re-issues burned ANET as new activation | Refused by its own cap and rejected by followers from *H8* once cumulative issuance would pass 21,000,000 ANET (R5) |
 | A bridge relayer or vault signer treats a burn as an export | Not possible: they act only on `NativeBurned` with `reason: export` (`anet-vault-signer`), and burns are `AnetBurned` or `SeatRetired` |
 | A wallet burns by mistake | Irreversible by design; the request names the amount and is signed by the wallet. Wallets should confirm |
-| Someone sends ANET to a retired seat after *H8*, or the Web2 sync credits a seat new rewards | Not prevented (R4): those coins are stranded like any coins sent to an address without a key. The seats' total activated ANTS stay, so the retired rewards are never credited again (§9) |
+| Someone sends ANET to a retired seat after *H8*, or the Web2 sync credits a seat new rewards | Transfers are not prevented (R4): those coins are stranded like any coins sent to an address without a key. The producer credits a retired seat no new activation (§2.5 R6), and the seats' total activated ANTS stay, so the retired rewards are never credited again (§9) |
 | The producer's and the followers' views of a seat differ | The chain would stop at *H8*: followers would reject the producer's records. Checked on 20 December 2026 (§1.1, §5); re-check before block 66,000 (§8) |
 | *P*'s or `ANET6944…6CC1`'s key is lost or stolen | Affects only the redirected fee shares, or the moved seat's coins, as for any wallet; changing *P* or *D* needs a new AIP |
 | An old node at *H8* | It stops (§3); it cannot produce blocks, so it stalls rather than forks |
@@ -425,14 +431,15 @@ Decided by the owner on 20 December 2026: AIP-8 approved; *H8* = 66,000; *P* =
 user's seat to that user's signing wallet); the cap counts burns; `/supply` itemizes burns
 (`burned_by_kind`, `GET /burns`).
 
+Decided on 20 December 2026, after the code review: from *H8* the producer credits a retired seat no new
+activation (§2.5 R6), and a credit pending for a seat when block *H8* is sealed stays in the seat (§2.5
+R2), so the block always seals.
+
 Open:
 
-1. **Credits to the seats after *H8*.** Should the producer, as policy, refuse new activation credits
-   to a seat (and the Web2 row of `ANETE53B…`, which has activated 2,000 ANTS, be closed), so no new
-   coins strand there?
-2. **Transfers to the seats.** Should the producer refuse transfers to a seat after *H8* (policy), or
+1. **Transfers to the seats.** Should the producer refuse transfers to a seat after *H8* (policy), or
    should wallets only warn?
-3. **Notice to user 28799** that the seat's balance moves to that account's signing wallet at block
+2. **Notice to user 28799** that the seat's balance moves to that account's signing wallet at block
    66,000.
 
 ## 10. Implementation status
