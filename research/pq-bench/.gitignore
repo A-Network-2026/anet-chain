@@ -1,0 +1,5 @@
+/target/
+# Upstream repositories cloned by run.sh for their known-answer tests.
+/kat-src/
+# Scratch output of run.sh; RESULTS.md keeps the copy that matters.
+/raw-output.txt

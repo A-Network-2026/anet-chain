@@ -87,3 +87,12 @@ targetRules = ["generic-api-key"]
 regexes = [
   '''^032d049b28183a868f3b52be997b8b7f39848eb6d4dd842c5641b3026ed2a0d3ad$''',
 ]
+
+# research/pq-bench/Cargo.lock: the rule reads the crate list line after "libcrux-secrets" as a key.
+# "libcrux-sha3" is a public crates.io package name (dependency metadata), not a secret.
+[[allowlists]]
+description = "Crate name in research/pq-bench/Cargo.lock (public dependency metadata)"
+targetRules = ["generic-api-key"]
+regexes = [
+  '''^libcrux-sha3$''',
+]
