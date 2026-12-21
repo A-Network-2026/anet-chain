@@ -7,9 +7,11 @@ How to build wallets, explorers and applications on the A Network Layer 1.
 | Network | Chain ID | RPC | Notes |
 |---|---|---|---|
 | Mainnet | `anet-private-mainnet-1` | `https://explorer.a-network.net` | Operator producer plus any follower nodes |
+| Testnet | `anet-testnet-1` | `https://testnet.a-network.net` | Free test ANET from the faucet; every mainnet rule from block 1 ([scripts/testnet/README.md](../scripts/testnet/README.md)) |
 | Local devnet | `anet-devnet-1` | `http://127.0.0.1:18080` | `scripts/devnet/multinode-test.sh` |
 
-There is no public testnet. Use the devnet script for integration tests.
+Build and test on the testnet: its coins have no value, and a payload signed for one chain is refused by the
+other. Use the devnet scripts for integration tests that start and stop nodes.
 
 A Network is a fixed-function chain. It has no smart contracts and no EVM or TRON JSON-RPC; any compatibility layer would have to be built and tested separately.
 

@@ -215,3 +215,12 @@ Two more devnet tests use the same setup:
 
 - `scripts/devnet/unlock-boundary-test.sh`: the Genesis Unlock at 998, 999, 1,000 and 1,001 sessions, banned and deleted accounts, a flagged session, a wallet crossing 1,000 while a follower is offline, idle syncs, a database outage and a producer restart; every wallet is credited exactly once and a follower verifies every credit.
 - `scripts/devnet/exchange-sim-test.sh`: the exchange simulator from `docs/EXCHANGE_INTEGRATION_KIT.md`. With `WINDOWS_SSH_HOST=<host>`, a second computer also verifies the resulting chain.
+
+## 12. Testnet
+
+The public testnet (`anet-testnet-1`) runs the same node with its own chain, producer and settings.
+`scripts/testnet/follow.sh` follows it on `127.0.0.1:9091` with a separate store, so it can run next to a
+mainnet node; by hand, load `scripts/testnet/testnet.env` and pass `--follow-peer https://testnet.a-network.net
+--expect-chain-id anet-testnet-1`. Without those settings a node checks testnet blocks without the testnet's
+rules and without its producer's signature. Details:
+[scripts/testnet/README.md](../scripts/testnet/README.md).

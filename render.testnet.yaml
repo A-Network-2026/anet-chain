@@ -1,0 +1,61 @@
+# A Network public testnet (anet-testnet-1): one producer node with its own disk and its own PostgreSQL.
+# Nothing here is shared with mainnet: its own chain id, genesis block, producer key, database and disk.
+# Test ANET has no value. Create it in Render with New > Blueprint and the Blueprint path
+# render.testnet.yaml; the steps, the secret and the costs are in scripts/testnet/README.md.
+# The consensus settings are not here: the image reads them from scripts/testnet/testnet.env.
+services:
+  - type: web
+    name: anet-testnet
+    runtime: docker
+    region: oregon # the node and its database must share a region (private network)
+    plan: 0.5c-512mb # 0.5 CPU, 512 MB (the former Starter plan)
+    dockerfilePath: ./scripts/testnet/Dockerfile
+    dockerContext: .
+    healthCheckPath: /health
+    autoDeployTrigger: "off"
+    domains:
+      - testnet.a-network.net
+    disk:
+      name: anet-testnet-data
+      mountPath: /var/data/anet
+      sizeGB: 1
+    envVars:
+      # The testnet producer key: ~/Downloads/anet-testnet-secrets/producer.key (address
+      # ANETED21F00381C80CF4DE4DABDADF63F384AEEE). The node refuses to start with any other key.
+      - key: ANET_BLOCK_SIGNING_KEY
+        sync: false
+      - key: DATABASE_URL
+        fromDatabase:
+          name: anet-testnet-db
+          property: connectionString
+      # The internal connection string stays on Render's private network.
+      - key: PGSSLMODE
+        value: disable
+      - key: ANET_GENESIS_PATH
+        value: /var/data/anet/config/genesis.json
+      - key: ANET_CHAIN_PATH
+        value: /var/data/anet/data/chain.json
+      # Test ANET the faucet wallet has received in total; raise it and restart to top the faucet up.
+      - key: TESTNET_FAUCET_FUND_ANET
+        value: 10000
+      - key: ANET_EPOCH_SECONDS
+        value: 2
+      - key: ANET_WEB2_SYNC_SECONDS
+        value: 30
+      - key: ANET_SEED_NODES
+        value: https://testnet.a-network.net
+      - key: ANET_PUBLIC_RPC_ENDPOINTS
+        value: https://testnet.a-network.net
+      - key: ANET_EXPLORER_AUTH_REQUIRED
+        value: "false"
+      - key: RUST_LOG
+        value: info
+
+databases:
+  - name: anet-testnet-db
+    region: oregon
+    plan: 0.1c-256mb # 0.1 CPU, 256 MB (the former Basic-256mb plan)
+    diskSizeGB: 1
+    databaseName: anet_testnet
+    user: anet_testnet
+    ipAllowList: [] # internal connections only

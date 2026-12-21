@@ -43,6 +43,10 @@ Everything else is public. The `chain-archive` release of `A-Network-2026/A-Netw
 
 Safeguards: a mainnet node refuses to start a new chain on an empty database or to generate a new genesis configuration, a mainnet producer refuses to start from any genesis configuration other than the pinned one (0.8.5; it is never rewritten, since a restart replays every block from it), and a producer without the authorized key refuses to seal blocks. If the key itself is lost or stolen, the chain continues only through a recovery release that hands authority to the designated successor (`docs/AMENDMENT_v5.3_BLOCK_SIGNING_AUTHORITY.md`).
 
+## Testnet
+The public testnet (`anet-testnet-1`) has its own Blueprint, `render.testnet.yaml`, and shares nothing with
+the services above: its own node, disk, database and producer key. Steps: `scripts/testnet/README.md`.
+
 ## Rollback
 ```bash
 git revert <HASH>
