@@ -1,6 +1,6 @@
 [package]
 name = "anet-private-mainnet"
-version = "0.11.0"
+version = "0.11.1"
 edition = "2021"
 
 [lib]
@@ -32,6 +32,9 @@ tokio-postgres = { version = "0.7", features = ["with-chrono-0_4", "with-serde_j
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter", "fmt"] }
 tower-http = { version = "0.5", features = ["cors", "compression-gzip", "compression-deflate"] }
+# Applies one of two CORS policies per request on the public read routes
+# (src/rpc.rs); axum already builds it into the node.
+tower = { version = "0.5", default-features = false, features = ["util"] }
 # Command-line wallet (docs/CLI_WALLET.md): encrypted keystores, recovery
 # phrases and hidden password entry.
 aes-gcm = { version = "0.10", default-features = false, features = ["aes", "alloc", "zeroize"] }

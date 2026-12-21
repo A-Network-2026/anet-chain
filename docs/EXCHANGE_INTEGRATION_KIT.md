@@ -60,12 +60,13 @@ Only these routes exist; nothing else in this kit is assumed.
 | `GET /accounts/{address}/unlock-status` | producer | whether the wallet may send P2P, swap or bridge; once AIP-2 is active also the four balance fields above |
 | `GET /network/fee` | producer | `active`, `fixed_fee_ants` |
 | `POST /transactions` | producer | broadcast a signed transfer |
+| `GET /transactions/{hash}` | producer, follower | from 0.11.1: the transfer with that `tx_hash`, its block, index in the block, `confirmations`; `status` `confirmed`, or on the producer `pending` while queued |
 | `GET /node/status` | follower | peers and the ledger report: `native_supply_ants`, `activation_credited_ants`, itemized `legacy_issuance` |
 | `GET /network/consensus` | producer | the published rule set |
 | `GET /health` | producer, follower | liveness |
 
-Not available: transaction lookup by hash, a mempool feed, push notifications, address
-validation over RPC, raw broadcast through followers.
+Not available: a mempool feed, push notifications, address validation over RPC, raw broadcast
+through followers.
 
 ## 5. Transfer format and signing
 

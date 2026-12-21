@@ -173,11 +173,18 @@ To let other computers sync from you, bind the RPC to a reachable address (for e
 | `GET /node/status` | Role, peers, ledger report (supply, issuance, tokens, the AIP heights such as `aip8_height`, `null` while unset); from 0.8.1 also `version` and `target_block_count` (the network's block count, for progress) |
 | `GET /supply` | Native supply verified by this node: issued, burned, outstanding, locked, remaining, `reconciles` ([API](API.md#supply-and-burn-reports-0110)); any website may read it |
 | `GET /burns?limit=&offset=` | From 0.11.0: every burn record (exports, clawbacks, native burns, the retired bootstrap seats' burn and move), newest first; its total equals `/supply`'s `burned_ants` |
+| `GET /transactions/{hash}` | From 0.11.1: a transaction or signed action of the verified blocks, with its block, index and confirmations ([API](API.md#explorer-reads-0111)) |
+| `GET /accounts/top?limit=&offset=` | From 0.11.1: every verified account by balance, system addresses included |
+| `GET /stats/daily?days=` | From 0.11.1: blocks, transactions, events, fees and new accounts per UTC day |
 | `GET /accounts/{address}` | Replayed account state; from the AIP-2 height also `locked_ants`, `unlocked_ants` and `unlocks` ([AIP-2](aips/aip-2.md)) |
 | `GET /tokens/anrc20` and `/tokens/anrc20/{symbol}` | Verified token registry |
 | `GET /htlc/{id}` and `/htlc?wallet=&status=` | Verified hash time-locked transfers, the same JSON as the producer's for sealed data ([AIP-5](aips/aip-5.md)) |
 | `GET /accounts/eligible?offset=&limit=` | Wallets with 1,000 sealed sessions, by sessions: ANTS, unlocked ANTS, bootstrap seat |
 | `GET /network/seeds` | This node's peers |
+
+The three 0.11.1 routes read an index the node rebuilds from its verified blocks at every start and
+extends with each new block: about 60 bytes per sealed transaction or signed action, about 0.1 MB for
+mainnet today (1,388 hashes at block 50,724), with no measurable effect on the start-up time.
 
 ## 8. Monitoring
 

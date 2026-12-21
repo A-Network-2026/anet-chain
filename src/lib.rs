@@ -9,6 +9,7 @@ mod bitcoin;
 pub mod block;
 mod bridge_vault;
 mod burn;
+mod chain_index;
 pub mod consensus;
 mod creator_nft;
 pub mod db;

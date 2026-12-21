@@ -32,6 +32,7 @@ use crate::{
     archive,
     authority::MAINNET_CHAIN_ID,
     block::Block,
+    chain_index::{self, ChainIndex, DailyQuery},
     creator_nft::{self, CreatorNftRegistry},
     domain::{self, DomainRegistry},
     htlc,
@@ -215,6 +216,9 @@ struct Follower {
     chain_id: Option<String>,
     expect_chain_id: Option<String>,
     ledger: Option<LedgerVerifier>,
+    /// Read index of the blocks the ledger verified (`chain_index`), built
+    /// and dropped with it.
+    index: ChainIndex,
     tip: Option<Block>,
     peers: Vec<String>,
     peer_status: Vec<PeerStatus>,
@@ -249,6 +253,7 @@ impl Follower {
         self.tip = None;
         self.seen_signed = false;
         self.ledger = self.chain_id.as_deref().map(LedgerVerifier::new);
+        self.index = ChainIndex::default();
         let Some(chain_id) = self.chain_id.clone() else {
             if self.store.block_count() > 0 {
                 self.store.truncate_from(0)?;
@@ -286,10 +291,11 @@ impl Follower {
             self.producer.as_deref(),
             &mut self.seen_signed,
         )?;
-        self.ledger
+        let ledger = self
+            .ledger
             .as_mut()
-            .ok_or_else(|| anyhow!("ledger not initialised"))?
-            .apply(position, block)
+            .ok_or_else(|| anyhow!("ledger not initialised"))?;
+        self.index.apply_verified(ledger, position, block)
     }
 
     /// Compare a peer's advertised head with the local verified chain.
@@ -376,6 +382,7 @@ pub async fn run(config: FollowerConfig) -> Result<()> {
         chain_id: None,
         expect_chain_id: config.expect_chain_id.clone(),
         ledger: None,
+        index: ChainIndex::default(),
         tip: None,
         peers: config.peers.clone(),
         peer_status: Vec::new(),
@@ -395,6 +402,7 @@ pub async fn run(config: FollowerConfig) -> Result<()> {
     tracing::info!(
         store = %config.store_path.display(),
         verified_blocks = follower.store.block_count(),
+        indexed_hashes = follower.index.hash_count(),
         peers = ?follower.peers,
         "follower node starting (read-only replica; never produces blocks)"
     );
@@ -633,6 +641,7 @@ async fn adopt_chain_id(shared: &Shared, chain_id: &str) -> Result<()> {
         follower.store.set_chain_id(chain_id)?;
         follower.chain_id = Some(chain_id.to_owned());
         follower.ledger = Some(LedgerVerifier::new(chain_id));
+        follower.index = ChainIndex::default();
     }
     Ok(())
 }
@@ -744,6 +753,9 @@ fn rpc_router(shared: Shared) -> Router {
         .route("/node/status", get(rpc_status))
         .route("/supply", get(rpc_supply))
         .route("/burns", get(rpc_burns))
+        .route("/transactions/:hash", get(rpc_transaction))
+        .route("/stats/daily", get(rpc_daily_stats))
+        .route("/accounts/top", get(rpc_top_accounts))
         .route("/accounts/eligible", get(rpc_eligible_accounts))
         .route("/accounts/:address", get(rpc_account))
         .route("/tokens/anrc20", get(rpc_tokens))
@@ -769,11 +781,7 @@ fn rpc_router(shared: Shared) -> Router {
         .route("/htlc/:id", get(rpc_htlc))
         .route("/network/seeds", get(rpc_seeds))
         // Read-only public data, so any website may read it (no credentials).
-        .layer(
-            tower_http::cors::CorsLayer::new()
-                .allow_origin(tower_http::cors::Any)
-                .allow_methods([axum::http::Method::GET]),
-        )
+        .layer(crate::rpc::public_cors())
         .with_state(shared)
 }
 
@@ -939,6 +947,80 @@ async fn rpc_burns(State(shared): State<Shared>, Query(query): Query<PageQuery>)
         query.offset.as_deref(),
     ) {
         Ok(burns) => Json(burns).into_response(),
+        Err(error) => bad_request(error),
+    }
+}
+
+/// `GET /transactions/{hash}`: a transaction or signed action of the blocks
+/// this node verified, found with its read index (`chain_index`).
+async fn rpc_transaction(State(shared): State<Shared>, UrlPath(hash): UrlPath<String>) -> Response {
+    let Some(hash) = htlc::normalize_hex32(&hash) else {
+        return bad_request("hash must be 64 hex characters");
+    };
+    let follower = shared.read().await;
+    let count = follower.index.block_count();
+    let found = match follower.index.position(&hash) {
+        None => None,
+        Some(position) => match follower.store.block(position) {
+            Ok(block) => {
+                block.and_then(|block| chain_index::sealed_json(&hash, &block, position, count))
+            }
+            Err(error) => {
+                return (StatusCode::INTERNAL_SERVER_ERROR, error.to_string()).into_response()
+            }
+        },
+    };
+    match found {
+        Some(body) => Json(body).into_response(),
+        None => (
+            StatusCode::NOT_FOUND,
+            Json(serde_json::json!({
+                "error": format!("transaction {hash} not found in the {count} blocks this node verified")
+            })),
+        )
+            .into_response(),
+    }
+}
+
+/// `GET /stats/daily?days=`: totals per UTC day of the verified blocks.
+async fn rpc_daily_stats(
+    State(shared): State<Shared>,
+    Query(query): Query<DailyQuery>,
+) -> Response {
+    let follower = shared.read().await;
+    let chain_id = follower.chain_id.as_deref().unwrap_or_default();
+    let height = follower.tip.as_ref().map(|tip| tip.block_height);
+    match follower
+        .index
+        .daily_json(chain_id, height, query.days.as_deref())
+    {
+        Ok(body) => Json(body).into_response(),
+        Err(error) => bad_request(error),
+    }
+}
+
+/// `GET /accounts/top?limit=&offset=`: the verified accounts by balance.
+async fn rpc_top_accounts(
+    State(shared): State<Shared>,
+    Query(query): Query<PageQuery>,
+) -> Response {
+    let follower = shared.read().await;
+    let Some(ledger) = follower.ledger.as_ref() else {
+        return (
+            StatusCode::SERVICE_UNAVAILABLE,
+            "the ledger is not verified yet",
+        )
+            .into_response();
+    };
+    match chain_index::top_accounts_json(
+        ledger,
+        follower.chain_id.as_deref().unwrap_or_default(),
+        follower.tip.as_ref(),
+        Utc::now().timestamp_millis(),
+        query.limit.as_deref(),
+        query.offset.as_deref(),
+    ) {
+        Ok(body) => Json(body).into_response(),
         Err(error) => bad_request(error),
     }
 }
@@ -1341,10 +1423,14 @@ mod tests {
     use tokio::sync::RwLock;
 
     use axum::{routing::get, Router};
+    use serde_json::{json, Value};
     use sha2::{Digest, Sha256};
 
     use super::{import_archive, rpc_health, Follower, FollowerStore, PeerStatus, Shared};
-    use crate::{archive::tests::tar_gz, block::Block, ledger::LedgerVerifier, state::SyncHead};
+    use crate::{
+        archive::tests::tar_gz, block::Block, events::ChainEvent, ledger::LedgerVerifier,
+        state::SyncHead,
+    };
 
     const CHAIN: &str = "anet-follower-test";
 
@@ -1397,6 +1483,7 @@ mod tests {
             chain_id: None,
             expect_chain_id: None,
             ledger: None,
+            index: super::ChainIndex::default(),
             tip: None,
             peers: Vec::new(),
             peer_status: Vec::new(),
@@ -1478,6 +1565,133 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(refused.status(), reqwest::StatusCode::BAD_REQUEST);
+        let _ = std::fs::remove_dir_all(path);
+    }
+
+    /// `GET` from another website: the status and JSON, once the answer is
+    /// checked to allow that website, without credentials.
+    async fn read_from_any_website(url: String) -> (reqwest::StatusCode, Value) {
+        let response = reqwest::Client::new()
+            .get(url)
+            .header("Origin", "https://example.com")
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(response.headers()["access-control-allow-origin"], "*");
+        assert!(!response
+            .headers()
+            .contains_key("access-control-allow-credentials"));
+        (response.status(), response.json().await.unwrap())
+    }
+
+    /// The 0.11.1 reads as a website calls them: from another origin, with
+    /// `HEAD` and a preflight too.
+    #[tokio::test]
+    async fn any_website_reads_transactions_days_and_top_accounts() {
+        let path = temp_path("reads");
+        let hash = "ab".repeat(32);
+        // Blocks 0 and 1 on 14 Nov 2023 (UTC), block 2 on the 15th; block 1
+        // records the hash.
+        let mut blocks = chain(1);
+        let recorded = ChainEvent::new("AppActivity").with_tx_hash(&hash);
+        for (at, events) in [(1_700_006_380, vec![recorded]), (1_700_006_420, vec![])] {
+            let start = Utc.timestamp_opt(at, 0).unwrap();
+            let previous = blocks.last().unwrap().hash.clone();
+            let block = Block::new(
+                blocks.len() as u64,
+                start,
+                start + Duration::seconds(2),
+                previous,
+                Vec::new(),
+                0,
+                Vec::new(),
+                None,
+                events,
+                HashMap::new(),
+                HashMap::new(),
+                HashMap::new(),
+                Vec::new(),
+                Vec::new(),
+                String::new(),
+                String::new(),
+            );
+            blocks.push(block.unwrap());
+        }
+        {
+            let store = FollowerStore::open(&path).unwrap();
+            store.set_chain_id(CHAIN).unwrap();
+            store.append(0, &blocks).unwrap();
+        }
+        let node = follower(&path);
+        assert_eq!(node.index.hash_count(), 1);
+        let shared: Shared = Arc::new(RwLock::new(node));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        tokio::spawn(async move { axum::serve(listener, super::rpc_router(shared)).await });
+        let read = |path: &str| read_from_any_website(format!("{base}{path}"));
+
+        let lookup = format!("/transactions/0x{}", hash.to_uppercase());
+        let (status, found) = read(&lookup).await;
+        assert_eq!(status, reqwest::StatusCode::OK);
+        assert_eq!(
+            (&found["hash"], &found["kind"]),
+            (&json!(hash), &json!("action"))
+        );
+        assert_eq!(found["events"][0]["event_type"], "AppActivity");
+        assert_eq!(
+            (
+                &found["block_height"],
+                &found["index"],
+                &found["confirmations"]
+            ),
+            (&json!(1), &json!(0), &json!(2))
+        );
+        let (status, missing) = read(&format!("/transactions/{}", "cd".repeat(32))).await;
+        assert_eq!(status, reqwest::StatusCode::NOT_FOUND);
+        assert!(missing["error"].as_str().unwrap().contains("not found"));
+        let (status, _) = read("/transactions/abc").await;
+        assert_eq!(status, reqwest::StatusCode::BAD_REQUEST);
+
+        let (_, daily) = read("/stats/daily?days=7").await;
+        assert_eq!(
+            (&daily["height"], &daily["complete_days"]),
+            (&json!(2), &json!(1))
+        );
+        assert_eq!(
+            daily["days"],
+            json!([
+                {"date": "2023-11-14", "complete": true, "blocks": 2, "transactions": 0,
+                 "events": 1, "fees_ants": 0, "new_accounts": 0},
+                {"date": "2023-11-15", "complete": false, "blocks": 1, "transactions": 0,
+                 "events": 0, "fees_ants": 0, "new_accounts": 0},
+            ])
+        );
+        let (status, _) = read("/stats/daily?days=week").await;
+        assert_eq!(status, reqwest::StatusCode::BAD_REQUEST);
+        let (_, top) = read("/accounts/top?limit=500").await;
+        assert_eq!((&top["total"], &top["limit"]), (&json!(0), &json!(100)));
+
+        let client = reqwest::Client::new();
+        let head = client
+            .head(format!("{base}/stats/daily"))
+            .header("Origin", "https://example.com")
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(head.status(), reqwest::StatusCode::OK);
+        assert_eq!(head.headers()["access-control-allow-origin"], "*");
+        let preflight = client
+            .request(reqwest::Method::OPTIONS, format!("{base}{lookup}"))
+            .header("Origin", "https://example.com")
+            .header("Access-Control-Request-Method", "GET")
+            .header("Access-Control-Request-Headers", "content-type")
+            .send()
+            .await
+            .unwrap();
+        let allowed = |name: &str| preflight.headers()[name].to_str().unwrap().to_lowercase();
+        assert_eq!(allowed("access-control-allow-origin"), "*");
+        assert!(allowed("access-control-allow-methods").contains("head"));
+        assert!(allowed("access-control-allow-headers").contains("content-type"));
         let _ = std::fs::remove_dir_all(path);
     }
 

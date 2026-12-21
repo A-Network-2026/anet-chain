@@ -9,7 +9,7 @@
 - [ ] Confirm `Cargo.toml` version bump is intentional
 - [ ] Run `cargo check` locally — zero errors
 - [ ] Confirm `subtle = "2"` present in Cargo.toml (constant-time key comparison)
-- [ ] Confirm CORS origin is locked to `https://a-network.net` in `src/rpc.rs`
+- [ ] Confirm CORS in `src/rpc.rs`: credentialed routes allow only `https://a-network.net` and `https://www.a-network.net` (`site_origins`); only the `GET` routes of `public_read_routes` answer other origins, with `*` and no credentials (`docs/API.md`, CORS)
 - [ ] Confirm all admin key comparisons use `constant_time_key_eq()` in `src/rpc.rs`
 
 ## Deploy

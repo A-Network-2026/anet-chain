@@ -39,8 +39,11 @@ Read endpoints are served by the producer and by follower nodes (marked F).
 | GET | `/network/capabilities`, `/network/consensus` | Published protocol rules |
 | GET | `/network/seeds` (F), `/network/discovery` | Peers |
 | GET | `/node/status` (F only) | Independent verification report |
-| GET | `/supply` (F) | Verified native supply: issued, burned, outstanding, locked, remaining, `reconciles` (followers answer any website) |
+| GET | `/supply` (F) | Verified native supply: issued, burned, outstanding, locked, remaining, `reconciles` |
 | GET | `/burns?limit=&offset=` (F) | Burn records newest first, totals equal to `/supply`'s `burned_ants` (0.11.0, [API](API.md#supply-and-burn-reports-0110)) |
+| GET | `/transactions/{hash}` (F) | A transaction or signed action by hash: block, index in the block, `status`, confirmations (0.11.1, [API](API.md#explorer-reads-0111)) |
+| GET | `/accounts/top?limit=&offset=` (F) | Every verified account by balance: spendable, locked, sessions, validator, `kind` for system addresses (0.11.1) |
+| GET | `/stats/daily?days=` (F) | Blocks, transactions, events, fees and new accounts per UTC day, with `complete_days` (0.11.1) |
 | POST | `/transactions` | Signed native ANET transfer |
 | POST | `/tokens/anrc20/create` | Signed token creation |
 | POST | `/tokens/anrc20/mint` | Signed mint (owner) |
@@ -51,6 +54,8 @@ Read endpoints are served by the producer and by follower nodes (marked F).
 | POST | `/native/burn` | AIP-8 (from block 66,000): signed `native_burn` of the wallet's unlocked ANET, with the network fee ([AIP-8](aips/aip-8.md)) |
 
 Errors return `{"error": "..."}` with HTTP 400 (rule violation), 401 (bad signature or payload mismatch), 404, 409 (replayed nonce) or 503.
+
+Any website may call the read endpoints from a browser, without credentials: followers answer every route, and from 0.11.1 the producer answers its public read routes, with `access-control-allow-origin: *` ([CORS](API.md#cors-0111)). Writes stay limited to the A Network website.
 
 ## 4. TypeScript SDK
 
@@ -90,6 +95,7 @@ await client.domainAction(privateKeyHex, "ant_list", "mycolony.ant", { kind: "do
 ## 6. Explorer integration
 
 - Read from a follower node you run. Its `/node/status` reports supply, legacy issuance and token verification, all independently computed.
+- From 0.11.1, look up a transaction or signed action with `/transactions/{hash}`, list holders with `/accounts/top` and chart activity with `/stats/daily` ([API](API.md#explorer-reads-0111)).
 - Token events (`TokenTransferred`) carry `op` and, from release 0.2.0, the signed `auth`. Use `verifyAction(JSON.parse(event.attributes.auth), "anrc20_" + op)` to show who authorized each operation.
 - Label the `legacy_issuance` items from `/node/status` as pre-checkpoint history. Do not present them as mining rewards.
 

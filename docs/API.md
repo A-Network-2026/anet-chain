@@ -19,8 +19,11 @@ applications use the RPC, with the TypeScript SDK: [DEVELOPER_GUIDE.md](DEVELOPE
 - `GET /network/treasury`
 - `GET /network/capabilities`
 - `GET /network/fee` — fixed network fee rules and whether they apply to the next block
-- `GET /supply` (ANET Core followers since 0.10.0, the producer too from 0.11.0) — native supply as the node verified it from every block: issuance, burned, outstanding, locked, spendable, remaining (`docs/aips/aip-7.md`, `docs/aips/aip-8.md`); any website may read a follower's. Fields: [Supply and burn reports](#supply-and-burn-reports-0110)
+- `GET /supply` (ANET Core followers since 0.10.0, the producer too from 0.11.0) — native supply as the node verified it from every block: issuance, burned, outstanding, locked, spendable, remaining (`docs/aips/aip-7.md`, `docs/aips/aip-8.md`); any website may read it ([CORS](#cors-0111)). Fields: [Supply and burn reports](#supply-and-burn-reports-0110)
 - `GET /burns?limit=50&offset=0` (0.11.0, every node) — every sealed record that burned native ANET, newest first, with the retired bootstrap seats' moves; the burned total equals `/supply`'s `burned_ants`. Fields: [Supply and burn reports](#supply-and-burn-reports-0110)
+- `GET /transactions/:hash` (0.11.1, every node) — a transaction or signed action by its hash: the record, its block, its index in the block and its status. Fields: [Explorer reads](#explorer-reads-0111)
+- `GET /accounts/top?limit=50&offset=0` (0.11.1, every node) — every verified account by total balance, system addresses included, with the total count. Fields: [Explorer reads](#explorer-reads-0111)
+- `GET /stats/daily?days=30` (0.11.1, every node) — blocks, transactions, events, fees and new accounts per UTC day, and how many of those days are complete. Fields: [Explorer reads](#explorer-reads-0111)
 - `GET /identity/nft/id/:identity_id`, `GET /identity/nft/owner/:wallet` — native NFT Identity records
 
 Native DEX API (Layer 1):
@@ -117,6 +120,123 @@ Records (AIP-8, from block 66,000):
   above the AIP-8 height, one per bootstrap seat, first in the block.
 - `AnetBurned`: `address`, `amount_ants`, `auth` (the signed `native_burn` request), with its
   `NetworkFee` record.
+
+### Explorer reads (0.11.1)
+
+The producer and every follower answer these from the blocks they verified, in the same JSON. A
+node keeps a read index of its blocks (`src/chain_index.rs`): built at startup and updated as each
+block is applied, after the node's follower ledger accepted the block, so it never changes what the
+node accepts. It holds one entry per sealed transaction or signed action (the 32-byte hash and a
+chain position, about 60 bytes with the table's spare capacity) and one per UTC day; the records
+themselves are read from their block. Mainnet at block 50,724: 1,388 hashes and 216 days, about
+0.1 MB; rebuilding it added no measurable time to a follower's 2.3–2.9 s startup re-verification.
+
+`GET /transactions/{hash}`: `hash` is 64 hex digits, either case, `0x` optional. It finds a block
+transaction by its id (its `tx_hash`; for an unsigned system transfer, the SHA-256 of its JSON), and
+a signed action recorded as an event by the hash an event carries: its `tx_hash`, the `action_hash`
+of the signed request it seals (`auth`: ANRC-20, `.ant`, Creator NFT, NFT Identity, HTLC lock,
+native burn, bridge export, and from AIP-4 the DEX records), or the `action_hash` of a `NetworkFee`
+record (before AIP-4 a DEX swap is identified only there).
+
+| Field | Meaning |
+|---|---|
+| `hash` | The hash asked for, in lowercase |
+| `kind` | `transaction` (in the block's `transactions`) or `action` (in its `events` only) |
+| `status` | `confirmed`; the producer also answers `pending` for a transfer or action it accepted for its next block |
+| `block_height`, `block_position`, `block_hash`, `block_time` | The first block that seals it: `block_position` is its chain position (`/blocks?from=&to=&position=true`; early mainnet heights repeat), `block_time` its `epoch_end`. `null` while pending |
+| `index` | Its position in the block's `transactions` (`transaction`) or `events` (`action`: the first event that carries the hash); `null` while pending |
+| `confirmations` | Blocks from that block to the node's tip, both included; 0 while pending |
+| `transaction` | The transaction as sealed, or `null` |
+| `events` | Every event of that block that carries the hash, each with its `index` |
+
+An unknown hash is 404 `{"error": "transaction … not found in the … blocks this node verified"}`, a
+malformed one 400. Mainnet, block 165 (a bridge credit) and a DEX swap at block 48,404:
+
+```json
+{"block_hash": "119bd86b9fffc88622611da5704861317e429bc83b3ddb4fe6918c9818e1a154", "block_height": 165,
+ "block_position": 169, "block_time": "2026-05-31T12:36:28Z", "confirmations": 50564,
+ "events": [{"attributes": {"amount": "986056", "from": "ANET000000000000000000000000000000000000",
+   "symbol": "ANET", "to": "ANETBE1255DB10D0E65B8EF5AA7B606D5177B14F"}, "event_type": "TokenTransferred",
+   "index": 1, "timestamp": "2026-05-31T12:36:26.228510608Z",
+   "tx_hash": "457d2b18ba59615cd4844c4e94fa7c9ae5f3718425132c5663443dde3b254498"}],
+ "hash": "457d2b18ba59615cd4844c4e94fa7c9ae5f3718425132c5663443dde3b254498", "index": 0,
+ "kind": "transaction", "status": "confirmed",
+ "transaction": {"amount_ants": 986056, "chain_id": "anet-private-mainnet-1", "fee_ants": 1000,
+   "from": "ANET000000000000000000000000000000000000",
+   "memo": "bridge:evm:0x403a4feea774e772affbee9c8d9a4d724f537313eda2bb166650f7d481452b03", "nonce": 0,
+   "payload": {}, "timestamp": "2026-05-31T12:36:26.179579869Z",
+   "to": "ANETBE1255DB10D0E65B8EF5AA7B606D5177B14F", "tx_type": "transfer"}}
+```
+
+```json
+{"block_hash": "646c61fa5d3ef36ee08553fefc827f32b0bc1cea96a83cf323157cd34fbea298", "block_height": 48404,
+ "block_position": 48411, "block_time": "2026-12-14T20:39:36Z", "confirmations": 2322,
+ "events": [{"attributes": {"action_hash": "fe2d58fac7772f0f322746407ccdc6d0129ca081771e69af1efee822c765a109",
+   "fee_ants": "25000", "nonce": "1797280771036", "payer": "ANET467DB4EEB1513402D5ACA10A3177FD669CAA",
+   "route": "dex_swap"}, "event_type": "NetworkFee", "index": 1, "timestamp": "2026-12-14T20:39:34.234988161Z"}],
+ "hash": "fe2d58fac7772f0f322746407ccdc6d0129ca081771e69af1efee822c765a109", "index": 1,
+ "kind": "action", "status": "confirmed", "transaction": null}
+```
+
+`GET /accounts/top?limit=&offset=`: every account the node's ledger verified, by total balance, then
+address. `limit` 50 by default, 1 to 100; `offset` 0 by default; 400 if either is not a whole number;
+503 until the ledger is verified. `total` counts every account, not only the page. Nothing is left
+out: addresses no key controls are listed with their `kind`.
+
+| Field | Meaning |
+|---|---|
+| `rank` | 1 for the largest balance |
+| `kind` | `wallet`, `bootstrap_seat` (one of the chain's compiled bootstrap validator seats), or a system address: `fee_reserve` (`__tpow_fee_reserve__`), `htlc_escrow` (`__htlc_escrow__`), `ant_market_escrow` (`__ant_market_escrow__`), `bridge_treasury` (`ANET000…000`, the sender of bridge credits, which nets to zero); `other` for any other name |
+| `ants_balance` | Total native balance in ANTS, locked coins included |
+| `locked_ants`, `spendable_ants` | AIP-2: coins still vesting at the time of the request, and the rest of the balance, as `/supply` counts them (queued transfers are not subtracted) |
+| `sessions` | Sealed session count |
+| `validator` | The address is a fee recipient (`miners`) of the node's last block |
+
+```json
+{"accounts": [
+  {"address": "ANET0F4BD255A4B665F4E702DA3508AB2C0FCA44", "ants_balance": 27000, "kind": "bootstrap_seat",
+   "locked_ants": 0, "rank": 5, "sessions": 1000, "spendable_ants": 27000, "validator": true},
+  {"address": "ANETE53B24FD164529753D5B2CEA1251D616C923", "ants_balance": 26000, "kind": "bootstrap_seat",
+   "locked_ants": 1000, "rank": 6, "sessions": 1000, "spendable_ants": 25000, "validator": true},
+  {"address": "__tpow_fee_reserve__", "ants_balance": 2000, "kind": "fee_reserve", "locked_ants": 0,
+   "rank": 7, "sessions": 0, "spendable_ants": 2000, "validator": false}],
+ "chain_id": "anet-private-mainnet-1", "height": 50725, "limit": 3, "offset": 4, "total": 13}
+```
+
+`GET /stats/daily?days=`: the last `days` UTC days (30 by default, 1 to 90; 400 if not a whole
+number) up to the day of the node's last block, oldest first, from the first block's day on; a day
+without a block is listed with zeros. Per day, by each block's `epoch_end`: `blocks`, `transactions`
+(the blocks' `transactions`), `events`, `fees_ants` (their `total_fees_ants`) and `new_accounts`
+(accounts the ledger first saw in those blocks). A day is `complete` once the node holds a block of a
+later day: blocks never go back in time, so its totals are final. Only the last day can be
+incomplete; `complete_days` counts the others. `block_time` is the `epoch_end` of the last block.
+
+```json
+{"block_time": "2026-12-21T14:00:04Z", "chain_id": "anet-private-mainnet-1", "complete_days": 2,
+ "days": [
+  {"blocks": 347, "complete": true, "date": "2026-12-19", "events": 86469, "fees_ants": 0, "new_accounts": 1, "transactions": 0},
+  {"blocks": 382, "complete": true, "date": "2026-12-20", "events": 789, "fees_ants": 0, "new_accounts": 0, "transactions": 0},
+  {"blocks": 184, "complete": false, "date": "2026-12-21", "events": 399, "fees_ants": 0, "new_accounts": 0, "transactions": 0}],
+ "height": 50725}
+```
+
+### CORS (0.11.1)
+
+- **Public read routes**, on the producer: the chain, ledger and network reads that use no cookie and
+  no admin key (`public_read_routes` in `src/rpc.rs`: `/health`, `/ready`, `/sync/head`, `/blocks…`,
+  `/accounts/…` except the Web2 views, `/transactions/{hash}`, `/stats/daily`, `/supply`, `/burns`,
+  `/network/…`, `/tokens/anrc20…`, `/dex/pools…`, `/htlc…`, `/domains/…`, `/creator-nft/…`,
+  `/identity/nft/…`, `/sessions/…`, `/validators…` and the `/genesis/…` files); on a follower, every
+  route. Any website may read them: `GET`, `HEAD` and their preflights get
+  `access-control-allow-origin: *`, methods `GET` and `HEAD`, headers `accept` and `content-type`, and
+  never `access-control-allow-credentials`, so a browser sends no cookie through them.
+- **Everything else** keeps the credentialed policy of earlier releases: only `https://a-network.net`
+  and `https://www.a-network.net` (plus the local development origins of `CORS_ALLOW_LOCALHOST=true`),
+  with cookies. That covers every `POST` (a `POST` from another origin gets no
+  `access-control-allow-origin`), the admin-key, bridge and wallet-migration routes, the Web2 views
+  (`/web2/…`, `/account/full/…`, `/stats/investor`) and the explorer pages with their sign-in.
+- The website's own origins keep the credentialed answer on the public read routes too: the DEX reads
+  them with `credentials: 'include'`, which a `*` answer would make browsers refuse.
 
 Notes:
 

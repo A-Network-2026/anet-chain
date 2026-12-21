@@ -1,7 +1,7 @@
 use std::{
     collections::HashMap,
     net::SocketAddr,
-    sync::OnceLock,
+    sync::{Arc, OnceLock},
     time::{Duration, Instant},
 };
 
@@ -9,7 +9,9 @@ use anyhow::Result;
 use axum::{
     extract::{DefaultBodyLimit, Path, Query, State as AxumState},
     http::{
-        header::{HeaderName, ACCEPT, CACHE_CONTROL, CONTENT_TYPE, COOKIE, SET_COOKIE, USER_AGENT},
+        header::{
+            HeaderName, ACCEPT, CACHE_CONTROL, CONTENT_TYPE, COOKIE, ORIGIN, SET_COOKIE, USER_AGENT,
+        },
         HeaderMap, HeaderValue, Method, StatusCode,
     },
     response::{Html, IntoResponse, Redirect},
@@ -21,13 +23,14 @@ use sha2::{Digest, Sha256};
 use subtle::ConstantTimeEq;
 use tokio::sync::RwLock;
 use tokio::time::{sleep, timeout};
+use tower::{Layer, ServiceExt};
 use tower_http::{
     compression::CompressionLayer,
-    cors::{AllowOrigin, CorsLayer},
+    cors::{AllowOrigin, Any, CorsLayer},
 };
 
 use crate::{
-    bridge_vault,
+    bridge_vault, chain_index,
     creator_nft::{self, CreatorNftView},
     db,
     domain::{self, DomainView},
@@ -1043,40 +1046,21 @@ struct MiningProofResponse {
 
 pub async fn run_server(state: SharedState, bind_addr: SocketAddr) -> Result<()> {
     let context = RpcContext { state };
-    let allowed_origins = {
-        let mut v: Vec<HeaderValue> = vec![
-            HeaderValue::from_static("https://a-network.net"),
-            HeaderValue::from_static("https://www.a-network.net"),
-        ];
-        // Localhost origins are disabled in production by default.
-        // Set CORS_ALLOW_LOCALHOST=true to re-enable (e.g. for local development).
-        if std::env::var("CORS_ALLOW_LOCALHOST")
-            .map(|s| s.eq_ignore_ascii_case("true"))
-            .unwrap_or(false)
-        {
-            v.push(HeaderValue::from_str("http://localhost:3000").expect("valid header"));
-            v.push(HeaderValue::from_str("http://127.0.0.1:3000").expect("valid header"));
-        }
-        v
-    };
+    let router = with_cors(public_read_routes(), routes(), site_origins())
+        .with_state(context)
+        .layer(CompressionLayer::new());
 
-    let cors = CorsLayer::new()
-        .allow_origin(AllowOrigin::list(allowed_origins))
-        .allow_credentials(true)
-        .allow_methods([Method::GET, Method::POST, Method::OPTIONS])
-        .allow_headers([
-            ACCEPT,
-            CONTENT_TYPE,
-            COOKIE,
-            SET_COOKIE,
-            USER_AGENT,
-            HeaderName::from_static("authorization"),
-            HeaderName::from_static("x-requested-with"),
-        ]);
+    let listener = tokio::net::TcpListener::bind(bind_addr).await?;
+    tracing::info!(address = %bind_addr, "rpc server listening");
+    axum::serve(listener, router).await?;
+    Ok(())
+}
 
-    let router = Router::new()
-        .route("/", get(root))
-        .route("/robots.txt", get(robots_txt))
+/// Public read data (chain, ledger and network reads; `GET` only): no route
+/// here reads a cookie or an admin key. Any website may read them
+/// (`with_cors`).
+fn public_read_routes() -> Router<RpcContext> {
+    Router::new()
         .route("/health", get(health))
         .route("/ready", get(ready))
         .route("/blocks", get(get_blocks))
@@ -1090,8 +1074,6 @@ pub async fn run_server(state: SharedState, bind_addr: SocketAddr) -> Result<()>
             "/accounts/:address/unlock-status",
             get(get_account_unlock_status),
         )
-        .route("/transactions", post(post_transaction))
-        .route("/transaction", post(post_transaction))
         .route("/network/fee", get(get_network_fee))
         .route("/identity/nft/id/:identity_id", get(get_nft_identity_by_id))
         .route(
@@ -1101,6 +1083,59 @@ pub async fn run_server(state: SharedState, bind_addr: SocketAddr) -> Result<()>
         .route("/dex/pools", get(get_dex_pools))
         .route("/dex/pools/:symbol", get(get_dex_pool))
         .route("/dex/pools/:symbol/audit", get(get_dex_pool_audit))
+        .route("/htlc", get(get_htlcs))
+        .route("/htlc/:id", get(get_htlc))
+        .route("/burns", get(get_burns))
+        .route("/supply", get(get_supply))
+        .route("/transactions/:hash", get(get_transaction))
+        .route("/accounts/top", get(get_top_accounts))
+        .route("/stats/daily", get(get_daily_stats))
+        .route("/tokens/anrc20", get(get_anrc20_tokens))
+        .route("/tokens/anrc20/:symbol", get(get_anrc20_token))
+        .route("/domains/name/:name", get(get_domain))
+        .route("/domains/name/:name/history", get(get_domain_history))
+        .route("/domains/reverse/:address", get(get_domain_reverse))
+        .route("/domains/owner/:address", get(get_domains_by_owner))
+        .route("/domains/market", get(get_domain_market))
+        .route("/creator-nft/config", get(get_creator_nft_config))
+        .route("/creator-nft/token/:token_id", get(get_creator_nft_token))
+        .route("/creator-nft/owner/:wallet", get(get_creator_nfts_by_owner))
+        .route(
+            "/creator-nft/creator/:wallet",
+            get(get_creator_nfts_by_creator),
+        )
+        .route("/creator-nft/listings", get(get_creator_nft_listings))
+        .route("/network/seeds", get(get_network_seeds))
+        .route("/network/rpc/endpoints", get(get_public_rpc_endpoints))
+        .route("/network/treasury", get(get_treasury_configuration))
+        .route("/network/capabilities", get(get_network_capabilities))
+        .route("/network/consensus", get(get_network_consensus))
+        .route("/network/discovery", get(get_network_discovery))
+        .route("/sessions/root", get(get_session_root))
+        .route("/sessions/proof/:wallet", get(get_session_proof))
+        .route("/validators/heartbeats", get(get_validator_heartbeats))
+        .route("/validators", get(get_validators))
+        // Revelation Block 0 — public verification endpoints. No auth.
+        // Anyone can fetch the exact bytes that produced the published hash.
+        .route("/genesis/genesis.json", get(genesis_raw_json))
+        .route(
+            "/genesis/producer-config.json",
+            get(producer_genesis_config),
+        )
+        .route("/genesis/genesis.sha256", get(genesis_sha256))
+        .route("/genesis/genesis.sig", get(genesis_signature))
+        .route("/genesis/genesis.pubkey", get(genesis_pubkey))
+        .route("/genesis/manifest.txt", get(genesis_manifest))
+}
+
+/// Every other route: writes, the admin-key, bridge and wallet-migration
+/// routes, Web2 data and the explorer pages with their sign-in.
+fn routes() -> Router<RpcContext> {
+    Router::new()
+        .route("/", get(root))
+        .route("/robots.txt", get(robots_txt))
+        .route("/transactions", post(post_transaction))
+        .route("/transaction", post(post_transaction))
         .route(
             "/admin/bridge/evm/credit",
             post(post_admin_bridge_evm_credit),
@@ -1178,24 +1213,13 @@ pub async fn run_server(state: SharedState, bind_addr: SocketAddr) -> Result<()>
         )
         .route("/dex/swap/quote", post(post_dex_swap_quote))
         .route("/dex/swap/execute", post(post_dex_swap_execute))
-        .route("/htlc", get(get_htlcs))
         .route("/htlc/lock", post(post_htlc_lock))
         .route("/htlc/claim", post(post_htlc_claim))
         .route("/htlc/refund", post(post_htlc_refund))
-        .route("/htlc/:id", get(get_htlc))
         .route("/native/burn", post(post_native_burn))
-        .route("/burns", get(get_burns))
-        .route("/supply", get(get_supply))
-        .route("/tokens/anrc20", get(get_anrc20_tokens))
-        .route("/tokens/anrc20/:symbol", get(get_anrc20_token))
         .route("/tokens/anrc20/create", post(post_anrc20_create))
         .route("/tokens/anrc20/mint", post(post_anrc20_mint))
         .route("/tokens/anrc20/transfer", post(post_anrc20_transfer))
-        .route("/domains/name/:name", get(get_domain))
-        .route("/domains/name/:name/history", get(get_domain_history))
-        .route("/domains/reverse/:address", get(get_domain_reverse))
-        .route("/domains/owner/:address", get(get_domains_by_owner))
-        .route("/domains/market", get(get_domain_market))
         .route("/domains/register", domain_route("ant_register"))
         .route("/domains/transfer", domain_route("ant_transfer"))
         .route("/domains/resolver", domain_route("ant_set_resolver"))
@@ -1205,14 +1229,6 @@ pub async fn run_server(state: SharedState, bind_addr: SocketAddr) -> Result<()>
         .route("/domains/market/buy", domain_route("ant_buy"))
         .route("/domains/market/bid", domain_route("ant_bid"))
         .route("/domains/market/settle", domain_route("ant_settle"))
-        .route("/creator-nft/config", get(get_creator_nft_config))
-        .route("/creator-nft/token/:token_id", get(get_creator_nft_token))
-        .route("/creator-nft/owner/:wallet", get(get_creator_nfts_by_owner))
-        .route(
-            "/creator-nft/creator/:wallet",
-            get(get_creator_nfts_by_creator),
-        )
-        .route("/creator-nft/listings", get(get_creator_nft_listings))
         .route("/creator-nft/mint", creator_nft_route("cnft_mint"))
         .route("/creator-nft/transfer", creator_nft_route("cnft_transfer"))
         .route("/creator-nft/list", creator_nft_route("cnft_list"))
@@ -1230,17 +1246,7 @@ pub async fn run_server(state: SharedState, bind_addr: SocketAddr) -> Result<()>
         .route("/web2/account/:address", get(get_web2_account))
         .route("/account/full/:address", get(get_full_account))
         .route("/stats/investor", get(get_investor_metrics))
-        .route("/network/seeds", get(get_network_seeds))
-        .route("/network/rpc/endpoints", get(get_public_rpc_endpoints))
-        .route("/network/treasury", get(get_treasury_configuration))
-        .route("/network/capabilities", get(get_network_capabilities))
-        .route("/network/consensus", get(get_network_consensus))
-        .route("/network/discovery", get(get_network_discovery))
-        .route("/sessions/root", get(get_session_root))
-        .route("/sessions/proof/:wallet", get(get_session_proof))
-        .route("/validators/heartbeats", get(get_validator_heartbeats))
         .route("/validators/heartbeat", post(post_validator_heartbeat))
-        .route("/validators", get(get_validators))
         .route(
             "/oracle/session-snapshot",
             post(post_session_oracle_snapshot),
@@ -1265,27 +1271,110 @@ pub async fn run_server(state: SharedState, bind_addr: SocketAddr) -> Result<()>
         .route("/explorer/blocks/:height", get(explorer_block))
         .route("/explorer/accounts/:address", get(explorer_account))
         .route("/explorer/domains/:name", get(explorer_domain))
-        // Revelation Block 0 — public verification endpoints. No auth.
-        // Anyone can fetch the exact bytes that produced the published hash.
         .route("/genesis", get(genesis_verification_page))
-        .route("/genesis/genesis.json", get(genesis_raw_json))
-        .route(
-            "/genesis/producer-config.json",
-            get(producer_genesis_config),
-        )
-        .route("/genesis/genesis.sha256", get(genesis_sha256))
-        .route("/genesis/genesis.sig", get(genesis_signature))
-        .route("/genesis/genesis.pubkey", get(genesis_pubkey))
-        .route("/genesis/manifest.txt", get(genesis_manifest))
-        .with_state(context)
-        .layer(axum::middleware::from_fn(refuse_unstorable_json))
-        .layer(cors)
-        .layer(CompressionLayer::new());
+}
 
-    let listener = tokio::net::TcpListener::bind(bind_addr).await?;
-    tracing::info!(address = %bind_addr, "rpc server listening");
-    axum::serve(listener, router).await?;
-    Ok(())
+/// The website's origins: the only ones allowed credentials (cookies).
+fn site_origins() -> Vec<HeaderValue> {
+    let mut origins = vec![
+        HeaderValue::from_static("https://a-network.net"),
+        HeaderValue::from_static("https://www.a-network.net"),
+    ];
+    // Localhost origins are disabled in production by default.
+    // Set CORS_ALLOW_LOCALHOST=true to re-enable (e.g. for local development).
+    if std::env::var("CORS_ALLOW_LOCALHOST")
+        .map(|s| s.eq_ignore_ascii_case("true"))
+        .unwrap_or(false)
+    {
+        origins.push(HeaderValue::from_static("http://localhost:3000"));
+        origins.push(HeaderValue::from_static("http://127.0.0.1:3000"));
+    }
+    origins
+}
+
+/// The website's credentialed policy (cookies), for its own origins only.
+fn site_cors(origins: Vec<HeaderValue>) -> CorsLayer {
+    CorsLayer::new()
+        .allow_origin(AllowOrigin::list(origins))
+        .allow_credentials(true)
+        .allow_methods([Method::GET, Method::POST, Method::OPTIONS])
+        .allow_headers([
+            ACCEPT,
+            CONTENT_TYPE,
+            COOKIE,
+            SET_COOKIE,
+            USER_AGENT,
+            HeaderName::from_static("authorization"),
+            HeaderName::from_static("x-requested-with"),
+        ])
+}
+
+/// Public read data, for any website: `GET` and `HEAD` from any origin, never
+/// with credentials (`access-control-allow-origin: *` and no
+/// `access-control-allow-credentials`), so no cookie or key works through it.
+/// Followers answer every route with it.
+pub(crate) fn public_cors() -> CorsLayer {
+    CorsLayer::new()
+        .allow_origin(Any)
+        .allow_methods([Method::GET, Method::HEAD])
+        .allow_headers([ACCEPT, CONTENT_TYPE])
+}
+
+/// The two policies of the public read routes.
+struct ReadCors {
+    site_origins: Vec<HeaderValue>,
+    site: CorsLayer,
+    public: CorsLayer,
+}
+
+/// Each route under its CORS policy. The public read routes answer reads
+/// (`GET`, `HEAD` and preflights) from any website with `public_cors`, except
+/// from the website's own origins, which keep `site_cors` there too: its DEX
+/// reads them with cookies, which a `*` answer would make browsers refuse.
+/// Everything else (every `POST`, the admin-key, bridge and Web2 routes, the
+/// explorer and its sign-in) keeps `site_cors` alone, as before 0.11.1.
+fn with_cors<S: Clone + Send + Sync + 'static>(
+    public: Router<S>,
+    private: Router<S>,
+    site_origins: Vec<HeaderValue>,
+) -> Router<S> {
+    let site = site_cors(site_origins.clone());
+    let read = Arc::new(ReadCors {
+        site_origins,
+        site: site.clone(),
+        public: public_cors(),
+    });
+    public
+        .layer(axum::middleware::from_fn_with_state(read, read_cors))
+        .merge(
+            private
+                .layer(axum::middleware::from_fn(refuse_unstorable_json))
+                .layer(site),
+        )
+}
+
+async fn read_cors(
+    AxumState(cors): AxumState<Arc<ReadCors>>,
+    request: axum::extract::Request,
+    next: axum::middleware::Next,
+) -> axum::response::Response {
+    let read = matches!(
+        *request.method(),
+        Method::GET | Method::HEAD | Method::OPTIONS
+    );
+    let from_site = request
+        .headers()
+        .get(ORIGIN)
+        .is_some_and(|origin| cors.site_origins.contains(origin));
+    let policy = if read && !from_site {
+        &cors.public
+    } else {
+        &cors.site
+    };
+    match policy.layer(next).oneshot(request).await {
+        Ok(response) => response,
+        Err(never) => match never {},
+    }
 }
 
 fn parse_csv_env_list(key: &str) -> Vec<String> {
@@ -5030,6 +5119,75 @@ async fn get_burns(
             state.blocks.last().map(|block| block.block_height),
             query.limit.as_deref(),
             query.offset.as_deref(),
+        )
+        .map(Json)
+        .map_err(bad_request)
+}
+
+/// `GET /transactions/{hash}` (0.11.1): a transaction or signed action of a
+/// sealed block, found with the read index, else one this node accepted for
+/// its next block (`"status": "pending"`).
+async fn get_transaction(
+    Path(hash): Path<String>,
+    AxumState(context): AxumState<RpcContext>,
+) -> Result<impl IntoResponse, (StatusCode, Json<ApiError>)> {
+    let hash = crate::htlc::normalize_hex32(&hash)
+        .ok_or_else(|| bad_request("hash must be 64 hex characters"))?;
+    let state = context.state.read().await;
+    let index = state
+        .read_index()
+        .ok_or_else(|| service_unavailable("the read index of this node is unavailable"))?;
+    let count = index.block_count();
+    let found = match index.position(&hash) {
+        Some(position) => state
+            .blocks
+            .get(position as usize)
+            .and_then(|block| chain_index::sealed_json(&hash, block, position, count)),
+        None => chain_index::pending_json(&hash, &state.mempool, &state.pending_events),
+    };
+    found.map(Json).ok_or_else(|| {
+        not_found(format!(
+            "transaction {hash} not found in the {count} blocks or the queue of this node"
+        ))
+    })
+}
+
+/// `GET /accounts/top?limit=&offset=` (0.11.1): the accounts this node's
+/// follower ledger verified, by balance, as followers serve them.
+async fn get_top_accounts(
+    Query(query): Query<CreatorNftPageQuery>,
+    AxumState(context): AxumState<RpcContext>,
+) -> Result<impl IntoResponse, (StatusCode, Json<ApiError>)> {
+    let state = context.state.read().await;
+    let ledger = state
+        .supply_ledger()
+        .ok_or_else(|| service_unavailable("the supply ledger of this node is unavailable"))?;
+    chain_index::top_accounts_json(
+        ledger,
+        &state.chain_id,
+        state.blocks.last(),
+        chrono::Utc::now().timestamp_millis(),
+        query.limit.as_deref(),
+        query.offset.as_deref(),
+    )
+    .map(Json)
+    .map_err(bad_request)
+}
+
+/// `GET /stats/daily?days=` (0.11.1): totals per UTC day of the sealed blocks.
+async fn get_daily_stats(
+    Query(query): Query<chain_index::DailyQuery>,
+    AxumState(context): AxumState<RpcContext>,
+) -> Result<impl IntoResponse, (StatusCode, Json<ApiError>)> {
+    let state = context.state.read().await;
+    let index = state
+        .read_index()
+        .ok_or_else(|| service_unavailable("the read index of this node is unavailable"))?;
+    index
+        .daily_json(
+            &state.chain_id,
+            state.blocks.last().map(|block| block.block_height),
+            query.days.as_deref(),
         )
         .map(Json)
         .map_err(bad_request)
@@ -10652,5 +10810,132 @@ mod htlc_request_tests {
             json!(format!("0x{}", "cd".repeat(32)))
         );
         assert_eq!(lock.id, auth.action_hash);
+    }
+}
+
+#[cfg(test)]
+mod cors_tests {
+    use axum::{
+        body::Body,
+        http::{HeaderValue, Method, Request, StatusCode},
+        response::Response,
+        routing::{get, post},
+        Router,
+    };
+    use tower::ServiceExt;
+
+    const SITE: &str = "https://a-network.net";
+    const OTHER: &str = "https://example.com";
+
+    /// A route of each kind under the producer's CORS layering.
+    fn app() -> Router {
+        super::with_cors(
+            Router::new().route("/supply", get(|| async { "{}" })),
+            Router::new()
+                .route("/transactions", post(|| async { "{}" }))
+                .route(
+                    "/explorer/login",
+                    get(|| async { "sign in" }).post(|| async { "signed in" }),
+                ),
+            vec![HeaderValue::from_static(SITE)],
+        )
+    }
+
+    /// `preflight`: the method a browser asks to use, with a JSON body.
+    async fn send(method: Method, path: &str, origin: &str, preflight: Option<&str>) -> Response {
+        let mut request = Request::builder()
+            .method(method)
+            .uri(path)
+            .header("origin", origin);
+        if let Some(method) = preflight {
+            request = request
+                .header("access-control-request-method", method)
+                .header("access-control-request-headers", "content-type");
+        }
+        app()
+            .oneshot(request.body(Body::empty()).unwrap())
+            .await
+            .unwrap()
+    }
+
+    fn header<'a>(response: &'a Response, name: &str) -> Option<&'a str> {
+        response
+            .headers()
+            .get(name)
+            .map(|value| value.to_str().unwrap())
+    }
+
+    #[tokio::test]
+    async fn any_website_reads_the_public_routes_without_credentials() {
+        for (method, preflight) in [
+            (Method::GET, None),
+            (Method::HEAD, None),
+            (Method::OPTIONS, Some("GET")),
+        ] {
+            let response = send(method.clone(), "/supply", OTHER, preflight).await;
+            assert_eq!(response.status(), StatusCode::OK, "{method}");
+            assert_eq!(header(&response, "access-control-allow-origin"), Some("*"));
+            assert_eq!(header(&response, "access-control-allow-credentials"), None);
+        }
+        let preflight = send(Method::OPTIONS, "/supply", OTHER, Some("GET")).await;
+        let allowed = |name| header(&preflight, name).map(str::to_lowercase);
+        assert_eq!(
+            allowed("access-control-allow-methods").as_deref(),
+            Some("get,head")
+        );
+        assert_eq!(
+            allowed("access-control-allow-headers").as_deref(),
+            Some("accept,content-type")
+        );
+    }
+
+    #[tokio::test]
+    async fn other_routes_keep_the_credentialed_policy_of_the_website() {
+        // Another website gets no allowed origin for a `POST`, its preflight
+        // or the explorer sign-in.
+        for (method, path, preflight) in [
+            (Method::POST, "/supply", None),
+            (Method::POST, "/transactions", None),
+            (Method::OPTIONS, "/transactions", Some("POST")),
+            (Method::GET, "/explorer/login", None),
+            (Method::POST, "/explorer/login", None),
+        ] {
+            let response = send(method, path, OTHER, preflight).await;
+            assert_eq!(
+                header(&response, "access-control-allow-origin"),
+                None,
+                "{path}"
+            );
+        }
+        // The website keeps its credentialed answers on every route, the
+        // public ones too: its DEX reads them with cookies.
+        for (method, path, preflight) in [
+            (Method::GET, "/supply", None),
+            (Method::OPTIONS, "/supply", Some("GET")),
+            (Method::POST, "/transactions", None),
+            (Method::OPTIONS, "/transactions", Some("POST")),
+            (Method::GET, "/explorer/login", None),
+        ] {
+            let response = send(method, path, SITE, preflight).await;
+            assert_eq!(
+                header(&response, "access-control-allow-origin"),
+                Some(SITE),
+                "{path}"
+            );
+            assert_eq!(
+                header(&response, "access-control-allow-credentials"),
+                Some("true"),
+                "{path}"
+            );
+        }
+    }
+
+    #[test]
+    fn the_producer_routes_merge_without_overlaps() {
+        let _ = super::with_cors(
+            super::public_read_routes(),
+            super::routes(),
+            super::site_origins(),
+        );
     }
 }

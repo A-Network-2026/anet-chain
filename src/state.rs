@@ -14,6 +14,7 @@ use crate::{
     attribution, bitcoin,
     block::Block,
     burn,
+    chain_index::ChainIndex,
     creator_nft::{self, CreatorNftRegistry, CreatorNftView},
     db,
     dex::{
@@ -491,6 +492,9 @@ pub struct NodeState {
     /// verified supply and burn records (`GET /supply`, `GET /burns`, the
     /// explorer). `None` if it rejected a block, which it never should.
     supply: Option<LedgerVerifier>,
+    /// The read index of the blocks `supply` verified (`chain_index`): set
+    /// and dropped with it.
+    index: Option<ChainIndex>,
 }
 
 /// One sealed or pending operation on a `.ant` name.
@@ -647,7 +651,7 @@ impl NodeState {
                 .fold(0_u64, |sum, record| sum.saturating_add(record.ants));
             anyhow::Ok(total.saturating_add(destroyed))
         })?;
-        let supply = verify_own_blocks(&genesis.chain_id, &blocks);
+        let (supply, index) = verify_own_blocks(&genesis.chain_id, &blocks).unzip();
 
         // Load the completed (revealed) migration map so credits to an
         // already-migrated legacy address are forwarded to its signable secp
@@ -721,6 +725,7 @@ impl NodeState {
             aip8,
             destroyed_ants,
             supply,
+            index,
         })
     }
 
@@ -1553,6 +1558,11 @@ impl NodeState {
     /// The follower ledger this node runs on its own blocks.
     pub fn supply_ledger(&self) -> Option<&LedgerVerifier> {
         self.supply.as_ref()
+    }
+
+    /// The read index of the same blocks (`chain_index`).
+    pub fn read_index(&self) -> Option<&ChainIndex> {
+        self.index.as_ref()
     }
 
     pub fn network_summary(&self) -> NetworkSummary {
@@ -3884,14 +3894,14 @@ impl NodeState {
         self.blocks.push(block.clone());
         let block_index = self.blocks.len() - 1;
         self.destroyed_ants = self.destroyed_ants.saturating_add(destroyed);
-        if let Some(ledger) = self.supply.as_mut() {
-            if let Err(error) = ledger.apply(block_index as u64, &block) {
+        if let (Some(ledger), Some(index)) = (self.supply.as_mut(), self.index.as_mut()) {
+            if let Err(error) = index.apply_verified(ledger, block_index as u64, &block) {
                 tracing::error!(
                     block_height = block.block_height,
                     error = %format!("{error:#}"),
                     "this node's follower ledger rejects its own block; supply reports are off until a restart"
                 );
-                self.supply = None;
+                (self.supply, self.index) = (None, None);
             }
         }
         for (event_index, event) in block.events.iter().enumerate() {
@@ -3978,11 +3988,13 @@ pub(crate) fn cumulative_issuance(outstanding: u64, destroyed: u64, pending: &[C
 }
 
 /// A follower ledger over the producer's own stored blocks, for the supply
-/// and burn reports; `None` (logged) if it rejects one.
-fn verify_own_blocks(chain_id: &str, blocks: &[Block]) -> Option<LedgerVerifier> {
+/// and burn reports, and the read index of those blocks; `None` (logged) if
+/// the ledger rejects one.
+fn verify_own_blocks(chain_id: &str, blocks: &[Block]) -> Option<(LedgerVerifier, ChainIndex)> {
     let mut ledger = LedgerVerifier::new(chain_id);
+    let mut index = ChainIndex::default();
     for (position, block) in blocks.iter().enumerate() {
-        if let Err(error) = ledger.apply(position as u64, block) {
+        if let Err(error) = index.apply_verified(&mut ledger, position as u64, block) {
             tracing::error!(
                 position,
                 error = %format!("{error:#}"),
@@ -3991,7 +4003,7 @@ fn verify_own_blocks(chain_id: &str, blocks: &[Block]) -> Option<LedgerVerifier>
             return None;
         }
     }
-    Some(ledger)
+    Some((ledger, index))
 }
 
 fn replay_blocks(
@@ -5707,6 +5719,7 @@ mod tests {
     };
     use crate::block::Block;
     use crate::burn;
+    use crate::chain_index::ChainIndex;
     use crate::dex::DexPool;
     use crate::ledger::LedgerVerifier;
     use crate::session_commit::SessionTree;
@@ -7185,6 +7198,129 @@ mod tests {
             Some(&before),
             "listed, unchanged"
         );
+    }
+
+    /// 0.11.1: the read index changes nothing a node verifies. The blocks a
+    /// producer seals give the same follower ledger with the index as
+    /// without, and their transfers and signed actions are found by hash.
+    #[test]
+    fn the_read_index_finds_sealed_records_and_changes_no_verified_state() {
+        let chain = crate::fee::TEST_CHAIN;
+        let (a, m) = (wallet(KEY_B), wallet(KEY_A));
+        let mut producer = Producer::new(chain);
+        producer.activate(&a, 1_000, CREDIT);
+        let mut blocks = vec![producer.seal(&[])];
+        producer.height = crate::fee::TEST_HEIGHT;
+        let transfer = sign_transfer_for_test(KEY_B, &m, CREDIT / 2, FEE, 1, chain);
+        producer.mempool = vec![transfer.clone()];
+        blocks.push(producer.seal(&[a.clone()]));
+        // A signed ANRC-20 creation and its network fee, as sealed by
+        // `NodeState::with_network_fee` around `anrc20_create_token`.
+        let payload = serde_json::json!({"route": "anrc20_create", "symbol": "ZRO",
+            "name": "ZRO", "decimals": 8, "initial_supply": "5", "mintable": false,
+            crate::fee::PAYLOAD_KEY: FEE});
+        let auth = crate::transaction::sign_action_for_test(
+            KEY_A,
+            "anrc20_create",
+            1,
+            producer.at(),
+            chain,
+            payload,
+        );
+        super::debit_anet(producer.accounts.get_mut(&m).unwrap(), FEE).unwrap();
+        super::credit_asset(producer.accounts.get_mut(&m).unwrap(), "ZRO", 5).unwrap();
+        producer.tokens.insert(
+            "ZRO".to_owned(),
+            Anrc20Token {
+                symbol: "ZRO".to_owned(),
+                name: "ZRO".to_owned(),
+                decimals: 8,
+                total_supply: 5,
+                owner: m.clone(),
+                mintable: false,
+                balances: HashMap::from([(m.clone(), 5)]),
+            },
+        );
+        let created = super::sealed_token_event("create", "ZRO", "MINT", &m, 5, &auth).unwrap();
+        producer.events.push(created);
+        producer
+            .events
+            .push(crate::fee::event(&m, "anrc20_create", &auth));
+        blocks.push(producer.seal(&[m.clone()]));
+
+        let mut plain = LedgerVerifier::new(chain);
+        let mut ledger = LedgerVerifier::new(chain);
+        let mut index = ChainIndex::default();
+        for (position, block) in blocks.iter().enumerate() {
+            plain.apply(position as u64, block).unwrap();
+            index
+                .apply_verified(&mut ledger, position as u64, block)
+                .unwrap();
+        }
+        let report = |ledger: &LedgerVerifier| serde_json::to_value(ledger.report()).unwrap();
+        assert_eq!(report(&ledger), report(&plain));
+        assert_eq!(ledger.accounts(), plain.accounts());
+
+        let found = |hash: &str| {
+            let position = index.position(hash).unwrap();
+            crate::chain_index::sealed_json(hash, &blocks[position as usize], position, 3).unwrap()
+        };
+        let sent = found(&transfer.tx_hash);
+        assert_eq!(
+            (&sent["kind"], &sent["block_position"]),
+            (&Value::from("transaction"), &Value::from(1))
+        );
+        assert_eq!(
+            (&sent["index"], &sent["confirmations"]),
+            (&Value::from(0), &Value::from(2))
+        );
+        assert_eq!(sent["transaction"]["tx_hash"], transfer.tx_hash.as_str());
+        let action = found(&auth.action_hash);
+        assert_eq!(
+            (&action["kind"], &action["block_position"]),
+            (&Value::from("action"), &Value::from(2))
+        );
+        let records: Vec<&Value> = action["events"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|event| &event["event_type"])
+            .collect();
+        assert_eq!(records, ["TokenTransferred", crate::fee::EVENT_TYPE]);
+
+        // Every account of the ledger, by balance; the last block's miner is a validator.
+        let top =
+            crate::chain_index::top_accounts_json(&ledger, chain, blocks.last(), 0, None, None)
+                .unwrap();
+        let listed = top["accounts"].as_array().unwrap();
+        assert_eq!(top["total"], ledger.accounts().len());
+        assert_eq!(listed.len(), ledger.accounts().len());
+        assert!(listed
+            .windows(2)
+            .all(|pair| pair[0]["ants_balance"].as_u64() >= pair[1]["ants_balance"].as_u64()));
+        for account in listed {
+            let address = account["address"].as_str().unwrap();
+            assert_eq!(
+                account["ants_balance"],
+                ledger.accounts()[address].ants_balance
+            );
+            assert_eq!(account["validator"], address == m);
+            let kind = if address == SYSTEM_FEE_RESERVE_ADDRESS {
+                "fee_reserve"
+            } else {
+                "wallet"
+            };
+            assert_eq!(account["kind"], kind);
+        }
+        // Each account counts once as new, on the day of its first block.
+        let daily = index.daily_json(chain, None, None).unwrap();
+        let opened: u64 = daily["days"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|day| day["new_accounts"].as_u64().unwrap())
+            .sum();
+        assert_eq!(opened, ledger.accounts().len() as u64);
     }
 
     /// A transfer AIP-2 drops (it would move locked ANET to a wallet with
