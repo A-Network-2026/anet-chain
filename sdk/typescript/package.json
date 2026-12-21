@@ -2,6 +2,23 @@
   "name": "@a-network/anet-sdk",
   "version": "0.3.0",
   "description": "TypeScript SDK for the A Network Layer 1 (ANET, ANRC-20, follower nodes)",
+  "keywords": [
+    "a-network",
+    "anet",
+    "blockchain",
+    "layer-1",
+    "secp256k1",
+    "sdk"
+  ],
+  "homepage": "https://github.com/A-Network-2026/anet-chain/tree/main/sdk/typescript#readme",
+  "bugs": {
+    "url": "https://github.com/A-Network-2026/anet-chain/issues"
+  },
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/A-Network-2026/anet-chain.git",
+    "directory": "sdk/typescript"
+  },
   "license": "MIT",
   "type": "module",
   "main": "dist/index.js",
@@ -13,14 +30,20 @@
     }
   },
   "files": [
-    "dist"
+    "dist",
+    "src"
   ],
   "engines": {
     "node": ">=22.18"
   },
+  "publishConfig": {
+    "access": "public",
+    "provenance": true
+  },
   "scripts": {
     "build": "tsc",
-    "test": "node --test \"test/**/*.test.ts\""
+    "test": "node --test \"test/**/*.test.ts\"",
+    "prepack": "npm run build"
   },
   "dependencies": {
     "@noble/curves": "^1.9.7",
