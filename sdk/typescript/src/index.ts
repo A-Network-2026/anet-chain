@@ -429,7 +429,7 @@ export class AnetClient {
   async transfer(key: PrivateKey, to: string, amountAnts: number, memo?: string) {
     const nonce = await this.nextNonce(addressFromPrivateKey(key));
     const request: TransferRequest = memo === undefined ? { to, amountAnts, nonce } : { to, amountAnts, nonce, memo };
-    return this.post<{ tx_hash?: string }>("/transactions", signTransfer(key, request, await this.signOptions()));
+    return this.post<{ transaction_id: string; status: string }>("/transactions", signTransfer(key, request, await this.signOptions()));
   }
   async createToken(key: PrivateKey, request: CreateTokenRequest) {
     return this.post<Record<string, unknown>>("/tokens/anrc20/create", createTokenRequest(key, request, await this.signOptions()));
