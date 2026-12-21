@@ -21,7 +21,7 @@ services:
       sizeGB: 1
     envVars:
       # The testnet producer key: ~/Downloads/anet-testnet-secrets/producer.key (address
-      # ANETED21F00381C80CF4DE4DABDADF63F384AEEE). The node refuses to start with any other key.
+      # ANET9EBBC4E606D62470050487868CB4A8BF2E99). The node refuses to start with any other key.
       - key: ANET_BLOCK_SIGNING_KEY
         sync: false
       - key: DATABASE_URL
