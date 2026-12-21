@@ -8,7 +8,7 @@ value, is never sold or bridged, and the testnet may be reset at any time.
 |---|---|
 | Chain id | `anet-testnet-1` |
 | Node | `https://testnet.a-network.net` (producer; public read API, `POST /transactions` and the signed-action routes) |
-| Producer | `ANET9EBBC4E606D62470050487868CB4A8BF2E99`: followers accept only blocks it signed |
+| Producer | `ANETA9B52E93ECECAD447CB748E71D8F9773406D`: followers accept only blocks it signed |
 | Faucet | `POST https://api.a-network.net/faucet/testnet` `{"address":"ANET…"}`: 10 test ANET, once per address per 24 hours, from the faucet wallet `ANETAFE0A34FC29BEBD5B7D46724A1D2BEF60AC6` |
 | Rules | From block 1: the fixed 25,000 ANTS fee (v4.9), Creator NFTs (v5.1), AIP-2 vesting, AIP-3, AIP-4, AIP-5 hash time-locked transfers with AIP-7, and AIP-8 native burns. Settings in [testnet.env](testnet.env) |
 | Differences from mainnet | A vesting month lasts one minute (a credit unlocks in quarters 6, 9, 12 and 15 minutes after it). No bootstrap seats. No bridge to BNB Chain. Its own Web2 ledger, which only the operator funds |
