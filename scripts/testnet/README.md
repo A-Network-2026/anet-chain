@@ -26,9 +26,9 @@ value, is never sold or bridged, and the testnet may be reset at any time.
   the signature (`tx_hash mismatch`). Block signatures also cover the chain id. Checked on 21 December 2026:
   payloads signed for mainnet are refused by a testnet node, and payloads signed for the testnet are refused
   by a node running the mainnet chain id and history (restored from the public archive, never connected).
-- **Keys.** Never use a mainnet key on the testnet. The A Network app and the ANET Core Wallet extension
-  sign for mainnet only (their chain id is fixed), so they cannot be pointed at the testnet; use the SDK or
-  the command-line wallet.
+- **Keys.** Scripts and servers use a new test key, never a mainnet key. The A Network app signs for mainnet
+  only. ANET Core Wallet 1.7.0 and later signs on the testnet too once Settings → Show test networks is on,
+  with the same account: every signature names its chain id, so nothing can be replayed between the chains.
 
 ## Files
 
