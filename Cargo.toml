@@ -1,6 +1,6 @@
 [package]
 name = "anet-private-mainnet"
-version = "0.11.1"
+version = "0.12.0"
 edition = "2021"
 
 [lib]
@@ -46,6 +46,7 @@ zeroize = "1"
 # Support A Network (docs/support/SPEC.md): supporter credential codes and
 # terminal QR codes of Bitcoin payment URIs.
 base64 = "0.22"
+slh-dsa = "0.2.0"
 qrcode = { version = "0.15", default-features = false }
 # Discards pasted input left after a hidden recovery phrase (tcflush).
 [target.'cfg(unix)'.dependencies]

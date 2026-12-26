@@ -60,7 +60,8 @@ pub fn check(chain_id: &str, position: u64, block: &Block) -> Result<()> {
     if chain_id == MAINNET_CHAIN_ID && position == 0 && block.hash != MAINNET_GENESIS_HASH {
         bail!("block 0 is not the A Network mainnet genesis block");
     }
-    check_with(signers(chain_id), chain_id, position, block)
+    check_with(signers(chain_id), chain_id, position, block)?;
+    crate::pq::check(chain_id, position, block)
 }
 
 fn check_with(signers: &[Signer<'_>], chain_id: &str, position: u64, block: &Block) -> Result<()> {

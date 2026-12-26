@@ -3710,6 +3710,7 @@ impl NodeState {
             self.blocks.len() as u64,
             crate::block::producer_address().as_deref(),
         )?;
+        crate::pq::ensure_can_sign(&self.chain_id, self.blocks.len() as u64)?;
         let block_height = self
             .blocks
             .last()
@@ -3868,6 +3869,11 @@ impl NodeState {
         }
         if let Some(key) = crate::block::producer_signing_key() {
             block.sign_as_producer(&self.chain_id, key)?;
+        }
+        if crate::pq::rule(&self.chain_id).is_some() {
+            if let Some(key) = crate::pq::signing_key() {
+                crate::pq::sign(&mut block, &self.chain_id, key)?;
+            }
         }
 
         db::store_block_and_update_tip(self.chain_db.as_ref(), &block).await?;
@@ -5846,6 +5852,7 @@ mod tests {
             state_root: String::new(),
             proof_root: String::new(),
             producer_signature: None,
+            producer_pq_signature: None,
         }
     }
 

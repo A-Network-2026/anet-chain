@@ -47,6 +47,15 @@ struct Cli {
     #[arg(long)]
     print_producer_address: bool,
 
+    /// Create a post-quantum (SLH-DSA-SHA2-128s) block key in a new file readable only by its
+    /// owner, print its public key and exit. Point `ANET_BLOCK_PQ_SIGNING_KEY_FILE` at the file.
+    #[arg(long)]
+    new_pq_block_key: Option<PathBuf>,
+
+    /// Print the public key of the post-quantum block key and exit.
+    #[arg(long)]
+    print_pq_block_key: bool,
+
     /// Rebuild a producer's chain database from a downloaded history (the
     /// public `chain-archive` release): every block is verified with the
     /// follower rules, then all are written in one transaction into an empty
@@ -130,6 +139,17 @@ async fn main() -> Result<()> {
         let address = block::producer_address()
             .ok_or_else(|| anyhow::anyhow!("ANET_BLOCK_SIGNING_KEY is unset or not a valid key"))?;
         println!("{address}");
+        return Ok(());
+    }
+    if let Some(path) = &cli.new_pq_block_key {
+        println!("{}", anet_private_mainnet::pq::write_new_key(path)?);
+        return Ok(());
+    }
+    if cli.print_pq_block_key {
+        let key = anet_private_mainnet::pq::signing_key().ok_or_else(|| {
+            anyhow::anyhow!("no post-quantum block key (ANET_BLOCK_PQ_SIGNING_KEY or ANET_BLOCK_PQ_SIGNING_KEY_FILE)")
+        })?;
+        println!("{}", anet_private_mainnet::pq::public_key_hex(key));
         return Ok(());
     }
 

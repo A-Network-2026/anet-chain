@@ -53,6 +53,10 @@ pub struct Block {
     /// Never part of `hash`, so signing changes no block hash.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub producer_signature: Option<String>,
+    /// Producer's SLH-DSA-SHA2-128s signature (base64url), required with the ECDSA one from the
+    /// chain's post-quantum activation position (`pq.rs`). Never part of `hash`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub producer_pq_signature: Option<String>,
 }
 
 /// The producer's block signing key from `ANET_BLOCK_SIGNING_KEY`: a 64-hex
@@ -318,6 +322,7 @@ impl Block {
             state_root,
             proof_root,
             producer_signature: None,
+            producer_pq_signature: None,
         };
         block.validate_structure()?;
         block.hash = block.compute_hash()?;

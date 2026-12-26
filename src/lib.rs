@@ -22,6 +22,7 @@ mod htlc;
 mod ledger;
 mod nft_identity;
 mod oracle;
+pub mod pq;
 pub mod restore;
 pub mod rpc;
 mod session_commit;

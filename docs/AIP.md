@@ -62,6 +62,7 @@ that changes what a node accepts never ships without an accepted AIP.
 | AIP-6 | Reversible bridge for miners (White Paper v6.0) | draft | Consensus | none yet |
 | AIP-7 | White Paper v6.0: circulating ANET for every wallet (DEX and atomic swaps), supply report | 0.10.0 | Consensus policy and interface | height 60,000 (with AIP-5) |
 | AIP-8 | Retired bootstrap seats (their fee shares to the owner's wallet; their balances burned or moved to their owners once), native burns, and an issuance cap that burns never reopen | 0.11.0 | Consensus, every node upgrades | height 66,000 |
+| AIP-9 | Post-quantum block authentication: ECDSA and SLH-DSA (FIPS 205) producer signatures, both required | 0.12.0 | Consensus | public testnet only; mainnet: none yet |
 
 The texts are in `docs/AMENDMENT_v*.md` and `docs/aips/`; the post-quantum roadmap is
 `docs/QUANTUM_PLAN.md`.

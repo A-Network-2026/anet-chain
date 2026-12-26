@@ -1008,6 +1008,7 @@ struct NetworkConsensusResponse {
     network_fee: serde_json::Value,
     nft_identity: serde_json::Value,
     creator_nft: serde_json::Value,
+    post_quantum: serde_json::Value,
 }
 
 #[derive(Debug, Serialize)]
@@ -1720,6 +1721,7 @@ async fn get_network_consensus(AxumState(context): AxumState<RpcContext>) -> imp
             "network_fee": "every signed action is a network-fee route (see network_fee)",
             "platform_fee_ants": 0,
         }),
+        post_quantum: crate::pq::consensus_json(&chain_id),
     })
 }
 
