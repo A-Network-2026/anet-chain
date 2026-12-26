@@ -5,7 +5,8 @@ block already satisfies it, so it is a soft fork.
 
 Approved by the owner on 2026-12-06 ("Fix all issues", after an independent review of the first
 design) as a logged feature-freeze exception (`FREEZE.md`). Supply, issuance, fees and balances are
-unchanged.
+unchanged. Here "independent review" means a separate internal review, partly with AI tools, not an
+external security audit; no external audit of ANET Core has been completed (`SECURITY.md`).
 
 ## 1. Problems fixed
 

@@ -4,12 +4,17 @@
 **Status:** ACTIVE
 **Checkpoint:** Sound-money + verifiability core complete
 
+> **Note (2026-12-26).** In this log, "independent review" means a separate internal review, partly
+> with AI tools. No external security audit of ANET Core has been completed (`SECURITY.md`).
+
 ## What is frozen at this checkpoint
 
 The L1 "works like Bitcoin: just rules, no admin" substrate is complete and live:
 
 - Capped issuance, no admin mint path (21,000,000 ANET enforced on-chain)
-- Self-verifying TPoW proofs sealed in every block (Phase B)
+- Self-verifying TPoW proofs sealed in every block (Phase B). *Clarified 2026-12-26: the proof
+  format and its route are implemented, but no proof has been sealed on mainnet (`proof_root` is all
+  zeros) and the A Network app does not submit proofs.*
 - Block-derived mining ledger, rebuilt from history with no DB/oracle/admin
 - Account state committed to the v4 block hash and replayable
 - Standalone read-only verifier (`--verify-peer`) — verified live (1,920 blocks)
