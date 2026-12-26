@@ -1,6 +1,6 @@
 # Post-quantum readiness matrix
 
-Generated from [`security/pqc-status.json`](https://a-network.net/security/pqc-status.json) (manifest 1.0.0, verified 2026-12-26T18:36:00Z), the single source of truth for [a-network.net/post-quantum-roadmap](https://a-network.net/post-quantum-roadmap/) and for external submissions. If this file and the manifest ever differ, the manifest is correct.
+Generated from [`security/pqc-status.json`](https://a-network.net/security/pqc-status.json) (manifest 1.0.0, verified 2026-12-26T19:25:53Z; SHA-256 `7609ee9e91d12283a6653e316a77e201d5712ddcbb3ed19aaa5ec2288f22bbc3`, sealed on Layer 1 in block 52,447), the single source of truth for [a-network.net/post-quantum-roadmap](https://a-network.net/post-quantum-roadmap/) and for external submissions. If this file and the manifest ever differ, the manifest is correct.
 
 **Deployment scale** (one scale for every layer): Research → Draft specification → Implementation in progress → Implemented → Devnet verified → Public testnet verified → Scheduled for mainnet → Mainnet active → Independently audited. Audit status is tracked separately. There are no completion percentages, and an activation height appears only once an approved amendment sets it.
 

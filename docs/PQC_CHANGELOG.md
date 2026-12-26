@@ -30,6 +30,10 @@ Layer 1 ([`security/pqc-seal.json`](https://a-network.net/security/pqc-seal.json
 - Stale statements corrected: `research/pq-bench/RESULTS.md` ("not committed"),
   [CONSENSUS_TRANSITION_PROPOSAL.md](CONSENSUS_TRANSITION_PROPOSAL.md) ("no testnet exists"),
   [SECURITY_MODEL.md](SECURITY_MODEL.md) (follower checks of DEX and export requests from block 58,000).
+- Sealed manifest 1.0.0 on Layer 1: SHA-256 `7609ee9e91d12283a6653e316a77e201d5712ddcbb3ed19aaa5ec2288f22bbc3`,
+  `ProtocolUpdate` event `PQ-roadmap-1.0.0` in block 52,447
+  (`6e1f0fd76b0ef12fc9bf4f76568a86d56316743bff77b140824d4b24b6dafa7b`), 19:27:38 UTC. A document
+  seal only: no protocol rule, balance or activation height changed.
 - Status: nothing post-quantum is live; no activation height is set; no independent audit.
 
 ## 2026-12-21: benchmark harness

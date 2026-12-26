@@ -3,7 +3,7 @@
 | Field | Value |
 |---|---|
 | Project | A Network (ANET), a Layer 1 blockchain. Operator: A Network LLC, California |
-| Prepared | 26 December 2026, from [`security/pqc-status.json`](https://a-network.net/security/pqc-status.json) (manifest 1.0.0), whose SHA-256 is sealed on Layer 1 ([`security/pqc-seal.json`](https://a-network.net/security/pqc-seal.json)) |
+| Prepared | 26 December 2026, from [`security/pqc-status.json`](https://a-network.net/security/pqc-status.json) (manifest 1.0.0, SHA-256 `7609ee9e91d12283a6653e316a77e201d5712ddcbb3ed19aaa5ec2288f22bbc3`), sealed on Layer 1 in block 52,447 ([`security/pqc-seal.json`](https://a-network.net/security/pqc-seal.json)) |
 | Public roadmap | https://a-network.net/post-quantum-roadmap/ |
 | Source code | https://github.com/A-Network-2026/anet-chain (ANET Core, Rust). References below are pinned to commit `c95d67382f89421665444fa7f96823a984ba489c`, whose node source is identical to release v0.11.1 (`0dd27bf`) |
 | Contact | info@a-network.net |
