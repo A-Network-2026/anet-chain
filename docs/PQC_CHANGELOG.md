@@ -1,0 +1,44 @@
+# Post-quantum changelog
+
+Every change to A Network's post-quantum status, plan or evidence. The live status is
+https://a-network.net/post-quantum-roadmap/, generated from
+[`security/pqc-status.json`](https://a-network.net/security/pqc-status.json), whose SHA-256 is sealed on
+Layer 1 ([`security/pqc-seal.json`](https://a-network.net/security/pqc-seal.json)).
+
+## 2026-12-26: public roadmap and manifest 1.0.0
+
+- Published the Post-Quantum Security & Migration Roadmap page and the machine-readable manifest
+  `security/pqc-status.json` 1.0.0, verified against the public nodes and this repository at
+  `c95d673` (node source identical to release v0.11.1).
+- Published drafts for review: [PQC_ARCHITECTURE.md](PQC_ARCHITECTURE.md),
+  [PQC_MIGRATION_SPEC.md](PQC_MIGRATION_SPEC.md); and [PQC_THREAT_MODEL.md](PQC_THREAT_MODEL.md),
+  [PQC_READINESS_MATRIX.md](PQC_READINESS_MATRIX.md), [PQC_CERTIK_SUBMISSION.md](PQC_CERTIK_SUBMISSION.md).
+- Re-ran the benchmark and test harness: 30/30 self-checks, 417 upstream tests passed, 0 failed
+  ([PQC_TEST_REPORT.md](PQC_TEST_REPORT.md), [PQC_BENCHMARKS.md](PQC_BENCHMARKS.md)); `cargo audit`
+  0 vulnerabilities; 50,327 block hashes and 7,511 producer signatures re-verified, 0 failures.
+- [QUANTUM_PLAN.md](QUANTUM_PLAN.md) revised:
+  - accounts target **ML-DSA-65** instead of ML-DSA-44 (owner decision), and the first post-quantum
+    account type is hybrid ECDSA + ML-DSA-65;
+  - Phase 1 (Q1 2027) marked **at risk**: implementation has not started;
+  - "a commitment about process and timing" corrected: the process is the commitment, the dates are
+    targets;
+  - SLH-DSA cost corrected from "about 2 MB a day" to about 2.6 MB a day raw at ~335 blocks a day;
+  - "every A Network signature" narrowed to every Layer 1 signature; TPoW proofs and validator
+    heartbeats described accurately; the state root described as a single double-SHA-256 commitment;
+  - NIST IR 8547 cited as final, with "under NIST standards";
+  - legacy addresses added (they close at block 58,000).
+- Stale statements corrected: `research/pq-bench/RESULTS.md` ("not committed"),
+  [CONSENSUS_TRANSITION_PROPOSAL.md](CONSENSUS_TRANSITION_PROPOSAL.md) ("no testnet exists"),
+  [SECURITY_MODEL.md](SECURITY_MODEL.md) (follower checks of DEX and export requests from block 58,000).
+- Status: nothing post-quantum is live; no activation height is set; no independent audit.
+
+## 2026-12-21: benchmark harness
+
+- `research/pq-bench` committed (`7306c65`): ML-DSA-44/65/87, SLH-DSA-SHA2-128s/128f and ML-KEM-768
+  against the node's secp256k1 path, with cross-implementation checks against libcrux.
+
+## 2026-12-06: plan adopted
+
+- [QUANTUM_PLAN.md](QUANTUM_PLAN.md) adopted by the owner, published with release 0.6.0 and
+  [Amendment 5.3](AMENDMENT_v5.3_BLOCK_SIGNING_AUTHORITY.md) (mandatory producer signatures and a
+  designated successor key).

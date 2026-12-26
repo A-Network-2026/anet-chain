@@ -5,7 +5,8 @@ should rely on. Status: release 0.9.0. Release 0.7.0 added the follower hardenin
 (deployed 10 December 2026); 0.7.1 retires the unsigned system transactions of H3 and publishes the
 AIP-2 activation height (48,000), active since 13 December 2026. AIP-3 (H4) and AIP-4 (H5) were
 released inactive in 0.7.3; release 0.9.0 sets their mainnet heights, 53,000 and 58,000. Rules that
-are implemented but not yet active on mainnet are marked.
+are implemented but not yet active on mainnet are marked. Later releases (0.10.0 to 0.11.1) add AIP-5,
+AIP-7 and AIP-8 ([aips/](aips/)), which this document does not yet cover.
 
 ## 1. Who does what
 
@@ -48,7 +49,8 @@ who may receive mined coins, not whether a signature or a nonce is valid.
   follower reject a transaction whose chain id is not their own (`validate_signed_for_chain`). A
   transfer signed on a devnet or testnet cannot be replayed on mainnet, or the reverse.
 - **Signed actions** (DEX, ANRC-20, `.ant`, Creator NFTs, NFT Identity): each has its own nonce per
-  wallet and action, checked by the producer and by followers.
+  wallet and action, checked by the producer and by followers (DEX, wrap, unwrap and export requests:
+  by followers from block 58,000, AIP-4; before that, by the producer only).
 - **Signature malleability:** a transaction's id is the hash of what was signed, not of the
   signature, and the nonce is single-use, so a re-encoded signature cannot create a second valid
   transfer.

@@ -2,7 +2,7 @@
 
 | Field | Value |
 |---|---|
-| Status | Proposal, 2026-12-08. **Not implemented; no testnet exists yet** |
+| Status | Proposal, 2026-12-08. **Not implemented.** The public testnet `anet-testnet-1` now runs with a single producer, like mainnet; none of the phases below runs on it |
 | Requires before any activation | An isolated testnet with Byzantine fault tests, an independent security review, an AIP with an activation height, owner approval and community review |
 | Changes to supply, issuance, fees or vesting | None |
 

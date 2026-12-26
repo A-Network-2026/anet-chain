@@ -1,9 +1,11 @@
 # pq-bench results: post-quantum signatures and KEM on this Mac
 
-Research artifact for `QUANTUM_SECURITY_ROADMAP.md` (rmp-site/engineering). It lives in the local
-worktree `anet-chain-pq` (branch `local-pq-research`, created from `main` at `36df225`), is **not
-committed**, is **not part of ANET Core** and changes no consensus code. Nothing here is
-post-quantum on the live network: **nothing post-quantum is live on A Network**.
+Research artifact for the post-quantum roadmap. It was committed to `main` in `7306c65`
+(21 December 2026), is **not part of ANET Core** and changes no consensus code. Nothing here is
+post-quantum on the live network: **nothing post-quantum is live on A Network**. This file records
+the 20 December 2026 run; the latest run (26 December 2026) is in
+[`docs/PQC_TEST_REPORT.md`](../../docs/PQC_TEST_REPORT.md) and
+[`docs/PQC_BENCHMARKS.md`](../../docs/PQC_BENCHMARKS.md).
 
 ## How to run
 
