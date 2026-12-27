@@ -42,6 +42,16 @@ regexes = [
   '''^ANET7BD9723DB3CE4D6BFF7E02F4DEE5B0DCE36C$''',
 ]
 
+# The public testnet's SLH-DSA (FIPS 205) block public key, ANET_TEST_PQ_BLOCK_KEY in
+# scripts/testnet/testnet.env (AIP-9). It is a public key: anyone verifies testnet blocks with it, and
+# it is published in /network/consensus. The matching secret key never left the producer's disk.
+[[allowlists]]
+description = "Public SLH-DSA block key of anet-testnet-1 (AIP-9), not a secret"
+targetRules = ["generic-api-key"]
+regexes = [
+  '''^9960a87f9f761515b0c23017bdd4fcd36f0cfec567cccc9af9cd7bed29df0337$''',
+]
+
 # Creator NFT token id in a src/rpc.rs test. Token ids are public identifiers.
 [[allowlists]]
 description = "Creator NFT token id in a src/rpc.rs test"
