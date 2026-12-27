@@ -24,6 +24,12 @@ Layer 1 ([`security/pqc-seal.json`](https://a-network.net/security/pqc-seal.json
   front of Render) negotiate the hybrid post-quantum key exchange X25519MLKEM768 in TLS 1.3 when the
   client offers it. This is the hosting providers' feature, not ANET Core code; it protects traffic, not
   on-chain signatures.
+- Published manifest 1.1.0 and the updated roadmap page (our own diagrams; statuses from this evidence) and
+  sealed it on Layer 1: SHA-256 `6b72c3c3f13d8b4f65d1f28583898f20c77671ba9c5b6b2146ca24be877f20ab`,
+  `ProtocolUpdate` event `PQ-roadmap-1.1.0` in block 52,563
+  (`7562d8b6f1a4d195b9e4b3bcbaf29865bf2dfc7715a139d5072d6ac377891e07`), 04:33:09 UTC. A document seal only.
+  [PQC_READINESS_MATRIX.md](PQC_READINESS_MATRIX.md) and [PQC_CERTIK_SUBMISSION.md](PQC_CERTIK_SUBMISSION.md)
+  regenerated from it.
 - Status: nothing post-quantum is active on mainnet; no mainnet activation height; no independent audit.
 
 ## 2026-12-26: public roadmap and manifest 1.0.0
