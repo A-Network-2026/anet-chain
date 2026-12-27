@@ -1,16 +1,17 @@
-# Post-quantum architecture (draft specification)
+# Post-quantum architecture (specification)
 
 | Field | Value |
 |---|---|
-| Status | **Draft specification for review**, 26 December 2026. Not an approved amendment. No code, no activation height |
-| Becomes a rule | Only through AIP-9 (not yet written), after public testnet validation and an independent review ([AIP.md](AIP.md)) |
+| Status | **Approved specification** (owner approval of 26 December 2026, item B8). Phase 1, hybrid block authentication, is implemented in ANET Core 0.12.0 as [AIP-9](aips/aip-9.md) and active on the public testnet `anet-testnet-1` from position 110 (27 December 2026). No mainnet activation height |
+| Becomes a rule | On mainnet only through an activation height set under [§8](#8-activation) ([AIP.md](AIP.md)): AIP-9 for block authentication, a later amendment for accounts (Phase 2) |
 | Scope | Layer 1 authorization in ANET Core: accounts, signed actions and producer block signatures |
 | Out of scope | Consensus decentralization ([CONSENSUS_TRANSITION_PROPOSAL.md](CONSENSUS_TRANSITION_PROPOSAL.md)); BNB Chain and Ethereum contracts, which depend on those chains |
 | Related | [QUANTUM_PLAN.md](QUANTUM_PLAN.md) (phases), [PQC_THREAT_MODEL.md](PQC_THREAT_MODEL.md), [PQC_MIGRATION_SPEC.md](PQC_MIGRATION_SPEC.md), [PQC_BENCHMARKS.md](PQC_BENCHMARKS.md), [PQC_TEST_REPORT.md](PQC_TEST_REPORT.md) |
 
-Nothing post-quantum is live on A Network. Every Layer 1 signature today is secp256k1 ECDSA
-([§1](#1-today)). This document fixes the design that AIP-9 will specify, so that wallets, nodes and
-reviewers can work from one description.
+Nothing post-quantum is live on mainnet: every mainnet signature is secp256k1 ECDSA ([§1](#1-today)).
+On the public testnet, every block from position 110 also carries an SLH-DSA signature
+([AIP-9](aips/aip-9.md)). This document fixes the design, so that wallets, nodes and reviewers can work
+from one description.
 
 ## 1. Today
 
@@ -140,7 +141,10 @@ ANET Core release at least one day before it is reached ([AIP.md](AIP.md)), only
 3. it runs on the public testnet `anet-testnet-1` with mixed version-1 and version-2 traffic;
 4. an independent review of the specification and the code is published, with its fixes re-reviewed.
 
-No post-quantum activation height is set today.
+Status for Phase 1 (block authentication) on 27 December 2026: (1) done; (2) in part: ANET Core's
+pinned known answers match an independent FIPS 205 implementation and 0.12.0 replays the whole
+mainnet history unchanged, fuzzing is not yet done; (3) done on `anet-testnet-1` from position 110;
+(4) not started ([PQC_TEST_REPORT.md](PQC_TEST_REPORT.md)). No mainnet activation height is set.
 
 ## 9. Open questions for AIP-9
 

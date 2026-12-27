@@ -1,11 +1,13 @@
 # A Network post-quantum plan
 
-Status: adopted by the owner on 2026-12-06; revised on 2026-12-26 ([PQC_CHANGELOG.md](PQC_CHANGELOG.md)).
+Status: adopted by the owner on 2026-12-06; revised on 2026-12-26 and 2026-12-27 ([PQC_CHANGELOG.md](PQC_CHANGELOG.md)).
 This plan is a commitment about process: each phase ships as its own protocol amendment, tested on
 devnets and the public testnet, replayed against the whole mainnet history, independently reviewed and
 described in a white-paper version sealed on Layer 1 before it activates. **The dates are engineering
-targets, not commitments.** Nothing post-quantum is live today, and Phase 1's Q1 2027 target is at
-risk: its implementation has not started. Live status: https://a-network.net/post-quantum-roadmap/.
+targets, not commitments.** Nothing post-quantum is live on mainnet. Phase 1 is implemented (ANET Core
+0.12.0, [AIP-9](aips/aip-9.md)) and has run on the public testnet since 27 December 2026, from position
+110; its mainnet activation waits for an independent review and a height announced in advance. Live
+status: https://a-network.net/post-quantum-roadmap/.
 
 ## 1. Facts
 
@@ -38,7 +40,7 @@ risk: its implementation has not started. Live status: https://a-network.net/pos
 | Phase | When | What |
 |---|---|---|
 | 0 | December 2026 | This plan is published and sealed. Every block must carry the producer's signature (amendment 5.3), a designated successor key is published for a lost or stolen key, and the daily public archive keeps an independent copy of history. |
-| 1 | Q1 2027 (target, at risk) | Hybrid block signatures: every block carries the ECDSA producer signature **and** an SLH-DSA (FIPS 205) signature from a new producer key, and so does the succession key. Nodes require both from an activation height, so a block stays authentic if either scheme holds. |
+| 1 | Q1 2027 (target); public testnet since 27 Dec 2026 | Hybrid block signatures: every block carries the ECDSA producer signature **and** an SLH-DSA (FIPS 205) signature from a new producer key, and so does the succession key. Nodes require both from an activation height, so a block stays authentic if either scheme holds. |
 | 2 | 2027 (target) | Post-quantum accounts: a new 256-bit address type derived with SHA-256 from the account's public keys. The first type is hybrid ECDSA + ML-DSA-65 (FIPS 204), both signatures required. The app, ANET Core Wallet and the SDK create them, and one signed `KeyMigration` moves a balance, vesting, sessions, names and NFTs from an ECDSA account ([PQC_MIGRATION_SPEC.md](PQC_MIGRATION_SPEC.md)). Same network fee. |
 | 3 | 2028–2029 | Migration window: wallets move users automatically; the explorer shows how much ANET still sits in exposed ECDSA accounts. |
 | 4 | Before 2030 | A height after which new ECDSA signatures are no longer accepted, announced at least 24 months ahead. What happens to unmigrated balances is decided openly with the community before that height is set, and sealed on Layer 1. |
@@ -79,7 +81,7 @@ design is in [PQC_ARCHITECTURE.md](PQC_ARCHITECTURE.md).
 
 ## 4. Related documents
 
-[PQC_ARCHITECTURE.md](PQC_ARCHITECTURE.md) (draft specification),
-[PQC_THREAT_MODEL.md](PQC_THREAT_MODEL.md), [PQC_MIGRATION_SPEC.md](PQC_MIGRATION_SPEC.md) (draft),
+[PQC_ARCHITECTURE.md](PQC_ARCHITECTURE.md), [AIP-9](aips/aip-9.md),
+[PQC_THREAT_MODEL.md](PQC_THREAT_MODEL.md), [PQC_MIGRATION_SPEC.md](PQC_MIGRATION_SPEC.md),
 [PQC_READINESS_MATRIX.md](PQC_READINESS_MATRIX.md), [PQC_TEST_REPORT.md](PQC_TEST_REPORT.md),
 [PQC_BENCHMARKS.md](PQC_BENCHMARKS.md), [PQC_CHANGELOG.md](PQC_CHANGELOG.md).

@@ -1,15 +1,45 @@
 # Post-quantum test report
 
-Verified: 26 December 2026, 18:22–18:33 UTC. Repository: `A-Network-2026/anet-chain` at
-`c95d67382f89421665444fa7f96823a984ba489c` (`main`, release tag `v0.11.1`).
+Two levels of evidence:
 
-**Scope.** ANET Core contains no post-quantum code: no node, wallet, SDK or app signs or verifies a
-post-quantum signature. Every result below comes from the isolated research crate
-[`research/pq-bench`](../research/pq-bench) (its own workspace, not linked into the node), which exercises
-the candidate libraries on ANET-style transaction hashes. Tests that need a node implementation are listed
-as **not yet performed**; they become possible in Phase 1 (see [QUANTUM_PLAN.md](QUANTUM_PLAN.md)).
+- **Node level, 27 December 2026.** ANET Core 0.12.0 implements Phase 1, hybrid block authentication
+  ([AIP-9](aips/aip-9.md), [`src/pq.rs`](../src/pq.rs)), active on the public testnet `anet-testnet-1` from
+  position 110. Repository `A-Network-2026/anet-chain`, release tag `v0.12.0`.
+- **Library level, 26 December 2026.** The isolated research crate [`research/pq-bench`](../research/pq-bench)
+  exercises the candidate libraries on ANET-style hashes (unchanged below).
 
-## How to reproduce
+Nothing post-quantum is active on mainnet: 0.12.0 has no mainnet activation position and ignores the testnet
+settings there.
+
+## Node level: ANET Core 0.12.0 and the public testnet
+
+```bash
+cargo test --release --locked                    # the workspace, including the 6 tests of src/pq.rs
+cd research/pq-verify && cargo run --release -- https://testnet.a-network.net   # independent FIPS 205 check
+set -a; . scripts/testnet/testnet.env; set +a     # the testnet's rule and public key
+anet-private-mainnet --verify-peer https://testnet.a-network.net --expect-chain-id anet-testnet-1 --verify-once
+```
+
+| Check | Result |
+|---|---|
+| ANET Core tests (`cargo test --release --locked`) | 268 library tests passed, 0 failed, 5 ignored (as before 0.12.0); CI green on Linux, macOS and Windows |
+| `src/pq.rs` tests | 6 passed: a signed block verifies and nothing else does (another hash, height, chain id or key; one flipped bit; empty, malformed and oversized input); the signature changes no block hash and survives JSON; both signatures are required from the activation position (unsigned, ECDSA-only, SLH-DSA-only and another ECDSA signer refused); rules parse strictly and mainnet has none; keys round-trip; output pinned |
+| Cross-implementation known answers | ANET Core (RustCrypto `slh-dsa` 0.2.0) and the independent `fips205` 0.4.1 crate derive the same public key from fixed seeds and the same signature (SHA-256 `3cd88bed…d6a2`) with a fixed randomizer |
+| Testnet key and rule | Key created on the producer's disk with `--new-pq-block-key` (file mode 0600, never copied); public key `9960a87f9f761515b0c23017bdd4fcd36f0cfec567cccc9af9cd7bed29df0337`; `GET /network/consensus` reports the rule from position 110 |
+| Testnet blocks | Block 87: ECDSA only. Blocks 88 to 114: ECDSA and SLH-DSA (the producer signs as soon as it holds the key; both are required from 110). 27 test transfers were sent through a local 0.12.0 follower |
+| Follower (ANET Core 0.12.0) | Followed the testnet to 115 blocks without an error |
+| `--verify-peer` (full re-verification) | PASSED: 115 blocks, 92 transactions |
+| Independent verifier (`research/pq-verify`, `fips205`) | Blocks 110 to 114 verify; each fails with one flipped bit or under another height |
+| Downgrade and tampering (block 112 served by a modifying proxy) | Signature removed: refused ("fails post-quantum block authentication (required from position 110)"). One character changed: refused ("SLH-DSA signature does not verify") |
+| Mainnet history with 0.12.0 | PASSED against `https://explorer.a-network.net`, 27 December 2026, 04:03 UTC: 52,564 blocks to height 52,556; hash chain, producer signatures and ledger invariants valid. Mainnet needs and gets no post-quantum signature |
+| Block size | Block 87 (one transfer) is 3,233 bytes as JSON, block 88 (one transfer) 13,743 bytes: the 7,856-byte signature adds 10,510 bytes as base64url |
+
+## Library level: research/pq-bench
+
+Verified: 26 December 2026, 18:22–18:33 UTC, at `c95d67382f89421665444fa7f96823a984ba489c` (`main`, release
+tag `v0.11.1`). The crate has its own workspace and is not linked into the node.
+
+### How to reproduce
 
 ```bash
 cd research/pq-bench
@@ -21,7 +51,7 @@ cargo audit --file Cargo.lock    # and: git show HEAD:Cargo.lock > /tmp/l && car
 Machine: Mac17,5 (Apple A18 Pro, 2 performance + 4 efficiency cores, 8 GiB), macOS 27.2.1, on AC power,
 rustc 1.95.0, release profile. Load averages before the run: 2.92 / 4.30 / 4.87. Total time 10 min 53 s, exit 0.
 
-## Results
+### Results
 
 | Suite | Passed | Failed | Skipped / ignored | Notes |
 |---|---:|---:|---:|---|
@@ -53,27 +83,28 @@ The 10 checks, each passed in all 3 runs:
 Every scheme signs with the FIPS 204/205 context string `anet-tx-v2`, so checks 3–5, 7 and 8 also show that
 a signature made under one context does not verify under another (domain separation).
 
-## Tests required before any activation, not yet performed
+## Tests required before any mainnet activation
 
-None of these can run until a post-quantum implementation exists in ANET Core. They are the exit criteria of
-Phase 1 and Phase 2 in [PQC_MIGRATION_SPEC.md](PQC_MIGRATION_SPEC.md).
+The exit criteria of Phase 1 and Phase 2 in [PQC_MIGRATION_SPEC.md](PQC_MIGRATION_SPEC.md) and
+[PQC_ARCHITECTURE.md](PQC_ARCHITECTURE.md) §8.
 
 | Test | Status |
 |---|---|
-| NIST known-answer tests through the node's own encoder/decoder | Not yet performed (library-level KATs above pass) |
-| Malformed public keys, truncated and oversized signatures at the node's parser | Not yet performed |
-| Cross-chain replay (mainnet ⇄ testnet chain-id binding of the post-quantum signature) | Not yet performed |
-| Algorithm downgrade and hybrid-signature bypass (block without the SLH-DSA part after activation) | Not yet performed |
-| Nonce replay with post-quantum authorizations | Not yet performed |
-| Wallet migration (key-transition transaction) | Not yet performed |
-| Supply and vesting invariants across migration | Not yet performed |
-| Full historical mainnet replay with the new rules | Not yet performed |
-| Multi-node devnet and public testnet compatibility | Not yet performed |
+| NIST known-answer tests through the node's own encoder/decoder | In part: ANET Core's pinned known answers match the independent `fips205` crate; the upstream ACVP suites pass at library level |
+| Malformed public keys, truncated and oversized signatures at the node's parser | Done for block signatures (`src/pq.rs`; the length is checked before decoding) |
+| Cross-chain replay (mainnet ⇄ testnet chain-id binding of the post-quantum signature) | Done for block signatures: the chain id is in the signed message and in the FIPS 205 context, and a signature does not verify under another chain id |
+| Algorithm downgrade and hybrid-signature bypass (block without the SLH-DSA part after activation) | Done: unit tests and the live testnet (block 112 without, or with a modified, SLH-DSA signature is refused) |
+| Nonce replay with post-quantum authorizations | Phase 2 (accounts): not yet performed |
+| Wallet migration (key-transition transaction) | Phase 2: not yet performed |
+| Supply and vesting invariants across migration | Phase 2: not yet performed |
+| Full historical mainnet replay with the new rules | Done for Phase 1: ANET Core 0.12.0 re-verified all 52,564 mainnet blocks (to height 52,556) on 27 December 2026; mainnet rules unchanged |
+| Multi-node devnet and public testnet compatibility | Done for Phase 1: the testnet producer and an independent 0.12.0 follower, across ECDSA-only blocks before position 110 and hybrid blocks after it |
 | Fuzzing of the new encodings | Not yet performed |
-| Mobile CPU, memory and battery | Not yet performed (desktop-class Apple A18 Pro numbers only) |
-| Block size and bandwidth with real blocks | Not yet performed (sizes derived in PQC_BENCHMARKS.md) |
-| Denial-of-service resistance (verification cost per block) | Not yet performed |
-| Cross-platform deterministic verification (x86-64, ARM64, Windows) | Not yet performed |
+| Mobile CPU, memory and battery | Not yet performed (the phone node runs the same follower code; Apple A18 Pro numbers only) |
+| Block size and bandwidth with real blocks | Done on the testnet: 10,510 more bytes per block as JSON |
+| Denial-of-service resistance (verification cost per block) | In part: one SLH-DSA verification per block (94.9 µs median on an Apple A18 Pro, [PQC_BENCHMARKS.md](PQC_BENCHMARKS.md)); the input length is checked first |
+| Cross-platform deterministic verification (x86-64, ARM64, Windows) | Done: the pinned known answers pass in CI on Linux x86-64, macOS ARM64 and Windows x86-64 |
+| Independent review of AIP-9 and `src/pq.rs` | Not started |
 
 ## Known limitations of these results
 
@@ -81,5 +112,7 @@ Phase 1 and Phase 2 in [PQC_MIGRATION_SPEC.md](PQC_MIGRATION_SPEC.md).
   independently audited. Cross-checks against libcrux (formally verified in parts by its authors) reduce but
   do not remove that risk; an implementation choice is part of the Phase 1 review.
 - One machine, one run of three. Numbers are a planning input, not a guarantee.
+- The testnet has one producer. Its SLH-DSA key, like its ECDSA key, is held on its hosting service.
+- No independent review of AIP-9 or `src/pq.rs` has been done.
 - Raw output of this run is kept by the maintainers; `RESULTS.md` embeds the full raw output of the
   20 December 2026 run with the same harness.

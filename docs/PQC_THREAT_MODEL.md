@@ -2,7 +2,7 @@
 
 | Field | Value |
 |---|---|
-| Status | Published 26 December 2026. Describes the live network at release v0.11.1 (commit `0dd27bf`) and the draft design in [PQC_ARCHITECTURE.md](PQC_ARCHITECTURE.md) |
+| Status | Published 26 December 2026. Describes the live network at release v0.11.1 (commit `0dd27bf`) and the approved design in [PQC_ARCHITECTURE.md](PQC_ARCHITECTURE.md), whose Phase 1 runs on the public testnet since 27 December 2026 (ANET Core 0.12.0) |
 | Adversary | A cryptographically relevant quantum computer (CRQC): large and fault-tolerant enough to run Shor's algorithm on 256-bit elliptic curves. **No such computer exists today** |
 
 ## 1. What a CRQC changes

@@ -5,6 +5,27 @@ https://a-network.net/post-quantum-roadmap/, generated from
 [`security/pqc-status.json`](https://a-network.net/security/pqc-status.json), whose SHA-256 is sealed on
 Layer 1 ([`security/pqc-seal.json`](https://a-network.net/security/pqc-seal.json)).
 
+## 2026-12-27: Phase 1 on the public testnet (ANET Core 0.12.0)
+
+- Implemented hybrid block authentication, [AIP-9](aips/aip-9.md) (`src/pq.rs`): from a chain's activation
+  position every block needs the ECDSA producer signature and an SLH-DSA-SHA2-128s (FIPS 205) signature
+  over `anet-block-v2|0302|chain_id|height|hash`, context `anet/{chain_id}/block/v2`. No fallback.
+  Mainnet has no activation position.
+- Activated on the public testnet `anet-testnet-1` from position 110, with a key created on the producer's
+  disk (public key `9960a87f…0337`). Verified by an ANET Core follower, `--verify-peer` (115 blocks), the
+  independent `fips205` verifier in `research/pq-verify`, and a modifying proxy: blocks without, or with
+  a changed, SLH-DSA signature are refused ([PQC_TEST_REPORT.md](PQC_TEST_REPORT.md)).
+- ANET Core 0.12.0 re-verified all 52,564 mainnet blocks unchanged.
+- Specifications approved: [PQC_ARCHITECTURE.md](PQC_ARCHITECTURE.md) and
+  [PQC_MIGRATION_SPEC.md](PQC_MIGRATION_SPEC.md) are no longer drafts (owner approval of 26 December 2026,
+  item B8). [QUANTUM_PLAN.md](QUANTUM_PLAN.md): Phase 1 is no longer at risk of not starting; its
+  mainnet activation waits for an independent review and an announced height.
+- Verified in transit: a-network.net (GitHub's edge) and explorer, testnet and the app API (Cloudflare in
+  front of Render) negotiate the hybrid post-quantum key exchange X25519MLKEM768 in TLS 1.3 when the
+  client offers it. This is the hosting providers' feature, not ANET Core code; it protects traffic, not
+  on-chain signatures.
+- Status: nothing post-quantum is active on mainnet; no mainnet activation height; no independent audit.
+
 ## 2026-12-26: public roadmap and manifest 1.0.0
 
 - Published the Post-Quantum Security & Migration Roadmap page and the machine-readable manifest

@@ -1,9 +1,9 @@
-# Post-quantum migration specification (draft)
+# Post-quantum migration specification
 
 | Field | Value |
 |---|---|
-| Status | **Draft for review**, 26 December 2026. Not an approved amendment; no code; no activation height |
-| Becomes a rule | Through AIP-9, with the conditions of [PQC_ARCHITECTURE.md](PQC_ARCHITECTURE.md) §8 |
+| Status | **Approved specification** (owner approval of 26 December 2026, item B8). Phase 2: no code and no activation height yet |
+| Becomes a rule | Through its own amendment after AIP-9, with the conditions of [PQC_ARCHITECTURE.md](PQC_ARCHITECTURE.md) §8 |
 | Principle | An account moves only with its owner's own signatures. Nothing is confiscated, redistributed or newly issued |
 
 ## 1. Invariants
