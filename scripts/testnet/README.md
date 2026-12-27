@@ -109,5 +109,21 @@ Top up the faucet: raise `TESTNET_FAUCET_FUND_ANET` (the total it has received) 
 Reset the testnet: delete the database and the disk, then deploy again; a new genesis block starts a new
 chain, and followers delete their store.
 
+### Post-quantum block authentication (AIP-9)
+
+From chain position `ANET_TEST_PQ_BLOCK_POSITION` (110) every testnet block carries the producer's ECDSA
+signature and an SLH-DSA-SHA2-128s signature by `ANET_TEST_PQ_BLOCK_KEY`, and every node with these
+settings refuses a block without both (`docs/aips/aip-9.md`). The SLH-DSA key was created on the
+service's own disk in its shell, on 27 December 2026, and never left it:
+
+```bash
+anet-private-mainnet --new-pq-block-key /var/data/anet/pq-block.key   # prints the public key
+```
+
+The producer refuses to seal a block from that position without the key. The rule pins one key, so if
+the disk is ever lost the testnet is reset (see above) with a new key and position. Anyone can re-check
+every signature with a second FIPS 205
+implementation: `cd research/pq-verify && cargo run --release -- https://testnet.a-network.net`.
+
 Costs (Render, December 2026): web service 0.5c-512mb $7 a month, its 1 GB disk $0.25, PostgreSQL
 0.1c-256mb $6 plus 1 GB storage $0.30: about $13.55 a month.
