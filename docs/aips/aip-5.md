@@ -109,6 +109,11 @@ keeper passes unchanged to the BNB Chain claim.
   producer from accepting a claim the seller could no longer match on BNB Chain. Followers never
   read a clock, so this can never stall a block. Refunds stay height-based. It also refuses a lock
   whose deadline has passed.
+- **Heartbeat blocks (policy, not consensus; ANET Core 0.12.1, owner decision of 28 December 2026).**
+  While any lock is open, the producer seals a block at least every 5 minutes
+  (`htlc::HEARTBEAT_SECONDS`), even with no other work, so expiry heights keep pace with time: a lock
+  expiring 73 blocks ahead expires within about 6 hours instead of after a pause of days. Followers
+  check nothing new, and blocks still come faster when there is other work.
 - It checks a lock's nonce under its state lock (`SealedActionNonces`), debits the fee with
   `with_network_fee` (restored if the lock is refused) and judges every rule on its sealed state as
   followers judge it; a claim or refund settles a lock in its state at once, so the next request
@@ -178,7 +183,7 @@ response except the new routes and `aip5_height`.
 | The producer accepts a claim after the deadline | Not rejected by followers (§2.5 is policy); bounded by *E* |
 | A wallet reveals the secret after *D* | The producer refuses the claim but has seen the secret: wallets must check *D* themselves and never send the secret after it |
 | It delays or leaves out a lock or refund | Not prevented, as for every operation; the coins stay in escrow, then refund from *E* |
-| **Timeouts across the two chains** | The seller is safe while every claim Layer 1 accepts comes well before *T*: with an honest producer claims stop at *D*, so *T* ≥ *D* + 24 h leaves a keeper a day to claim on BNB Chain. *E* binds even a dishonest producer but is no fixed time (pauses of days), so it cannot replace *D*. The buyer needs the lock sealed and *D* and *E* far enough ahead (at least 12 blocks) before revealing the secret. The website should always sign a deadline |
+| **Timeouts across the two chains** | The seller is safe while every claim Layer 1 accepts comes well before *T*: with an honest producer claims stop at *D*, so *T* ≥ *D* + 24 h leaves a keeper a day to claim on BNB Chain. *E* binds even a dishonest producer but is no fixed time, so it cannot replace *D*; from 0.12.1 an honest producer seals a block at least every 5 minutes while a lock is open (§2.5), which bounds the time to *E*, but a stopped producer still stalls it. The buyer needs the lock sealed and *D* and *E* far enough ahead (at least 12 blocks) before revealing the secret. The website should always sign a deadline |
 | Spam | Every lock pays the 25,000 ANTS network fee; claims and refunds are free but each lock settles once, and the producer refuses invalid ones |
 
 ## 6. Test plan

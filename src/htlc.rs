@@ -93,6 +93,20 @@ pub fn is_active(chain_id: &str, height: u64) -> bool {
     activation_height(chain_id).is_some_and(|start| height >= start)
 }
 
+/// Producer policy (owner decision, 28 December 2026), not a consensus rule: while any lock is
+/// open, the producer seals a block at least every `HEARTBEAT_SECONDS`, so expiry heights keep
+/// pace with time when there is no other work. Followers accept these blocks like any other.
+pub const HEARTBEAT_SECONDS: i64 = 300;
+
+/// Whether the producer owes a heartbeat block now (see `HEARTBEAT_SECONDS`).
+pub fn heartbeat_due(
+    open_locks: bool,
+    last_epoch_end: Option<DateTime<Utc>>,
+    now: DateTime<Utc>,
+) -> bool {
+    open_locks && last_epoch_end.is_some_and(|end| (now - end).num_seconds() >= HEARTBEAT_SECONDS)
+}
+
 /// What the routes answer for the block at `height` before the activation
 /// height.
 pub fn check_active(chain_id: &str, height: u64) -> Result<()> {
@@ -374,6 +388,11 @@ impl Registry {
             .filter(|lock| lock.status == OPEN)
             .map(|lock| u128::from(lock.amount_ants))
             .sum()
+    }
+
+    /// Whether any lock is open.
+    pub fn has_open(&self) -> bool {
+        self.locks.values().any(|lock| lock.status == OPEN)
     }
 
     /// The locks `wallet` sends or receives, with `status`, newest first.
@@ -816,6 +835,29 @@ mod tests {
             settled_height: None,
             preimage: None,
         }
+    }
+
+    /// Producer policy: while a lock is open, a block is due once the latest one is
+    /// `HEARTBEAT_SECONDS` old; with no open lock, never.
+    #[test]
+    fn a_heartbeat_block_is_due_only_while_a_lock_is_open() {
+        let last = Utc.with_ymd_and_hms(2027, 1, 17, 12, 0, 0).unwrap();
+        let at = |seconds| last + Duration::seconds(seconds);
+        let mut locks = Registry::default();
+        assert!(
+            !heartbeat_due(locks.has_open(), Some(last), at(3_600)),
+            "no open lock"
+        );
+        locks.open(lock_with(hashlock(&SECRET))).unwrap();
+        assert!(locks.has_open());
+        assert!(!heartbeat_due(true, Some(last), at(HEARTBEAT_SECONDS - 1)));
+        assert!(heartbeat_due(true, Some(last), at(HEARTBEAT_SECONDS)));
+        assert!(
+            !heartbeat_due(true, None, at(HEARTBEAT_SECONDS)),
+            "no block yet"
+        );
+        locks.settle(&"11".repeat(32), 5, None);
+        assert!(!locks.has_open(), "a refunded lock needs no heartbeat");
     }
 
     /// The BNB Chain contract takes the preimage as a `bytes32` and checks

@@ -1800,6 +1800,11 @@ impl NodeState {
             || self.pending_activated_supply_ants > 0
             || self.pending_state_commit
             || !self.pending_mining_proofs.is_empty()
+            || htlc::heartbeat_due(
+                self.htlcs.has_open(),
+                self.blocks.last().map(|block| block.epoch_end),
+                Utc::now(),
+            )
     }
 
     /// Height of the block that will seal anything accepted now: the mempool
