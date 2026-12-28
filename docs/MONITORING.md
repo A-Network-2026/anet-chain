@@ -1,9 +1,10 @@
 # Chain monitor
 
 `.github/workflows/chain-monitor.yml` checks the public network from GitHub's servers, outside
-the project's own machines. It runs every hour at minute 23 (UTC) and on demand (Actions →
-Chain monitor → Run workflow). It is read-only: the job token can only read the repository
-and its attestations, it uses no secrets, it does not check out the code, and the only program
+the project's own machines (Render and Fly.io): it keeps running when either is down. It runs every
+15 minutes (minutes 8, 23, 38 and 53 UTC) and on demand (Actions → Chain monitor → Run workflow). It is
+read-only on the chain: the job token can read the repository and its attestations and open an alert issue,
+it uses no secrets, it does not check out the code, and the only program
 it runs is the published release binary.
 
 ## What it checks
@@ -14,14 +15,16 @@ it runs is the published release binary.
 | For releases that carry an SBOM, checks the build provenance of the archive and `SHA256SUMS` with `gh attestation verify`, requiring `node-ci.yml` and the release tag (older releases get a notice) | the provenance is missing or does not match |
 | Runs `anet-private-mainnet --verify-peer https://explorer.a-network.net --expect-chain-id anet-private-mainnet-1 --verify-once`, which downloads the producer's whole history and re-verifies every block: hash chain, producer signatures, transaction signatures, ledger and supply rules | any block or the reported tip fails verification |
 | Reads the producer's tip from `/sync/head`, fetches that block from `/blocks/<hash>` and checks its `epoch_end` | the newest block ended more than 2 hours ago (`MAX_TIP_AGE_SECONDS`) |
-| Compares https://explorer.a-network.net (reference), https://anet-private-mainnet.onrender.com and https://anet-i5.tailaadc35.ts.net: chain id, genesis block, and the block hash at the newest chain position both nodes have | two nodes have different blocks at the same position, or a node reports another chain or genesis; also when one of the first two does not answer |
+| Compares https://explorer.a-network.net (reference), https://anet-private-mainnet.onrender.com (standby, Render), https://follower.a-network.net (external follower, Fly.io) and https://anet-i5.tailaadc35.ts.net: chain id, genesis block, and the block hash at the newest chain position both nodes have | two nodes have different blocks at the same position, or a node reports another chain or genesis; also when one of the first three does not answer |
+| Reads https://follower.a-network.net/infra.json (written every minute by the follower) and its TLS certificate | the report is more than 5 minutes old, the volume is more than 70% full, less than 15% memory is available, the certificate expires within 14 days, or the machine is sized above the approved US$10 a month (estimated from its memory and volume at Fly.io's prices); a load above 2× its CPUs is a warning |
+| On a failed scheduled run, opens an issue titled "Chain monitor alert" (or comments on the open one) | — |
 
 Warnings, which do not fail the run: anet-i5 (a home computer) does not answer, or a node is
 more than 10 blocks behind the reference (`MAX_LAG_BLOCKS`).
 
 Each check runs even when an earlier one failed, except the two that need the downloaded
-release. The full verification runs every 6 hours on schedule (`FULL_VERIFY_EVERY_HOURS: 6`) and on
-every manual run; the other checks run every hour (see Bandwidth below).
+release. The full verification runs every 6 hours on schedule (`FULL_VERIFY_EVERY_HOURS: 6`, the first run of
+those hours) and on every manual run; the other checks run every 15 minutes (see Bandwidth below).
 
 ## How alerts reach the owner
 
@@ -37,12 +40,16 @@ For the owner to get the emails:
 2. In that account's GitHub settings, Notifications → System → Actions: email on, and
    "Only notify for failed workflows" checked.
 
+A failed scheduled run also opens (or comments on) the issue "Chain monitor alert" in this repository;
+GitHub notifies the repository owner of new issues by email and in the GitHub mobile app. Neither path depends on
+Render, Fly.io or the website. Close the issue once a run passes again.
+
 Warnings do not send email; they appear on the run's summary page.
 
 ## Limits
 
 - **Best effort timing.** GitHub may start scheduled runs late or skip them when it is busy.
-  This is not a pager: expect detection within one to two hours, not minutes.
+  This is not a pager: expect detection within 15 to 30 minutes, sometimes later.
 - **Automatic disabling.** GitHub disables scheduled workflows in a public repository after
   60 days without activity in the repository. Re-enable it on the Actions tab; notifications
   then go to whoever re-enabled it.
@@ -74,3 +81,15 @@ anet-private-mainnet --verify-peer https://explorer.a-network.net \
 ```
 
 Node operators can also watch their own follower: `docs/NODE_OPERATOR_GUIDE.md`, section 8.
+
+The external follower (Fly.io, `deploy/fly-follower`):
+
+```bash
+curl -s https://follower.a-network.net/health
+curl -s https://follower.a-network.net/infra.json   # disk, memory, load
+deploy/fly-follower/acceptance.sh                  # the full acceptance checks
+fly status -a anet-mainnet-follower                # machine state (Fly.io login)
+```
+
+Monthly cost: Fly.io dashboard → Billing (organization A-Network). The monitor fails if the machine is resized above
+the approved US$10 a month.

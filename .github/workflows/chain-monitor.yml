@@ -1,12 +1,13 @@
 name: Chain monitor
 
-# Independent check of the public network from GitHub's servers, every hour.
-# Read-only: it downloads the latest release, verifies the producer's full
-# history with it and compares the tips of the public nodes. docs/MONITORING.md
+# Independent check of the public network from GitHub's servers, every 15 minutes: it keeps
+# running when Render or Fly.io is down. Read-only: it downloads the latest release, verifies the
+# producer's full history with it, compares the tips of the public nodes and checks the external
+# follower's resources, certificate and cost. A failure emails the owner and opens an issue. docs/MONITORING.md
 
 on:
   schedule:
-    - cron: '23 * * * *'
+    - cron: '8,23,38,53 * * * *'
   workflow_dispatch:
 
 permissions:
@@ -23,6 +24,7 @@ jobs:
     permissions:
       contents: read
       attestations: read
+      issues: write
     defaults:
       run:
         shell: bash
@@ -32,7 +34,10 @@ jobs:
       PLATFORM: linux-x86_64
       PRODUCER: https://explorer.a-network.net
       # Run by the project: no answer fails the check. The first one is the reference.
-      REQUIRED_NODES: https://explorer.a-network.net https://anet-private-mainnet.onrender.com
+      REQUIRED_NODES: https://explorer.a-network.net https://anet-private-mainnet.onrender.com https://follower.a-network.net
+      # A Network's external follower on Fly.io (deploy/fly-follower): resources, certificate, cost.
+      EXTERNAL_FOLLOWER: https://follower.a-network.net
+      MAX_MONTHLY_USD: 10
       # A home computer: no answer is only a warning.
       OPTIONAL_NODES: https://anet-i5.tailaadc35.ts.net
       MAX_TIP_AGE_SECONDS: 7200
@@ -90,7 +95,7 @@ jobs:
         run: |
           set -euo pipefail
           hour=$(date -u +%H)
-          if [ "$GITHUB_EVENT_NAME" = schedule ] && [ $(( 10#$hour % FULL_VERIFY_EVERY_HOURS )) -ne 0 ]; then
+          if [ "$GITHUB_EVENT_NAME" = schedule ] && { [ $(( 10#$hour % FULL_VERIFY_EVERY_HOURS )) -ne 0 ] || [ "$(date -u +%M)" -ge 15 ]; }; then
             echo "Skipped: on schedule the full verification runs every $FULL_VERIFY_EVERY_HOURS hours (hour $hour UTC)."
             exit 0
           fi
@@ -169,3 +174,41 @@ jobs:
             fi
           done
           exit "$failed"
+
+      - name: Check the external follower's resources, certificate and cost
+        if: ${{ !cancelled() }}
+        run: |
+          set -euo pipefail
+          host=${EXTERNAL_FOLLOWER#https://}
+          infra=$(curl -fsS --retry 2 --retry-all-errors --max-time 30 "$EXTERNAL_FOLLOWER/infra.json")
+          echo "$EXTERNAL_FOLLOWER/infra.json: $infra"
+          age=$(jq -rn --arg t "$(jq -r .at <<<"$infra")" 'now - ($t | fromdateiso8601) | floor')
+          disk=$(jq '.disk_used_bytes * 100 / .disk_total_bytes | floor' <<<"$infra")
+          mem=$(jq '.mem_available_bytes * 100 / .mem_total_bytes | floor' <<<"$infra")
+          load=$(jq '.load5 / .cpus * 100 | floor' <<<"$infra")
+          # Fly.io (iad, Dec 2026): shared-cpu-1x with 1 GB $6.70/month, each further GB $6.00, volumes $0.15/GB/month.
+          cost=$(jq '6.70 + ([((.mem_total_bytes / 1073741824) - 1) | ceil, 0] | max) * 6 + .disk_total_bytes / 1e9 * 0.15 | . * 100 | round / 100' <<<"$infra")
+          days=$(( ( $(date -d "$(echo | openssl s_client -connect "$host:443" -servername "$host" 2>/dev/null | openssl x509 -noout -enddate | cut -d= -f2)" +%s) - $(date +%s) ) / 86400 ))
+          echo "report ${age}s old; disk ${disk}% used; memory ${mem}% available; load ${load}% of the CPUs; about \$${cost}/month; certificate valid ${days} more days"
+          failed=0
+          [ "$age" -le 300 ] || { echo "::error::$host has not refreshed infra.json for ${age}s"; failed=1; }
+          [ "$disk" -le 70 ] || { echo "::error::$host volume is ${disk}% full: extend it (fly volumes extend)"; failed=1; }
+          [ "$mem" -ge 15 ] || { echo "::error::$host has only ${mem}% memory available"; failed=1; }
+          [ "$load" -le 200 ] || echo "::warning::$host load is ${load}% of its CPUs"
+          [ "$days" -ge 14 ] || { echo "::error::$host certificate expires in $days days"; failed=1; }
+          jq -e --argjson max "$MAX_MONTHLY_USD" --argjson c "$cost" -n '$c <= $max' >/dev/null || { echo "::error::$host is sized at about \$$cost/month, above the approved \$$MAX_MONTHLY_USD"; failed=1; }
+          exit "$failed"
+
+      - name: Open or update the alert issue
+        if: ${{ failure() && github.event_name == 'schedule' }}
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+        run: |
+          title="Chain monitor alert"
+          number=$(gh issue list --repo "$GITHUB_REPOSITORY" --state open --search "\"$title\" in:title" --json number --jq '.[0].number // empty' || true)
+          if [ -n "$number" ]; then
+            gh issue comment "$number" --repo "$GITHUB_REPOSITORY" --body "Still failing: $RUN_URL" || true
+          else
+            gh issue create --repo "$GITHUB_REPOSITORY" --title "$title" --body "The chain monitor failed: $RUN_URL. It checks the producer, the standby, the external follower (follower.a-network.net) and its resources from GitHub's servers. Close this issue once the run passes again (docs/MONITORING.md)." || true
+          fi

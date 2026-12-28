@@ -162,6 +162,19 @@ From app version 1.0.138 the A Network app runs the node itself (ANET DAPP → N
 
 To let other computers sync from you, bind the RPC to a reachable address (for example `0.0.0.0:9090`) and give them your URL.
 
+Public mainnet nodes you can follow or compare against (read-only; none needs an account):
+
+| Node | Run by | Hosting |
+|---|---|---|
+| `https://explorer.a-network.net` | A Network (the block producer) | Render |
+| `https://anet-private-mainnet.onrender.com` | A Network (standby follower) | Render |
+| `https://follower.a-network.net` | A Network (external follower) | Fly.io; deploy your own with `deploy/fly-follower` |
+| `https://anet-i5.tailaadc35.ts.net` | A home computer, online only at times | Tailscale Funnel |
+
+A new follower downloads the chain archive from GitHub and verifies every block itself, so it trusts none of these
+nodes for history. Listing several (`--follow-peer a,b,c`) keeps it syncing when one host is down. Followers never
+produce blocks: mainnet has one block producer, run by A Network.
+
 ## 7. Read-only RPC
 
 | Endpoint | Returns |
