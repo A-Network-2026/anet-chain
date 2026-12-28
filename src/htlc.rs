@@ -1016,12 +1016,22 @@ mod tests {
         lock.preimage = Some(hex::encode(SECRET));
         let pending = serde_json::to_value(LockView::new(&lock, None, true)).unwrap();
         assert_eq!(
-            (pending["status"].as_str(), pending["pending"].as_bool(), pending["preimage"].is_null()),
+            (
+                pending["status"].as_str(),
+                pending["pending"].as_bool(),
+                pending["preimage"].is_null()
+            ),
             (Some("claimed"), Some(true), true)
         );
         let sealed = serde_json::to_value(LockView::new(&lock, None, false)).unwrap();
-        assert_eq!(sealed["preimage"].as_str(), Some(hex::encode(SECRET).as_str()));
-        assert_eq!(LockView::new(&lock, None, true).lock.hashlock, lock.hashlock);
+        assert_eq!(
+            sealed["preimage"].as_str(),
+            Some(hex::encode(SECRET).as_str())
+        );
+        assert_eq!(
+            LockView::new(&lock, None, true).lock.hashlock,
+            lock.hashlock
+        );
     }
 
     /// Producer policy (0.12.3): a claim still unsealed `LATE_CLAIM_SECONDS`
