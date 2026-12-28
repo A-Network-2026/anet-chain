@@ -137,7 +137,7 @@ keeper passes unchanged to the BNB Chain claim.
   seals a claim `htlc::LATE_CLAIM_SECONDS` (300 s) or more after its lock's *D*: it exits instead,
   and the restart drops every unsealed operation, so the lock stays open and refunds from *E*.
   Blocks seal within seconds of a claim, so a claim accepted before *D* is this late only when block
-  production stopped. Followers do not check this; making it a consensus rule needs its own AIP.
+  production stopped. Followers do not check this; making it a consensus rule needs its own AIP (draft: `aip-10.md`).
 
 ### 2.6 Routes
 
