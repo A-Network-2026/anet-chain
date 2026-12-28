@@ -191,6 +191,9 @@ jobs:
           days=$(( ( $(date -d "$(echo | openssl s_client -connect "$host:443" -servername "$host" 2>/dev/null | openssl x509 -noout -enddate | cut -d= -f2)" +%s) - $(date +%s) ) / 86400 ))
           echo "report ${age}s old; disk ${disk}% used; memory ${mem}% available; load ${load}% of the CPUs; about \$${cost}/month; certificate valid ${days} more days"
           failed=0
+          # The keeper and the website skip a follower more than 3 blocks behind; alert when it stays behind.
+          lag=$(( $(curl -fsS --max-time 30 "$PRODUCER/sync/head" | jq -r .block_count) - $(curl -fsS --max-time 30 "$EXTERNAL_FOLLOWER/sync/head" | jq -r .block_count) ))
+          [ "$lag" -le "$MAX_LAG_BLOCKS" ] || { echo "::error::$host is $lag blocks behind the producer"; failed=1; }
           [ "$age" -le 300 ] || { echo "::error::$host has not refreshed infra.json for ${age}s"; failed=1; }
           [ "$disk" -le 70 ] || { echo "::error::$host volume is ${disk}% full: extend it (fly volumes extend)"; failed=1; }
           [ "$mem" -ge 15 ] || { echo "::error::$host has only ${mem}% memory available"; failed=1; }

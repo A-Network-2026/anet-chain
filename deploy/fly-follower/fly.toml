@@ -30,11 +30,14 @@ kill_timeout = 30
     soft_limit = 150
     hard_limit = 200
 
+  # Liveness: /sync/head answers whenever the node serves its verified chain, even with every peer unreachable
+  # (/health reports the peer error, and a failing check would stop Fly routing traffic exactly during a Render
+  # outage). Lag is alerted by the GitHub chain monitor instead.
   [[http_service.checks]]
     grace_period = "120s"
     interval = "30s"
     method = "GET"
-    path = "/health"
+    path = "/sync/head"
     timeout = "5s"
 
 [[restart]]
