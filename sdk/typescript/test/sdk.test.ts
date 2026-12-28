@@ -8,6 +8,8 @@ import {
   addressFromPrivateKey,
   canonicalJson,
   createTokenRequest,
+  htlcLockRequest,
+  normalizeHex32,
   domainRequest,
   formatAnet,
   isDomainName,
@@ -136,4 +138,15 @@ test("the fixed network fee is signed only on fee routes and only once active", 
     signTransfer(KEY, { to: TO, amountAnts: 100, nonce: 1 }, { chainId: CHAIN, timestamp: AT, networkFeeActive });
   assert.equal(transfer(false).fee_ants, MIN_FEE_ANTS);
   assert.equal(transfer(true).fee_ants, FIXED_NETWORK_FEE_ANTS);
+});
+
+test("an AIP-5 lock request is signed as the node checks it, with the network fee once active", () => {
+  const key = "11".repeat(32);
+  const body = htlcLockRequest(key, { recipient: " anetaFE0A34FC29BEBD5B7D46724A1D2BEF60AC6 ", amountAnts: 50_000_000, hashlock: "0x" + "AB".repeat(32), expiryHeight: 60_100, deadline: "2027-01-20T00:00:00Z" },
+    { chainId: "anet-private-mainnet-1", networkFeeActive: true, nonce: 7, timestamp: new Date(0) });
+  assert.equal(verifyAction(body.auth, "htlc_lock"), body.wallet);
+  assert.deepEqual(body.auth.payload, { route: "htlc_lock", wallet: body.wallet, recipient: "ANETAFE0A34FC29BEBD5B7D46724A1D2BEF60AC6", amount_ants: "50000000", hashlock: "ab".repeat(32), expiry_height: 60_100, deadline: "2027-01-20T00:00:00Z", counter: null, network_fee_ants: 25_000 });
+  assert.equal(body.amount_ants, "50000000");
+  assert.equal(normalizeHex32("0X" + "CD".repeat(32)), "cd".repeat(32));
+  assert.throws(() => normalizeHex32("ab".repeat(31)), /64 hex/);
 });

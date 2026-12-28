@@ -20,6 +20,10 @@ const account = await client.account("ANETB7D253831AFBB32891FB29F9A18860F5C508")
 console.log(formatAnet(account.ants_balance), "ANET");
 ```
 
+AIP-5 locks (from block 60,000): `htlc(id)`, `htlcsOf(wallet, status)`, `htlcLock(key, request)` (signed, network fee),
+`htlcClaim(id, secret)` and `htlcRefund(id)` (unsigned, free; writes go to the producer). A claim's `preimage` shows
+once sealed (ANET Core 0.12.2). P2P recovery without A Network: [`contracts/P2P_RECOVERY.md`](https://github.com/A-Network-2026/A-Network-2026/blob/main/contracts/P2P_RECOVERY.md).
+
 Documentation: [a-network.net/developers](https://a-network.net/developers/sdk.html), the [Developer Guide](https://github.com/A-Network-2026/anet-chain/blob/main/docs/DEVELOPER_GUIDE.md), the [ANRC-20 specification](https://github.com/A-Network-2026/anet-chain/blob/main/docs/ANRC20_SPEC.md) and the [`.ant` names specification](https://github.com/A-Network-2026/anet-chain/blob/main/docs/ANT_DOMAINS_SPEC.md).
 
 ## Develop

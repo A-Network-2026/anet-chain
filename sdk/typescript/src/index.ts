@@ -244,6 +244,61 @@ export function tokenMoveRequest(key: PrivateKey, kind: "transfer" | "mint", sym
   return { auth: signAction(key, route, withNetworkFee(route, { route, ...normalized }, options.networkFeeActive), options), ...normalized };
 }
 
+// ── AIP-5 hash time-locked transfers (docs/aips/aip-5.md), from block 60,000 ──────────
+
+/** 64 lowercase hex characters (a lock id, hashlock or 32-byte secret), `0x` optional. */
+export function normalizeHex32(value: string): string {
+  const text = value.trim().toLowerCase().replace(/^0x/, "");
+  if (!/^[0-9a-f]{64}$/.test(text)) throw new Error("expected 64 hex characters");
+  return text;
+}
+
+export interface HtlcLockRequest {
+  recipient: string;
+  amountAnts: Amount;
+  /** SHA-256 of the 32-byte secret. */
+  hashlock: string;
+  /** 12 to 2,016 blocks above the block that seals the lock. */
+  expiryHeight: number;
+  /** RFC 3339: the producer takes no claim from then on (`null`: none). */
+  deadline?: string | null;
+  /** Metadata binding the lock to another chain; not interpreted. */
+  counter?: Json;
+}
+
+/** A lock as nodes report it. `preimage` shows once its claim is sealed (ANET Core 0.12.2); `pending` on the producer only. */
+export interface HtlcLock {
+  id: string;
+  sender: string;
+  recipient: string;
+  amount_ants: number;
+  hashlock: string;
+  expiry_height: number;
+  deadline: string | null;
+  counter: Json;
+  status: "open" | "claimed" | "refunded";
+  locked_height: number;
+  settled_height: number | null;
+  preimage: string | null;
+  unlocks: Array<{ unlock_ms: number; ants: number }> | null;
+  pending?: boolean;
+}
+
+/** Body for `POST /htlc/lock`; its `auth.action_hash` is the lock's id. */
+export function htlcLockRequest(key: PrivateKey, request: HtlcLockRequest, options: SignOptions) {
+  const fields = {
+    wallet: addressFromPrivateKey(key),
+    recipient: request.recipient.trim().toUpperCase(),
+    amount_ants: exactAmount(request.amountAnts),
+    hashlock: normalizeHex32(request.hashlock),
+    expiry_height: request.expiryHeight,
+    deadline: request.deadline ?? null,
+    counter: request.counter ?? null,
+  };
+  const payload = withNetworkFee("htlc_lock", { route: "htlc_lock", ...fields }, options.networkFeeActive);
+  return { ...fields, auth: signAction(key, "htlc_lock", payload, options) };
+}
+
 // ── .ant names (docs/ANT_DOMAINS_SPEC.md) ───────────────────────────────────
 
 export const DOMAIN_ROUTES = {
@@ -464,5 +519,25 @@ export class AnetClient {
   }
   async domainAction(key: PrivateKey, action: DomainAction, name: string, fields: DomainFields = {}) {
     return this.post<DomainView>(DOMAIN_ROUTES[action], domainRequest(key, action, name, fields, await this.signOptions()));
+  }
+
+  /** AIP-5: a lock by id (followers show sealed data only). */
+  htlc(id: string) {
+    return this.get<HtlcLock>(`/htlc/${normalizeHex32(id)}`);
+  }
+  htlcsOf(wallet: string, status?: HtlcLock["status"]) {
+    return this.get<{ locks: HtlcLock[] }>(`/htlc?wallet=${wallet.trim().toUpperCase()}${status ? `&status=${status}` : ""}`);
+  }
+  /** Producer only. Signed; pays the network fee. */
+  async htlcLock(key: PrivateKey, request: HtlcLockRequest) {
+    return this.post<HtlcLock>("/htlc/lock", htlcLockRequest(key, request, await this.signOptions()));
+  }
+  /** Producer only. Unsigned and free; pays only the lock's recipient, before its deadline and expiry. */
+  htlcClaim(id: string, preimage: string) {
+    return this.post<HtlcLock>("/htlc/claim", { id: normalizeHex32(id), preimage: normalizeHex32(preimage) });
+  }
+  /** Producer only. Unsigned and free, from the expiry height; pays only the lock's sender. */
+  htlcRefund(id: string) {
+    return this.post<HtlcLock>("/htlc/refund", { id: normalizeHex32(id) });
   }
 }
