@@ -272,12 +272,12 @@ if (phase === "aip5") {
   check("a lock cannot be refunded before its expiry height", /can be refunded from block/.test(notYet), notYet);
   const dBefore = await view(producer, D);
   const claimed = await claim(sold.id, `0x${s1.toUpperCase()}`);
-  check("anyone claims it with the secret (0x and upper case accepted)", claimed.status === "claimed" && claimed.preimage === s1 && claimed.pending, claimed);
+  check("anyone claims it with the secret (0x and upper case accepted); its preimage shows once sealed (0.12.2)", claimed.status === "claimed" && claimed.pending && claimed.preimage === null, claimed);
   // Keepers see the secret at once: the producer reports the claim pending until it is sealed.
   const [byId, byWallet] = await Promise.all([producer.get<Lock>(`/htlc/${sold.id}`), producer.get<{ locks: Lock[] }>(`/htlc?wallet=${D}&status=claimed`)]);
   const tipNow = (await producer.syncHead()).tip_height ?? -1;
   const listed = byWallet.locks.find((entry) => entry.id === sold.id);
-  check("the producer serves the pending claim and its preimage at once", [byId, listed].every((entry) => entry?.status === "claimed" && entry.preimage === s1 && (entry.pending || tipNow >= (entry.settled_height ?? Infinity))), { byId, listed, tipNow });
+  check("the producer serves the pending claim at once and its preimage once sealed", [byId, listed].every((entry) => entry?.status === "claimed" && (entry.pending ? entry.preimage === null : entry.preimage === s1)), { byId, listed, tipNow });
   const twice = await refusal(() => claim(sold.id, s1));
   check("a lock settles once", /already claimed/.test(twice), twice);
   await sealed();

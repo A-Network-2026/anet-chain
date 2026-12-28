@@ -3432,8 +3432,9 @@ impl NodeState {
     /// coins go to the recipient. The producer refuses a claim at or after
     /// the deadline the sender signed (`htlc::check_deadline`): its own
     /// policy, which followers do not check, so it can never stall a block.
-    /// The lock reports the claim and its preimage at once, pending until
-    /// sealed, so keepers see the secret immediately.
+    /// The lock reports the claim at once, pending until sealed; its
+    /// preimage shows once sealed (`htlc::LockView::new`), so keepers act
+    /// only on a claim that can no longer be lost.
     pub fn htlc_claim(&mut self, id: &str, preimage: &str) -> Result<htlc::LockView> {
         let height = self.next_block_height();
         htlc::check_active(&self.chain_id, height)?;
@@ -3512,16 +3513,15 @@ impl NodeState {
     /// sealed, so the producer reports what followers report.
     fn lock_view(&self, lock: &htlc::Lock) -> htlc::LockView {
         let now_ms = Utc::now().timestamp_millis();
-        htlc::LockView {
-            lock: lock.clone(),
-            unlocks: self
-                .vesting
+        htlc::LockView::new(
+            lock,
+            self.vesting
                 .is_active()
                 .then(|| self.vesting.escrow_unlocks(&lock.id, now_ms)),
-            pending: self.pending_events.iter().any(|event| {
+            self.pending_events.iter().any(|event| {
                 htlc::is_record(event) && event.attributes.get("id") == Some(&lock.id)
             }),
-        }
+        )
     }
 
     /// AIP-8 R3: whether the next block takes native burns.

@@ -176,6 +176,25 @@ pub struct LockView {
     pub pending: bool,
 }
 
+impl LockView {
+    /// Producer policy, not a consensus rule: while an operation on the lock
+    /// awaits sealing, a claim's secret is not shown. A restart forgets an
+    /// unsealed claim, and its deadline may pass before it can be sent again;
+    /// a secret shown before the seal could then pay the other chain while
+    /// this claim never seals. Once sealed it shows, as on every follower.
+    pub fn new(lock: &Lock, unlocks: Option<Vec<vesting::Unlock>>, pending: bool) -> Self {
+        let mut lock = lock.clone();
+        if pending {
+            lock.preimage = None;
+        }
+        Self {
+            lock,
+            unlocks,
+            pending,
+        }
+    }
+}
+
 /// SHA-256 hex digests: hashlocks, preimages and lock ids, as sealed.
 fn is_hex32(text: &str) -> bool {
     text.len() == 64
@@ -970,6 +989,25 @@ mod tests {
                 "{error}"
             );
         }
+    }
+
+    /// A restart forgets an unsealed claim and its deadline may pass before
+    /// it is sent again: a secret shown before the seal could pay the other
+    /// chain while the buyer's claim never seals, so it shows once sealed.
+    #[test]
+    fn a_claim_shows_its_secret_only_once_sealed() {
+        let mut lock = lock_with(hashlock(&SECRET));
+        lock.status = CLAIMED;
+        lock.settled_height = Some(7);
+        lock.preimage = Some(hex::encode(SECRET));
+        let pending = serde_json::to_value(LockView::new(&lock, None, true)).unwrap();
+        assert_eq!(
+            (pending["status"].as_str(), pending["pending"].as_bool(), pending["preimage"].is_null()),
+            (Some("claimed"), Some(true), true)
+        );
+        let sealed = serde_json::to_value(LockView::new(&lock, None, false)).unwrap();
+        assert_eq!(sealed["preimage"].as_str(), Some(hex::encode(SECRET).as_str()));
+        assert_eq!(LockView::new(&lock, None, true).lock.hashlock, lock.hashlock);
     }
 
     /// Followers check every HTLC record: a lock is signed by its sender,
