@@ -195,6 +195,12 @@ response except the new routes and `aip5_height`.
     expiry bounds, amount, recipient, deadline and counter rules; mainnet's height.
   - `htlc::a_claim_is_refused_from_the_signed_deadline`: accepted 1 ms before *D*, refused at and
     after it, any time without a deadline.
+  - `htlc::a_heartbeat_block_is_due_only_while_a_lock_is_open` (producer policy, 0.12.1): due once
+    the latest block is 300 s old while a lock is open; never without an open lock or before a block.
+- **Public testnet, 28 December 2026 (ANET Core 0.12.1):** a lock sealed in block 431 (01:31:44 UTC)
+  with no other work; the producer sealed empty heartbeat blocks 432 (01:36:46) and 433 (01:41:48),
+  each with both block signatures (AIP-9); `--verify-peer` with 0.12.1 passed on all 434 blocks; the
+  lock was then claimed.
   - `htlc::locks_settle_once_by_their_preimage_before_expiry_or_by_refund_from_it` (followers, with
     AIP-4): a lock before *H*, without its fee, with an altered amount, or claimed in its own
     block is rejected; a lock from a sender with 999 sessions passes (White Paper v6.0); a wrong
