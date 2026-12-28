@@ -130,6 +130,14 @@ keeper passes unchanged to the BNB Chain claim.
   preimage showed at once.
 - A restart forgets operations not yet sealed: a claim or refund can be sent again by anyone, a lock
   must be signed again (a new nonce, so a new `id`).
+- **Late claims (policy, not consensus; ANET Core 0.12.3, owner directive of 28 December 2026).** A
+  producer that stops sealing but stays up (a database outage, a paused host) keeps the claims it
+  accepted and would seal them on resuming, possibly after the BNB Chain timelock *T* that *D*
+  protects: the buyer could then refund on BNB Chain and also receive the ANET. The producer never
+  seals a claim `htlc::LATE_CLAIM_SECONDS` (300 s) or more after its lock's *D*: it exits instead,
+  and the restart drops every unsealed operation, so the lock stays open and refunds from *E*.
+  Blocks seal within seconds of a claim, so a claim accepted before *D* is this late only when block
+  production stopped. Followers do not check this; making it a consensus rule needs its own AIP.
 
 ### 2.6 Routes
 
@@ -188,7 +196,7 @@ response except the new routes and `aip5_height`.
 | The producer accepts a claim after the deadline | Not rejected by followers (§2.5 is policy); bounded by *E* |
 | A wallet reveals the secret after *D* | The producer refuses the claim but has seen the secret: wallets must check *D* themselves and never send the secret after it |
 | It delays or leaves out a lock or refund | Not prevented, as for every operation; the coins stay in escrow, then refund from *E* |
-| **Timeouts across the two chains** | The seller is safe while every claim Layer 1 accepts comes well before *T*: with an honest producer claims stop at *D*, so *T* ≥ *D* + 24 h leaves a keeper a day to claim on BNB Chain. *E* binds even a dishonest producer but is no fixed time, so it cannot replace *D*; from 0.12.1 an honest producer seals a block at least every 5 minutes while a lock is open (§2.5), which bounds the time to *E*, but a stopped producer still stalls it. The buyer needs the lock sealed and *D* and *E* far enough ahead (at least 12 blocks) before revealing the secret. The website should always sign a deadline. A claim accepted but not sealed is the buyer's exposure: if its secret paid the BNB Chain side and a restart then dropped the claim past *D*, the seller would keep both, so from 0.12.2 the producer shows a claim's secret only once sealed and keepers act only on sealed claims; a dropped claim leaves both sides refundable. Remaining operator rule: a producer that stopped sealing for 6 hours or more is restarted (dropping unsealed operations), never resumed, so no claim seals long after it was accepted |
+| **Timeouts across the two chains** | The seller is safe while every claim Layer 1 accepts comes well before *T*: with an honest producer claims stop at *D*; A Network's website signs *D* = *T* − 12 h, leaving a keeper 12 hours to claim on BNB Chain. *E* binds even a dishonest producer but is no fixed time, so it cannot replace *D*; from 0.12.1 an honest producer seals a block at least every 5 minutes while a lock is open (§2.5), which bounds the time to *E*, but a stopped producer still stalls it. The buyer needs the lock sealed and *D* and *E* far enough ahead (at least 12 blocks) before revealing the secret. The website should always sign a deadline. A claim accepted but not sealed is the buyer's exposure: if its secret paid the BNB Chain side and a restart then dropped the claim past *D*, the seller would keep both, so from 0.12.2 the producer shows a claim's secret only once sealed and keepers act only on sealed claims; a dropped claim leaves both sides refundable. A producer that stopped sealing and resumes would seal such a claim late: from 0.12.3 it exits instead (§2.5, late claims), so no claim seals 5 minutes or more past *D*; the operator rule (restart after a long stall, never resume) remains as a second line. This is producer policy: a dishonest producer can still seal late, and only a consensus rule could stop it |
 | Spam | Every lock pays the 25,000 ANTS network fee; claims and refunds are free but each lock settles once, and the producer refuses invalid ones |
 
 ## 6. Test plan
@@ -202,6 +210,10 @@ response except the new routes and `aip5_height`.
     after it, any time without a deadline.
   - `htlc::a_heartbeat_block_is_due_only_while_a_lock_is_open` (producer policy, 0.12.1): due once
     the latest block is 300 s old while a lock is open; never without an open lock or before a block.
+  - `htlc::a_claim_is_too_late_to_seal_well_after_its_deadline` (producer policy, 0.12.3): too late
+    from 300 s after *D*, never without a deadline. End to end: rmp-site
+    `backend/scripts/p2p-timeout-drill.sh` pauses a producer that accepted a claim past *D* + 300 s;
+    resumed, it exits without sealing, and after the restart both sides refund.
 - **Public testnet, 28 December 2026 (ANET Core 0.12.1):** a lock sealed in block 431 (01:31:44 UTC)
   with no other work; the producer sealed empty heartbeat blocks 432 (01:36:46) and 433 (01:41:48),
   each with both block signatures (AIP-9); `--verify-peer` with 0.12.1 passed on all 434 blocks; the

@@ -50,6 +50,15 @@ pub async fn run_consensus(state: SharedState, epoch_seconds: u64) -> Result<()>
         let mut failed = false;
         {
             let mut state = state.write().await;
+            let late = state.late_htlc_claims(now);
+            if !late.is_empty() {
+                tracing::error!(
+                    ?late,
+                    "AIP-5: claims accepted before block production stopped are past their lock's deadline; \
+                     exiting without sealing them (the restart drops unsealed operations; the locks refund at expiry)"
+                );
+                std::process::exit(1);
+            }
             if state.has_pending_block_work() && !state.has_block_in_epoch(current_epoch_start) {
                 // A failed block must NEVER permanently kill block production
                 // (the previous behaviour propagated the error and froze the

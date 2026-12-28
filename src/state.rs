@@ -3444,6 +3444,22 @@ impl NodeState {
         self.htlc_settle(&lock, &lock.recipient, event, height, Some(preimage))
     }
 
+    /// AIP-5 producer policy (`htlc::claim_too_late`): the ids of the claims
+    /// accepted but not yet sealed that are too late to seal at `now`.
+    pub fn late_htlc_claims(&self, now: DateTime<Utc>) -> Vec<String> {
+        self.pending_events
+            .iter()
+            .filter(|event| event.event_type == htlc::CLAIM_EVENT)
+            .filter_map(|event| event.attributes.get("id"))
+            .filter(|id| {
+                self.htlcs
+                    .get(id)
+                    .is_some_and(|lock| htlc::claim_too_late(lock, now))
+            })
+            .cloned()
+            .collect()
+    }
+
     /// AIP-5: refund the open lock `id` to its sender once the block that
     /// seals the refund is at or above the expiry height. Anyone may refund.
     pub fn htlc_refund(&mut self, id: &str) -> Result<htlc::LockView> {

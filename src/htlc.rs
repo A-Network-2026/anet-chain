@@ -245,6 +245,20 @@ pub fn check_deadline(lock: &Lock, now: DateTime<Utc>) -> Result<()> {
     }
 }
 
+/// Producer policy from 0.12.3 (owner directive of 28 December 2026), not a consensus rule: a
+/// producer that stopped sealing while staying up (a database outage, a paused host) keeps the
+/// claims it accepted and would seal them on resuming, possibly after the BNB Chain timelock the
+/// deadline protects. It never seals a claim this long after its lock's deadline: it exits instead,
+/// and the restart drops every unsealed operation, so the lock refunds at its expiry height. Blocks
+/// seal within seconds of a claim, so a claim accepted before its deadline is never this late
+/// unless block production stopped.
+pub const LATE_CLAIM_SECONDS: i64 = 300;
+
+/// Whether a claim on `lock` still unsealed at `now` is too late to seal (`LATE_CLAIM_SECONDS`).
+pub fn claim_too_late(lock: &Lock, now: DateTime<Utc>) -> bool {
+    check_deadline(lock, now - chrono::Duration::seconds(LATE_CLAIM_SECONDS)).is_err()
+}
+
 /// Producer: whether the block can fund a lock of `amount` ANTS by a sender
 /// with `free` ANTS beyond its `queued` transfers, `locked` of its ANTS still
 /// vesting (AIP-2). Queued transfers spend unlocked coins first, and what
@@ -1008,6 +1022,19 @@ mod tests {
         let sealed = serde_json::to_value(LockView::new(&lock, None, false)).unwrap();
         assert_eq!(sealed["preimage"].as_str(), Some(hex::encode(SECRET).as_str()));
         assert_eq!(LockView::new(&lock, None, true).lock.hashlock, lock.hashlock);
+    }
+
+    /// Producer policy (0.12.3): a claim still unsealed `LATE_CLAIM_SECONDS`
+    /// after its lock's deadline is never sealed; without a deadline it is.
+    #[test]
+    fn a_claim_is_too_late_to_seal_well_after_its_deadline() {
+        let deadline = Utc.with_ymd_and_hms(2027, 1, 17, 12, 0, 0).unwrap();
+        let mut lock = lock_with(hashlock(&SECRET));
+        let at = |seconds| deadline + Duration::seconds(seconds);
+        assert!(!claim_too_late(&lock, at(86_400)), "no deadline");
+        lock.deadline = Some("2027-01-17T12:00:00Z".to_owned());
+        assert!(!claim_too_late(&lock, at(LATE_CLAIM_SECONDS - 1)));
+        assert!(claim_too_late(&lock, at(LATE_CLAIM_SECONDS)));
     }
 
     /// Followers check every HTLC record: a lock is signed by its sender,
