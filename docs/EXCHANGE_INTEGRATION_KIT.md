@@ -1,16 +1,15 @@
 # Native ANET Exchange Integration Kit
 
-Status: December 2026, node 0.6.6. This kit describes what an exchange can do with **native Layer 1
-ANET** today, from the code and from tests anyone can rerun. It is not a listing application, and
-nothing in it requires permission from the A Network founders.
+Status: 28 December 2026, ANET Core 0.12.x. This kit describes what an exchange can do with **native Layer 1 ANET**,
+from the code and from tests anyone can rerun. It is not a listing application, and nothing in it requires permission
+from the A Network founders.
 
-> **Current blocker.** Under the rules in force, a native ANET address can send or receive only if
-> its wallet has completed 1,000 mining sessions (historical bridge-funded wallets are exempt). An
-> exchange therefore cannot use ordinary deposit addresses, hot wallets or cold wallets, and its
-> customers can withdraw only to wallets with 1,000 sessions. The vesting lock also stays with the
-> miner's account instead of the coins. Draft [AIP-2](aips/aip-2.md) proposes one rule for everyone
-> that fixes both. Until an AIP like it is approved and activated, **native exchange integration is
-> blocked**; wrapped wANET on external chains is a separate asset (section 12).
+> **Rules in force (AIP-2, live since block 48,000).** Any wallet sends and receives **unlocked** ANET (L1), so
+> per-customer deposit addresses, hot and cold wallets work as on other account chains. Coins still vesting keep their
+> unlock times and move only to wallets with 1,000 sessions; the producer refuses any other debit of them, so a fresh
+> deposit address only ever receives unlocked ANET. `GET /accounts/<address>` reports `locked_ants`, `unlocked_ants`
+> and `unlocks`. From block 60,000, AIP-5 atomic-swap locks can also credit an address (section 14).
+> *(Until 27 Dec 2026 this box described the pre-AIP-2 blocker: receiving and sending needed 1,000 sessions.)*
 
 ## 1. Network facts
 
@@ -21,7 +20,8 @@ nothing in it requires permission from the A Network founders.
 | Block producer | `ANET42B8FE58FF57D3F095B5C26294DCD785C2B0`; every block from height 44,677 (chain position 44,684) carries its signature, checked by every node (amendment 5.3) |
 | Unit | 1 ANET = 100,000,000 ANTS (8 decimals). All amounts on the wire are integer ANTS (u64) |
 | Maximum supply | 21,000,000 ANET, enforced by every node |
-| Block interval | A block is sealed when there is work, in practice every 5–6.5 minutes on mainnet |
+| Block interval | A block is sealed when there is work, in practice every 4–6.5 minutes on mainnet; pauses of days have happened. From 0.12.1, while an AIP-5 lock is open, at least every 5 minutes |
+| Activation heights | AIP-2 vesting follows the coins: 48,000 (live). AIP-3 fee-recipient validators: 53,000. AIP-4 every balance change attributed: 58,000. AIP-5 hash time-locked transfers and AIP-7 circulating ANET: 60,000. AIP-8 bootstrap seats retired, native burns: 66,000. Run ANET Core 0.11.0 or later before 66,000; 0.12.x is current |
 | Network fee | Exactly 25,000 ANTS (0.00025 ANET) per transfer since height 44,650 (`GET /network/fee` → `active: true`) |
 | Public endpoints | `https://explorer.a-network.net` (producer); `https://anet-private-mainnet.onrender.com` (founder-operated); `https://anet-i5.tailaadc35.ts.net` (read-only follower on the owner's home PC). Run your own follower (section 3) |
 
@@ -101,15 +101,15 @@ the same format from a terminal (`tx sign`, `tx broadcast`; `docs/CLI_WALLET.md`
 
 ## 6. Deposits
 
-Because a fresh deposit address cannot receive today, the only workable pattern under the current
-rules is one exchange wallet that has 1,000 sessions, with customers identified by the transfer
-memo. When AIP-2 or an equivalent is active, per-customer addresses work as on other account chains.
-
-1. Read blocks from **your own follower** by position, from your last scanned position to the tip.
-2. A deposit is a `transfer` with `to` = your address. Credit it by `tx_hash` (signed transfers
-   always have one) exactly once; record the position and block hash.
-3. Unknown or missing memo: hold the amount in a suspense account for manual handling.
-4. If your follower is unreachable, credit nothing (fail closed).
+1. Give each customer a fresh deposit address (AIP-2). It receives unlocked ANET only: a transfer of coins still
+   vesting to a wallet without 1,000 sessions is refused by the producer before it reaches a block.
+2. Read blocks from **your own follower** by position, from your last scanned position to the tip.
+3. A deposit is a `transfer` with `to` = one of your addresses. Credit it by `tx_hash` (signed transfers always have
+   one) exactly once; record the position and block hash.
+4. **Credit transfers only.** From block 60,000 an address can also be credited by an AIP-5 claim or refund
+   (`HtlcClaimed`, `HtlcRefunded` events, section 14), which has no transfer. Never credit those automatically: hold
+   them in a suspense account and reconcile by hand; do not offer deposit addresses for P2P trades.
+5. If your follower is unreachable, credit nothing (fail closed).
 
 ## 7. Withdrawals
 
@@ -133,20 +133,16 @@ followers reports a `divergent` or `rejected` peer, stop crediting and investiga
 
 ## 9. Balances, vesting and eligibility (current rules)
 
-| Rule | Today |
+| Rule | Since block 48,000 (AIP-2) |
 |---|---|
-| Receive native ANET | Recipient wallet needs 1,000 sessions, or is a historical bridge-funded wallet |
-| Send native ANET | Sender needs 1,000 sessions, or is bridge-funded |
-| Vesting of mined ANET | 0% may leave Layer 1 at activation; 25% after 6 months, 50% after 9, 75% after 12, 100% after 15, counted from the wallet's first activation |
-| What vesting gates | Bridge burns, DEX wraps and ANET-to-token swaps from the miner's own wallet |
-| What vesting does not gate | P2P transfers, DEX liquidity, ANRC-20, `.ant`, Creator NFT payments |
-| Bridge export to other chains | Disabled network-wide until an official unlock announcement (an operator setting) |
-| Followers check | Balances, signatures, supply and issuance. They do **not** check session eligibility or vesting; those are enforced only by the producer |
+| Send and receive unlocked ANET (L1) | Any wallet |
+| Coins still vesting | Keep their unlock times wherever they go; move only to wallets with 1,000 sessions (and, from 60,000, into an AIP-5 lock to such a wallet) |
+| Vesting schedule | 0% at activation; 25% after 6 months, 50% after 9, 75% after 12, 100% after 15, from the wallet's first activation |
+| What an exchange sees | `GET /accounts/<address>`: `ants_balance`, `locked_ants`, `unlocked_ants`, `unlocks` (unlock time and ANTS), `sessions` |
+| Followers check | Balances, signatures, supply, issuance, the vesting of every debit (AIP-2) and, from 58,000, the attribution of every balance change (AIP-4). Session counts come from sealed records |
 
-The vesting lock is computed from the wallet's own mined total, so coins moved P2P to another
-eligible wallet are not locked there. An exchange **cannot tell from the chain whether a deposit is
-still vesting**. The exchange simulator (section 10) shows such a deposit being accepted. This is
-why the blocker above must be solved by a protocol rule, not by an exchange policy.
+A fresh deposit address never holds coins still vesting, so a deposit there is always spendable. The exchange
+simulator below dates from before AIP-2 was live on mainnet.
 
 ## 10. Exchange simulator
 
@@ -200,3 +196,20 @@ on 2026-12-08); despite its name it does not mean Genesis Unlock activation, whi
 - Alert on `divergent` or `rejected` peers, on `/health` reporting `degraded`, and on a stalled tip
   (no new block for 20 minutes).
 - Never accept a deposit address or memo you did not issue; there is no address checksum.
+
+## 14. AIP-5 atomic swaps (from block 60,000)
+
+AIP-5 adds hash time-locked transfers, used by the P2P market (ANET (L1) against USDT, USDC or wANET on BNB Chain).
+An exchange needs no part of it; it only has to recognise it.
+
+| Item | Fact |
+|---|---|
+| Records in blocks | `HtlcLocked` (the sender's coins move to the escrow), `HtlcClaimed` (escrow to the recipient, with the 32-byte preimage), `HtlcRefunded` (escrow back to the sender) |
+| Escrow account | `__htlc_escrow__`: keyless; only a claim with the preimage or a refund from the expiry height moves its coins |
+| Reads | `GET /htlc/:id` and `GET /htlc?wallet=&status=` on any follower (sealed data only) |
+| Writes | `POST /htlc/lock` (signed, network fee), `POST /htlc/claim`, `POST /htlc/refund` (unsigned, free), to the producer |
+| Pending claims | The producer shows an accepted claim at once with `"pending": true`; from ANET Core 0.12.2 its `preimage` is null until sealed. Act only on sealed claims |
+| Supply | Coins in escrow stay in circulation; `GET /supply` reconciles them |
+
+For deposits: credit transfers only and hold any `HtlcClaimed` or `HtlcRefunded` credit to your addresses for manual
+reconciliation (section 6). Never lock customer funds in an AIP-5 lock.
