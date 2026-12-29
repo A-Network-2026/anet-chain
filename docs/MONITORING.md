@@ -93,3 +93,7 @@ fly status -a anet-mainnet-follower                # machine state (Fly.io login
 
 Monthly cost: Fly.io dashboard → Billing (organization A-Network). The monitor fails if the machine is resized above
 the approved US$10 a month.
+
+## P2P keeper gas (29 Dec 2026)
+
+Every run also reads the BNB Smart Chain balance of the P2P keeper `0x6e4429608626ed21d84bf968e530e235a379a780`, which pays the gas of settlements and refunds, and prints how many settlements it covers at the current gas price (62,764 gas each). Below 0.002 BNB the run fails, which emails the owner and opens an issue. If the BNB Smart Chain RPC does not answer, the check only warns.

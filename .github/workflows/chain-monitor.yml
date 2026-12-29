@@ -125,6 +125,33 @@ jobs:
             exit 1
           fi
 
+      # The P2P keeper pays the BNB Smart Chain gas of settlements and refunds (rmp-site P2P_LAUNCH.md, P6).
+      - name: Check the P2P keeper's gas on BNB Smart Chain
+        if: ${{ !cancelled() }}
+        env:
+          KEEPER: '0x6e4429608626ed21d84bf968e530e235a379a780'
+          BSC_RPC: https://bsc-dataseed.bnbchain.org
+          # 0.002 BNB: about 640 settlements at 0.05 gwei (62,764 gas each, measured on the testnet).
+          MIN_KEEPER_WEI: '2000000000000000'
+          SETTLEMENT_GAS: '62764'
+        run: |
+          set -euo pipefail
+          rpc() { curl -fsS --retry 3 --retry-all-errors --retry-delay 5 --max-time 30 -H 'Content-Type: application/json' \
+            --data "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"$1\",\"params\":$2}" "$BSC_RPC" | jq -r '.result // empty'; }
+          bal_hex=$(rpc eth_getBalance "[\"$KEEPER\",\"latest\"]" || true)
+          price_hex=$(rpc eth_gasPrice '[]' || true)
+          if ! [[ "$bal_hex" =~ ^0x[0-9a-fA-F]+$ && "$price_hex" =~ ^0x[0-9a-fA-F]+$ ]]; then
+            echo "::warning::$BSC_RPC did not answer; the keeper's balance was not checked"
+            exit 0
+          fi
+          bal=$(( bal_hex )); price=$(( price_hex > 0 ? price_hex : 1 ))
+          covers=$(( bal / (SETTLEMENT_GAS * price) ))
+          echo "Keeper $KEEPER: $(awk -v w="$bal" 'BEGIN{printf "%.6f", w/1e18}') BNB, about $covers settlements at $(awk -v p="$price" 'BEGIN{printf "%.3f", p/1e9}') gwei"
+          if [ "$bal" -lt "$MIN_KEEPER_WEI" ]; then
+            echo "::error::The P2P keeper $KEEPER holds less than $(awk -v w="$MIN_KEEPER_WEI" 'BEGIN{printf "%.4f", w/1e18}') BNB: top it up (P6)."
+            exit 1
+          fi
+
       - name: Compare the tips of the public nodes
         if: ${{ !cancelled() }}
         run: |
