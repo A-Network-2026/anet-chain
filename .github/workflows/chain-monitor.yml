@@ -152,6 +152,51 @@ jobs:
             exit 1
           fi
 
+      # The P2P marketplace opens by itself at Layer 1 block 60,000 once its readiness switch
+      # (P2P_TRADING_LAUNCHED on rmp-site) is on. Fails if it reports open before that block, if it is still
+      # closed 10 blocks after it while ready, or if its API stops answering once trading should be open.
+      - name: Check the P2P marketplace
+        if: ${{ !cancelled() }}
+        env:
+          P2P_API: https://api.a-network.net/p2p/offers
+          P2P_ACTIVATION_HEIGHT: '60000'
+          OPEN_GRACE_BLOCKS: '10'
+        run: |
+          set -euo pipefail
+          get() { curl -fsS --retry 3 --retry-all-errors --retry-delay 10 --max-time 30 "$1"; }
+          if ! tip=$(get "$PRODUCER/sync/head" | jq -er '.tip_height'); then
+            echo "::warning::$PRODUCER did not answer; the P2P market was not checked"
+            exit 0
+          fi
+          if ! body=$(get "$P2P_API"); then
+            if [ "$tip" -ge "$P2P_ACTIVATION_HEIGHT" ]; then
+              echo "::error::$P2P_API did not answer at Layer 1 height $tip, after trading opens"
+              exit 1
+            fi
+            echo "::warning::$P2P_API did not answer"
+            exit 0
+          fi
+          read -r act ready open suspended < <(jq -r '.trading | "\(.activation_height) \(.ready) \(.open) \(.suspended)"' <<<"$body")
+          if ! [[ "$act" =~ ^[0-9]+$ ]]; then
+            echo "::warning::Unexpected answer from $P2P_API"
+            exit 0
+          fi
+          echo "Layer 1 height $tip; P2P market: ready=$ready, open=$open, suspended=$suspended, opens at block $act"
+          if [ "$suspended" = true ]; then
+            echo "::warning::New P2P trades are suspended (P2P_NEW_TRADES_SUSPENDED); claims and refunds continue"
+          fi
+          if [ "$open" = true ] && [ $(( tip + 1 )) -lt "$act" ]; then
+            echo "::error::The P2P market reports open at Layer 1 height $tip, before block $act"
+            exit 1
+          fi
+          if [ "$tip" -ge "$act" ] && [ "$ready" != true ]; then
+            echo "::warning::Block $act has passed but the readiness switch (P2P_TRADING_LAUNCHED) is off, so the market stays closed"
+          fi
+          if [ "$ready" = true ] && [ "$open" != true ] && [ "$tip" -ge $(( act + OPEN_GRACE_BLOCKS )) ]; then
+            echo "::error::Layer 1 is at height $tip, past block $act, and the P2P market is ready but still closed"
+            exit 1
+          fi
+
       - name: Compare the tips of the public nodes
         if: ${{ !cancelled() }}
         run: |

@@ -97,3 +97,7 @@ the approved US$10 a month.
 ## P2P keeper gas (29 Dec 2026)
 
 Every run also reads the BNB Smart Chain balance of the P2P keeper `0x6e4429608626ed21d84bf968e530e235a379a780`, which pays the gas of settlements and refunds, and prints how many settlements it covers at the current gas price (62,764 gas each). Below 0.002 BNB the run fails, which emails the owner and opens an issue. If the BNB Smart Chain RPC does not answer, the check only warns.
+
+## P2P marketplace (30 Dec 2026)
+
+Every run reads `https://api.a-network.net/p2p/offers` and the producer's height. The run fails, which emails the owner and opens an issue, if the market reports open before block 60,000, if it is still closed 10 blocks after block 60,000 while its readiness switch (`P2P_TRADING_LAUNCHED`) is on, or if the API stops answering after block 60,000. A suspension of new trades, or block 60,000 passing with the switch off, only warns. Divergence at the activation heights (AIP-4 at 58,000, AIP-5 and AIP-7 at 60,000) is caught by the tip comparison below.
