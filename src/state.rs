@@ -3891,11 +3891,7 @@ impl NodeState {
         if let Some(key) = crate::block::producer_signing_key() {
             block.sign_as_producer(&self.chain_id, key)?;
         }
-        if crate::pq::rule(&self.chain_id).is_some() {
-            if let Some(key) = crate::pq::signing_key() {
-                crate::pq::sign(&mut block, &self.chain_id, key)?;
-            }
-        }
+        crate::pq::sign_sealed(&mut block, &self.chain_id)?;
 
         db::store_block_and_update_tip(self.chain_db.as_ref(), &block).await?;
 

@@ -60,3 +60,15 @@ Hybrid post-quantum key exchange (X25519MLKEM768) in TLS 1.3 for clients that of
 - No independent security audit of ANET Core or of the post-quantum work has been completed, and no review of AIP-9 is scheduled yet.
 - Mainnet activation of Phase 1 (Q1 2027 target) depends on that independent review.
 - Hybrid TLS is the hosting providers' feature: it protects traffic in transit, not on-chain keys or signatures.
+
+## Update of 1 January 2027 (not yet in the manifest)
+
+Evidence since manifest 1.1.0, in the repository only (not committed, released or deployed; no status on the
+scale above changes, and mainnet is unchanged). Details: [PQC_TEST_REPORT.md](PQC_TEST_REPORT.md),
+[PQC_CHANGELOG.md](PQC_CHANGELOG.md).
+
+| Layer | Evidence |
+|---|---|
+| Block authentication | The activation boundary is tested on every validation path: the follower ledger, the producer's startup check, `--restore-from`, `--verify-peer`, live and catching-up followers (which agree), the chain archive and a follower restart. Malformed or half-set testnet settings now refuse every block instead of dropping the rule |
+| Consensus verification (followers) | All 54,454 archived mainnet blocks replay with the same ledger report and producer state digest as 0.12.3; the public testnet (2,080 blocks, 1,970 under the rule) passes `--verify-peer` |
+| Phase 1 performance benchmarking | Through ANET Core's own code on an Apple A18 Pro: SLH-DSA signing about 99 ms and verification about 0.1 ms per block; 10,502 bytes more per block as JSON |

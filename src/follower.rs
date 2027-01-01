@@ -260,6 +260,9 @@ impl Follower {
             }
             return Ok(());
         };
+        // A malformed post-quantum setting fails every block: stop here rather than drop
+        // the store as if it were corrupt.
+        crate::pq::rule(&chain_id)?;
         for position in 0..self.store.block_count() {
             let checked = self.store.block(position).and_then(|block| {
                 let block = block.ok_or_else(|| anyhow!("block missing"))?;
@@ -1478,8 +1481,17 @@ mod tests {
     }
 
     fn follower(path: &std::path::Path) -> Follower {
-        let mut follower = Follower {
-            store: FollowerStore::open(path).unwrap(),
+        let mut follower = unreplayed(FollowerStore::open(path).unwrap());
+        follower.replay_local().unwrap();
+        follower
+    }
+
+    /// A follower on `store` before its startup replay. Tests that fill a
+    /// store and replay it use one handle: sled may still hold the lock of a
+    /// handle just dropped.
+    fn unreplayed(store: FollowerStore) -> Follower {
+        Follower {
+            store,
             chain_id: None,
             expect_chain_id: None,
             ledger: None,
@@ -1493,9 +1505,7 @@ mod tests {
             producer: None,
             seen_signed: false,
             archive_block_count: None,
-        };
-        follower.replay_local().unwrap();
-        follower
+        }
     }
 
     #[tokio::test]
@@ -1695,12 +1705,16 @@ mod tests {
         let _ = std::fs::remove_dir_all(path);
     }
 
-    /// Serves `blocks` as a chain archive (`SHA256SUMS` and an unsorted
-    /// `history.tar.gz`) on a local port; returns the archive's URL.
-    async fn serve_archive(blocks: &[Block], listed_sha256: Option<String>) -> String {
+    /// Serves `blocks` of `chain_id` as a chain archive (`SHA256SUMS` and an
+    /// unsorted `history.tar.gz`) on a local port; returns the archive's URL.
+    async fn serve_archive(
+        chain_id: &str,
+        blocks: &[Block],
+        listed_sha256: Option<String>,
+    ) -> String {
         let tip = blocks.last().unwrap();
         let head = serde_json::to_vec(&SyncHead {
-            chain_id: CHAIN.to_owned(),
+            chain_id: chain_id.to_owned(),
             genesis_hash: blocks[0].hash.clone(),
             tip_height: Some(tip.block_height),
             tip_hash: tip.hash.clone(),
@@ -1744,7 +1758,7 @@ mod tests {
             let mut node = follower(&path);
             node.expect_chain_id = Some(CHAIN.to_owned());
             let shared: Shared = Arc::new(RwLock::new(node));
-            let url = serve_archive(&blocks, sha256).await;
+            let url = serve_archive(CHAIN, &blocks, sha256).await;
             let result = import_archive(&shared, &url, &path).await;
             assert!(!std::path::PathBuf::from(format!("{}.archive", path.display())).exists());
             let stored = shared.read().await.store.block_count();
@@ -1886,6 +1900,168 @@ mod tests {
         let mut other_chain = head(9, "x", g);
         other_chain.chain_id = "other".to_owned();
         assert_eq!(node.classify("p", &other_chain).state, "incompatible");
+        let _ = std::fs::remove_dir_all(&path);
+    }
+
+    /// A follower of `peer` on `chain_id`, pinned to the producer of
+    /// `pq::testing`, as `scripts/testnet/follow.sh` runs one.
+    fn following(path: &std::path::Path, chain_id: &str, peer: &str) -> Shared {
+        let mut node = follower(path);
+        node.expect_chain_id = Some(chain_id.to_owned());
+        node.peers = vec![peer.to_owned()];
+        node.producer = Some(crate::pq::testing::producer_address());
+        Arc::new(RwLock::new(node))
+    }
+
+    /// What a follower has verified: head, ledger report and stored blocks.
+    async fn verified(node: &Shared) -> (Value, Value, Value) {
+        let node = node.read().await;
+        let count = node.store.block_count();
+        (
+            serde_json::to_value(super::head_of(&node)).unwrap(),
+            serde_json::to_value(node.ledger.as_ref().map(LedgerVerifier::report)).unwrap(),
+            serde_json::to_value(node.store.blocks(0, count.saturating_sub(1)).unwrap()).unwrap(),
+        )
+    }
+
+    /// AIP-9 on a live follower, which verifies each block as it is sealed,
+    /// and on one catching up, which verifies the same history in one pass:
+    /// both accept the last block before the activation position without an
+    /// SLH-DSA signature and the hybrid blocks from it, end with the same
+    /// chain and ledger, and refuse the same bad next block.
+    #[tokio::test]
+    async fn live_and_catching_up_followers_agree_across_the_pq_activation() {
+        use crate::pq::testing::{self, LENGTH};
+
+        let chain = testing::chain();
+        let served = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let url = crate::sync::tests::serve_blocks(testing::CHAIN, served.clone()).await;
+        let client = crate::sync::http_client().unwrap();
+        let interval = std::time::Duration::from_secs(60);
+        let (live_path, late_path) = (temp_path("pq-live"), temp_path("pq-late"));
+
+        let live = following(&live_path, testing::CHAIN, &url);
+        for block in &chain {
+            served.lock().unwrap().push(block.clone());
+            assert_eq!(super::sync_pass(&live, &client, interval).await.unwrap(), 1);
+        }
+        let late = following(&late_path, testing::CHAIN, &url);
+        assert_eq!(
+            super::sync_pass(&late, &client, interval).await.unwrap(),
+            LENGTH as u64
+        );
+        let agreed = verified(&live).await;
+        assert_eq!(verified(&late).await, agreed);
+        assert_eq!(agreed.2, serde_json::to_value(&chain).unwrap());
+
+        let tip = &chain[LENGTH - 1];
+        let unsigned = testing::ecdsa_block(LENGTH as u64, &tip.hash);
+        let mut replayed = unsigned.clone();
+        replayed.producer_pq_signature = tip.producer_pq_signature.clone();
+        for (name, next) in [
+            ("no SLH-DSA signature", unsigned),
+            ("the previous block's SLH-DSA signature", replayed),
+        ] {
+            served.lock().unwrap().push(next);
+            for node in [&live, &late] {
+                let error = super::sync_pass(node, &client, interval).await.unwrap_err();
+                let error = format!("{error:#}");
+                assert!(
+                    error.contains(&format!("position {LENGTH} rejected")),
+                    "{name}: {error}"
+                );
+                assert_eq!(verified(node).await, agreed, "{name}");
+            }
+            served.lock().unwrap().pop();
+        }
+        drop((live, late));
+        let _ = std::fs::remove_dir_all(&live_path);
+        let _ = std::fs::remove_dir_all(&late_path);
+    }
+
+    /// AIP-9 at the activation position on every way blocks enter a
+    /// follower's store: from a peer, from the chain archive, and from its own
+    /// store when it restarts (a store filled by a node that did not enforce
+    /// the rule). A valid history is stored whole; a history whose first block
+    /// under the rule lacks either signature, or has an invalid one, is stored
+    /// up to the block before it.
+    #[tokio::test]
+    async fn every_follower_path_refuses_the_first_activated_block_without_both_signatures() {
+        use crate::pq::testing::{self, LENGTH, POSITION};
+
+        let client = crate::sync::http_client().unwrap();
+        let interval = std::time::Duration::from_secs(60);
+        let mut cases = vec![("valid", testing::chain(), LENGTH as u64)];
+        cases.extend(
+            testing::broken_at_activation()
+                .into_iter()
+                .map(|(name, blocks)| (name, blocks, POSITION)),
+        );
+        for (name, blocks, expected) in cases {
+            let served = Arc::new(std::sync::Mutex::new(blocks.clone()));
+            let url = crate::sync::tests::serve_blocks(testing::CHAIN, served).await;
+            let path = temp_path("pq-peer");
+            let node = following(&path, testing::CHAIN, &url);
+            let synced = super::sync_pass(&node, &client, interval).await;
+            assert_eq!(
+                synced.is_ok(),
+                expected == LENGTH as u64,
+                "{name}: {synced:?}"
+            );
+            assert_eq!(
+                node.read().await.store.block_count(),
+                expected,
+                "{name}, peer"
+            );
+            drop(node);
+            let _ = std::fs::remove_dir_all(&path);
+
+            let path = temp_path("pq-archive");
+            let mut node = follower(&path);
+            node.expect_chain_id = Some(testing::CHAIN.to_owned());
+            let shared: Shared = Arc::new(RwLock::new(node));
+            let url = serve_archive(testing::CHAIN, &blocks, None).await;
+            let imported = import_archive(&shared, &url, &path).await;
+            assert_eq!(
+                imported.is_ok(),
+                expected == LENGTH as u64,
+                "{name}: {imported:?}"
+            );
+            assert_eq!(
+                shared.read().await.store.block_count(),
+                expected,
+                "{name}, archive"
+            );
+            drop(shared);
+            let _ = std::fs::remove_dir_all(&path);
+
+            let path = temp_path("pq-restart");
+            let store = FollowerStore::open(&path).unwrap();
+            store.set_chain_id(testing::CHAIN).unwrap();
+            store.append(0, &blocks).unwrap();
+            let mut restarted = unreplayed(store);
+            restarted.replay_local().unwrap();
+            assert_eq!(restarted.store.block_count(), expected, "{name}, restart");
+            drop(restarted);
+            let _ = std::fs::remove_dir_all(&path);
+        }
+    }
+
+    /// A malformed post-quantum setting is not storage corruption: the
+    /// follower refuses to start and keeps its verified blocks.
+    #[test]
+    fn a_misconfigured_pq_rule_stops_the_follower_and_keeps_its_store() {
+        use crate::pq::testing::MISCONFIGURED_CHAIN;
+
+        let path = temp_path("pq-misconfigured");
+        let store = FollowerStore::open(&path).unwrap();
+        store.set_chain_id(MISCONFIGURED_CHAIN).unwrap();
+        store.append(0, &chain(3)).unwrap();
+        let mut node = unreplayed(store);
+        let error = format!("{:#}", node.replay_local().unwrap_err());
+        assert!(error.contains("ANET_TEST_PQ_BLOCK_KEY"), "{error}");
+        assert_eq!(node.store.block_count(), 3);
+        drop(node);
         let _ = std::fs::remove_dir_all(&path);
     }
 }

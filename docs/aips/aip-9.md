@@ -67,13 +67,21 @@ which followers, `--verify-peer` and `--restore-from` run on every block. Verifi
   `ANET_TEST_*` settings on mainnet, and the mainnet producer adds no post-quantum signature.
 - **Testnet:** the producer and anyone following with `scripts/testnet/follow.sh` read `P` and the
   public key from `testnet.env`. A follower on 0.11.x ignores the new field: it keeps following, but
-  does not enforce the rule.
+  does not enforce the rule. Both settings must be set together and well formed: otherwise a node
+  refuses every block and the producer every seal (a follower refuses to start and keeps its store),
+  instead of running without the rule.
 
 ## 7. Tests
 
 - `src/pq.rs`: a signed block verifies; another hash, height, chain id or key, one flipped bit and
   malformed encodings are refused; both signatures are required from `P` and nothing before it; the
   signature changes no block hash and survives JSON; mainnet has no rule; generated keys round-trip.
+- Every validation path at `P` (test chain with the rule compiled into test builds): the follower
+  ledger, the producer's startup check, `--restore-from`, `--verify-peer`, a follower syncing live and
+  one catching up (same chain and ledger), the chain archive and a follower restart accept the last
+  block before `P` without an SLH-DSA signature and refuse the block at `P` without either signature,
+  with one bit flipped or with another block's signature. Mainnet neither needs nor takes the rule;
+  `tests/pq_testnet_settings.rs` checks the settings as a node reads them from its environment.
 - Cross-implementation known answer: fixed seeds and a fixed randomizer give the same public key and
   the same signature in ANET Core (RustCrypto `slh-dsa` 0.2.0) and in an independent FIPS 205
   implementation (`fips205` 0.4.1), `research/pq-verify`.

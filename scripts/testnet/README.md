@@ -113,7 +113,8 @@ chain, and followers delete their store.
 
 From chain position `ANET_TEST_PQ_BLOCK_POSITION` (110) every testnet block carries the producer's ECDSA
 signature and an SLH-DSA-SHA2-128s signature by `ANET_TEST_PQ_BLOCK_KEY`, and every node with these
-settings refuses a block without both (`docs/aips/aip-9.md`). The SLH-DSA key was created on the
+settings refuses a block without both (`docs/aips/aip-9.md`). A node with only one of them, or a malformed
+one, refuses every block. The SLH-DSA key was created on the
 service's own disk in its shell, on 27 December 2026, and never left it:
 
 ```bash

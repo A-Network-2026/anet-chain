@@ -393,11 +393,87 @@ pub async fn run_verifier(
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::verify_block_against_prev;
     use crate::block::Block;
     use chrono::{Duration as ChronoDuration, TimeZone, Utc};
     use std::collections::HashMap;
+    use std::sync::{Arc, Mutex};
+
+    /// A peer that serves `blocks` of `chain_id` as they stand at each request (`/sync/head`,
+    /// `/blocks`), valid or not, on a local port. Returns its URL.
+    pub(crate) async fn serve_blocks(
+        chain_id: &'static str,
+        blocks: Arc<Mutex<Vec<Block>>>,
+    ) -> String {
+        use axum::{extract::Query, routing::get, Json, Router};
+
+        #[derive(serde::Deserialize)]
+        struct Range {
+            from: u64,
+            to: u64,
+        }
+        let heads = blocks.clone();
+        let app = Router::new()
+            .route(
+                "/sync/head",
+                get(move || {
+                    let blocks = heads.lock().unwrap();
+                    let head = crate::state::SyncHead {
+                        chain_id: chain_id.to_owned(),
+                        genesis_hash: blocks.first().map(|b| b.hash.clone()).unwrap_or_default(),
+                        tip_height: blocks.last().map(|b| b.block_height),
+                        tip_hash: blocks.last().map(|b| b.hash.clone()).unwrap_or_default(),
+                        block_count: blocks.len() as u64,
+                    };
+                    async move { Json(head) }
+                }),
+            )
+            .route(
+                "/blocks",
+                get(move |Query(range): Query<Range>| {
+                    let page: Vec<Block> = blocks
+                        .lock()
+                        .unwrap()
+                        .iter()
+                        .skip(range.from as usize)
+                        .take(range.to.saturating_sub(range.from) as usize + 1)
+                        .cloned()
+                        .collect();
+                    async move { Json(page) }
+                }),
+            );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        tokio::spawn(async move { axum::serve(listener, app).await });
+        url
+    }
+
+    /// `--verify-peer` at the AIP-9 activation position: the last block before it passes without
+    /// an SLH-DSA signature, and a history whose first block under the rule lacks either
+    /// signature, or has an invalid one, fails there.
+    #[tokio::test]
+    async fn verify_peer_needs_both_signatures_from_the_activation_position() {
+        use crate::pq::testing::{self, LENGTH, POSITION};
+
+        let served = Arc::new(Mutex::new(testing::chain()));
+        let url = serve_blocks(testing::CHAIN, served.clone()).await;
+        let report = super::verify_against_peer(&url, Some(testing::CHAIN))
+            .await
+            .unwrap();
+        assert_eq!(report.blocks_verified, LENGTH as u64);
+        for (broken, blocks) in testing::broken_at_activation() {
+            *served.lock().unwrap() = blocks;
+            let error = super::verify_against_peer(&url, Some(testing::CHAIN))
+                .await
+                .unwrap_err();
+            let error = format!("{error:#}");
+            assert!(
+                error.contains(&format!("position {POSITION}")),
+                "{broken}: {error}"
+            );
+        }
+    }
 
     /// Offline replay of a downloaded history through the follower checks and
     /// the producer's startup validation, to prove a consensus change keeps

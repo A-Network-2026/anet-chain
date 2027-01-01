@@ -12,7 +12,8 @@
 //! Mainnet has no activation position: its rules are compiled into the node and none is set yet.
 //! Devnets and the public testnet set one in `testnet.env` with `ANET_TEST_PQ_BLOCK_POSITION` and
 //! `ANET_TEST_PQ_BLOCK_KEY` (the SLH-DSA public key), the same way they set the other `ANET_TEST_*`
-//! activation heights.
+//! activation heights. Unlike those, a malformed value, or only one of the two, is an error: a typo
+//! must not switch block authentication off.
 
 use std::path::Path;
 
@@ -40,25 +41,60 @@ pub struct Rule {
     pub public_key: Vec<u8>,
 }
 
-/// The chain's post-quantum block rule. Mainnet has none; other chains read it from the
-/// environment (`ANET_TEST_PQ_BLOCK_POSITION`, `ANET_TEST_PQ_BLOCK_KEY`).
-pub fn rule(chain_id: &str) -> Option<Rule> {
-    if chain_id == MAINNET_CHAIN_ID {
-        return None;
+/// The chain's post-quantum block rule. Mainnet has none, whatever the environment holds; other
+/// chains read it from `ANET_TEST_PQ_BLOCK_POSITION` and `ANET_TEST_PQ_BLOCK_KEY`: neither set
+/// means no rule, and a malformed value or only one of them is an error.
+pub fn rule(chain_id: &str) -> Result<Option<Rule>> {
+    #[cfg(test)]
+    if chain_id == testing::CHAIN {
+        return Ok(Some(testing::rule()));
     }
-    rule_from(
-        std::env::var("ANET_TEST_PQ_BLOCK_POSITION").ok().as_deref(),
-        std::env::var("ANET_TEST_PQ_BLOCK_KEY").ok().as_deref(),
+    #[cfg(test)]
+    if chain_id == testing::MISCONFIGURED_CHAIN {
+        return rule_for(chain_id, Some("110"), None);
+    }
+    rule_for(
+        chain_id,
+        setting("ANET_TEST_PQ_BLOCK_POSITION").as_deref(),
+        setting("ANET_TEST_PQ_BLOCK_KEY").as_deref(),
     )
 }
 
-fn rule_from(position: Option<&str>, key: Option<&str>) -> Option<Rule> {
-    let from_position = position?.trim().parse().ok()?;
-    let public_key = hex::decode(key?.trim()).ok()?;
-    (public_key.len() == PUBLIC_KEY_BYTES).then_some(Rule {
+/// A non-blank environment value.
+fn setting(name: &str) -> Option<String> {
+    std::env::var(name)
+        .ok()
+        .filter(|value| !value.trim().is_empty())
+}
+
+fn rule_for(chain_id: &str, position: Option<&str>, key: Option<&str>) -> Result<Option<Rule>> {
+    if chain_id == MAINNET_CHAIN_ID {
+        return Ok(None);
+    }
+    let (position, key) = match (position, key) {
+        (None, None) => return Ok(None),
+        (Some(position), Some(key)) => (position, key),
+        _ => bail!(
+            "ANET_TEST_PQ_BLOCK_POSITION and ANET_TEST_PQ_BLOCK_KEY must be set together, or neither"
+        ),
+    };
+    let from_position = position
+        .trim()
+        .parse()
+        .map_err(|_| anyhow!("ANET_TEST_PQ_BLOCK_POSITION is not a chain position"))?;
+    let public_key = hex::decode(key.trim())
+        .ok()
+        .filter(|key| key.len() == PUBLIC_KEY_BYTES)
+        .ok_or_else(|| {
+            anyhow!(
+                "ANET_TEST_PQ_BLOCK_KEY is not an SLH-DSA-SHA2-128s public key ({} hex characters)",
+                2 * PUBLIC_KEY_BYTES
+            )
+        })?;
+    Ok(Some(Rule {
         from_position,
         public_key,
-    })
+    }))
 }
 
 /// What the SLH-DSA signature covers.
@@ -165,6 +201,25 @@ pub fn sign(block: &mut Block, chain_id: &str, key: &SigningKey<Sha2_128s>) -> R
     Ok(())
 }
 
+/// The producer's SLH-DSA signature on a block it seals: added on a chain with a rule once the
+/// key is configured (also before the activation position), never on a chain without one, such
+/// as mainnet.
+pub fn sign_sealed(block: &mut Block, chain_id: &str) -> Result<()> {
+    sign_if_ruled(block, chain_id, rule(chain_id)?.as_ref(), signing_key())
+}
+
+fn sign_if_ruled(
+    block: &mut Block,
+    chain_id: &str,
+    rule: Option<&Rule>,
+    key: Option<&SigningKey<Sha2_128s>>,
+) -> Result<()> {
+    match (rule, key) {
+        (Some(_), Some(key)) => sign(block, chain_id, key),
+        _ => Ok(()),
+    }
+}
+
 /// Verifies the block's SLH-DSA signature against `public_key`.
 pub fn verify(block: &Block, chain_id: &str, public_key: &[u8]) -> Result<()> {
     let encoded = block
@@ -196,14 +251,22 @@ pub fn verify(block: &Block, chain_id: &str, public_key: &[u8]) -> Result<()> {
 /// The rule for the block at chain `position`: from the activation position both producer
 /// signatures must be present and valid.
 pub fn check(chain_id: &str, position: u64, block: &Block) -> Result<()> {
-    match rule(chain_id) {
-        Some(rule) => {
-            let pinned = std::env::var("ANET_PRODUCER_ADDRESS").ok();
-            let pinned = pinned.as_deref().map(str::trim).filter(|a| !a.is_empty());
-            check_with(&rule, pinned, chain_id, position, block)
-        }
+    match rule(chain_id)? {
+        Some(rule) => check_with(
+            &rule,
+            pinned_producer().as_deref(),
+            chain_id,
+            position,
+            block,
+        ),
         None => Ok(()),
     }
+}
+
+/// `ANET_PRODUCER_ADDRESS`, normalized as the follower's pin is (`main.rs`), so the two checks
+/// never disagree on the address.
+fn pinned_producer() -> Option<String> {
+    setting("ANET_PRODUCER_ADDRESS").map(|address| address.trim().to_uppercase())
 }
 
 /// `pinned`: the chain's ECDSA producer address (`ANET_PRODUCER_ADDRESS` on the testnet).
@@ -240,13 +303,17 @@ fn check_with(
 
 /// The producer's check before sealing the block at `position`.
 pub fn ensure_can_sign(chain_id: &str, position: u64) -> Result<()> {
-    let Some(rule) = rule(chain_id) else {
-        return Ok(());
-    };
+    match rule(chain_id)? {
+        Some(rule) => ensure_key_for(&rule, signing_key(), position),
+        None => Ok(()),
+    }
+}
+
+fn ensure_key_for(rule: &Rule, key: Option<&SigningKey<Sha2_128s>>, position: u64) -> Result<()> {
     if position < rule.from_position {
         return Ok(());
     }
-    match signing_key() {
+    match key {
         Some(key) if key.verifying_key().to_bytes().as_slice() == rule.public_key.as_slice() => Ok(()),
         Some(key) => bail!(
             "the post-quantum block key ({}) is not ANET_TEST_PQ_BLOCK_KEY; refusing to seal the block at position {position}",
@@ -260,8 +327,8 @@ pub fn ensure_can_sign(chain_id: &str, position: u64) -> Result<()> {
 
 /// The `post_quantum` part of `GET /network/consensus`.
 pub fn consensus_json(chain_id: &str) -> serde_json::Value {
-    let block_authentication = rule(chain_id).map(|rule| {
-        serde_json::json!({
+    let block_authentication = match rule(chain_id) {
+        Ok(Some(rule)) => serde_json::json!({
             "scheme": BLOCK_SCHEME,
             "scheme_id": format!("0x{BLOCK_SCHEME_ID}"),
             "required_from_position": rule.from_position,
@@ -272,13 +339,164 @@ pub fn consensus_json(chain_id: &str) -> serde_json::Value {
             "policy": "both_ecdsa_and_slh_dsa_must_verify_no_fallback",
             "producer_signs": signing_key().is_some(),
             "spec": "docs/aips/aip-9.md",
-        })
-    });
+        }),
+        Ok(None) => serde_json::Value::Null,
+        Err(error) => serde_json::json!({ "error": format!("{error:#}") }),
+    };
     serde_json::json!({
         "block_authentication": block_authentication,
         "account_authorization": null,
         "plan": "docs/QUANTUM_PLAN.md",
     })
+}
+
+/// A chain whose post-quantum rule is compiled into test builds (`rule` returns it), sealed as a
+/// producer that holds the key from the activation position seals it: blocks before `POSITION`
+/// carry the ECDSA signature only, blocks from it both signatures.
+#[cfg(test)]
+pub(crate) mod testing {
+    use std::{collections::HashMap, sync::OnceLock};
+
+    use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine as _};
+    use chrono::{Duration, TimeZone, Utc};
+    use secp256k1::{PublicKey, Secp256k1, SecretKey};
+    use slh_dsa::{signature::Keypair, Sha2_128s, SigningKey};
+
+    use super::{sign_if_ruled, Rule, N};
+    use crate::{block::Block, state::SyncHead, transaction::derive_address_from_public_key};
+
+    pub const CHAIN: &str = "anet-pq-activation-test";
+    /// A chain whose settings name a position but no key.
+    pub const MISCONFIGURED_CHAIN: &str = "anet-pq-misconfigured-test";
+    /// The first chain position that needs both signatures.
+    pub const POSITION: u64 = 2;
+    /// Blocks in `chain()`: two before the activation position, two from it.
+    pub const LENGTH: usize = 4;
+
+    pub fn key() -> &'static SigningKey<Sha2_128s> {
+        static KEY: OnceLock<SigningKey<Sha2_128s>> = OnceLock::new();
+        KEY.get_or_init(|| SigningKey::slh_keygen_internal(&[1; N], &[2; N], &[3; N]))
+    }
+
+    pub fn rule() -> Rule {
+        Rule {
+            from_position: POSITION,
+            public_key: key().verifying_key().to_bytes().to_vec(),
+        }
+    }
+
+    fn producer() -> SecretKey {
+        SecretKey::from_slice(&[7; 32]).unwrap()
+    }
+
+    pub fn producer_address() -> String {
+        derive_address_from_public_key(&PublicKey::from_secret_key(
+            &Secp256k1::signing_only(),
+            &producer(),
+        ))
+    }
+
+    /// The block at `position` after the block hashed `previous`, with the ECDSA signature only.
+    pub fn ecdsa_block(position: u64, previous: &str) -> Block {
+        let start =
+            Utc.timestamp_opt(1_767_000_000, 0).unwrap() + Duration::seconds(10 * position as i64);
+        let mut block = Block::new(
+            position,
+            start,
+            start + Duration::seconds(2),
+            previous.to_owned(),
+            Vec::new(),
+            0,
+            Vec::new(),
+            None,
+            Vec::new(),
+            HashMap::new(),
+            HashMap::new(),
+            HashMap::new(),
+            Vec::new(),
+            Vec::new(),
+            String::new(),
+            String::new(),
+        )
+        .unwrap();
+        block.sign_as_producer(CHAIN, &producer()).unwrap();
+        block
+    }
+
+    /// The `LENGTH` blocks of the chain, built once: SLH-DSA signing takes seconds in a debug
+    /// build.
+    pub fn chain() -> Vec<Block> {
+        static BLOCKS: OnceLock<Vec<Block>> = OnceLock::new();
+        BLOCKS
+            .get_or_init(|| {
+                let mut blocks: Vec<Block> = Vec::with_capacity(LENGTH);
+                for position in 0..LENGTH as u64 {
+                    let previous = blocks
+                        .last()
+                        .map_or_else(|| "GENESIS".to_owned(), |block| block.hash.clone());
+                    let mut block = ecdsa_block(position, &previous);
+                    let pq_key = (position >= POSITION).then(key);
+                    sign_if_ruled(&mut block, CHAIN, Some(&rule()), pq_key).unwrap();
+                    blocks.push(block);
+                }
+                blocks
+            })
+            .clone()
+    }
+
+    /// The chain with its first block under the rule (`POSITION`) broken in each way every node
+    /// must refuse, by name.
+    pub fn broken_at_activation() -> Vec<(&'static str, Vec<Block>)> {
+        let chain = chain();
+        let at = POSITION as usize;
+        let broken = |edit: &dyn Fn(&mut Block)| {
+            let mut blocks = chain.clone();
+            edit(&mut blocks[at]);
+            blocks
+        };
+        vec![
+            (
+                "no SLH-DSA signature",
+                broken(&|block| block.producer_pq_signature = None),
+            ),
+            (
+                "an SLH-DSA signature with one bit flipped",
+                broken(&|block| *block = flipped(block)),
+            ),
+            (
+                "the next block's SLH-DSA signature",
+                broken(&|block| {
+                    block.producer_pq_signature = chain[at + 1].producer_pq_signature.clone()
+                }),
+            ),
+            (
+                "no ECDSA signature",
+                broken(&|block| block.producer_signature = None),
+            ),
+        ]
+    }
+
+    /// `block` with one bit of its SLH-DSA signature flipped.
+    fn flipped(block: &Block) -> Block {
+        let mut bytes = URL_SAFE_NO_PAD
+            .decode(block.producer_pq_signature.as_deref().unwrap())
+            .unwrap();
+        bytes[100] ^= 1;
+        let mut block = block.clone();
+        block.producer_pq_signature = Some(URL_SAFE_NO_PAD.encode(bytes));
+        block
+    }
+
+    /// The `head.json` of `blocks` of `CHAIN`.
+    pub fn head(blocks: &[Block]) -> SyncHead {
+        SyncHead {
+            chain_id: CHAIN.to_owned(),
+            genesis_hash: blocks[0].hash.clone(),
+            tip_height: blocks.last().map(|block| block.block_height),
+            tip_hash: blocks.last().unwrap().hash.clone(),
+            block_count: blocks.len() as u64,
+        }
+    }
 }
 
 #[cfg(test)]
@@ -428,18 +646,243 @@ mod tests {
     fn rules_parse_strictly_and_mainnet_has_none() {
         let (_, public) = keys();
         let hex_key = hex::encode(&public);
+        let testnet = |position, key| {
+            rule_for("anet-testnet-1", position, key).map_err(|error| error.to_string())
+        };
         assert_eq!(
-            rule_from(Some(" 42 "), Some(&hex_key)),
-            Some(Rule {
+            testnet(Some(" 42 "), Some(&hex_key)),
+            Ok(Some(Rule {
                 from_position: 42,
                 public_key: public
-            })
+            }))
         );
-        assert_eq!(rule_from(Some("x"), Some(&hex_key)), None);
-        assert_eq!(rule_from(Some("42"), Some("abcd")), None);
-        assert_eq!(rule_from(None, Some(&hex_key)), None);
-        assert_eq!(rule(MAINNET_CHAIN_ID), None);
+        assert_eq!(testnet(None, None), Ok(None));
+        // A typo or a missing half is an error, never a chain without the rule.
+        for (position, key) in [
+            (Some("x"), Some(hex_key.as_str())),
+            (Some("-1"), Some(hex_key.as_str())),
+            (Some("42"), Some("abcd")),
+            (Some("42"), Some(&hex_key[2..])),
+            (Some("42"), Some("zz")),
+            (None, Some(hex_key.as_str())),
+            (Some("42"), None),
+        ] {
+            assert!(testnet(position, key).is_err(), "{position:?} {key:?}");
+        }
+        assert_eq!(rule(MAINNET_CHAIN_ID).unwrap(), None);
         assert!(consensus_json(MAINNET_CHAIN_ID)["block_authentication"].is_null());
+    }
+
+    /// Until a release compiles a mainnet position in, mainnet neither needs nor takes the rule:
+    /// no setting switches it on, a block without an SLH-DSA signature passes at every position,
+    /// the producer needs no post-quantum key and adds no signature even when it holds one, and
+    /// blocks serialize and hash as before AIP-9.
+    #[test]
+    fn mainnet_neither_needs_nor_takes_the_rule() {
+        let (key, public) = keys();
+        let settings = rule_for(MAINNET_CHAIN_ID, Some("0"), Some(&hex::encode(&public))).unwrap();
+        assert_eq!(settings, None);
+        assert_eq!(rule_for(MAINNET_CHAIN_ID, Some("x"), None).unwrap(), None);
+        let mut block = block(60_000);
+        let sealed = serde_json::to_string(&block).unwrap();
+        for position in [0, 44_684, 60_000, u64::MAX] {
+            check(MAINNET_CHAIN_ID, position, &block).unwrap();
+            ensure_can_sign(MAINNET_CHAIN_ID, position).unwrap();
+        }
+        sign_if_ruled(&mut block, MAINNET_CHAIN_ID, settings.as_ref(), Some(&key)).unwrap();
+        sign_sealed(&mut block, MAINNET_CHAIN_ID).unwrap();
+        assert_eq!(block.producer_pq_signature, None);
+        assert_eq!(serde_json::to_string(&block).unwrap(), sealed);
+        assert!(!sealed.contains("producer_pq_signature"));
+        assert_eq!(block.compute_hash().unwrap(), block.hash);
+        assert!(consensus_json(MAINNET_CHAIN_ID)["block_authentication"].is_null());
+    }
+
+    /// Both signatures cover the same block data, the chain id, the height and the block hash
+    /// (which commits to every consensus field), each under its own domain tag; the SLH-DSA one
+    /// also names the hybrid scheme. Neither is part of the hash.
+    #[test]
+    fn the_slh_dsa_signature_covers_the_block_data_the_ecdsa_signature_covers() {
+        let block = testing::chain()[testing::POSITION as usize].clone();
+        let data = format!("{}|{}|{}", testing::CHAIN, block.block_height, block.hash);
+        assert_eq!(
+            signing_message(testing::CHAIN, &block),
+            format!("anet-block-v2|0302|{data}").into_bytes()
+        );
+        assert_eq!(
+            block.producer_signing_digest(testing::CHAIN),
+            hex::encode(Sha256::digest(format!("anet-block-v1|{data}")))
+        );
+        assert_eq!(block.compute_hash().unwrap(), block.hash);
+        let public = testing::rule().public_key;
+        verify(&block, testing::CHAIN, &public).unwrap();
+        let producer = Some(testing::producer_address());
+        assert_eq!(block.signed_by(testing::CHAIN).unwrap(), producer);
+
+        // A change to the block data changes its hash and voids both signatures together.
+        let mut changed = block.clone();
+        changed.block_event = Some("changed".to_owned());
+        changed.hash = changed.compute_hash().unwrap();
+        assert_ne!(changed.hash, block.hash);
+        assert_ne!(changed.signed_by(testing::CHAIN).ok().flatten(), producer);
+        assert!(verify(&changed, testing::CHAIN, &public).is_err());
+    }
+
+    #[test]
+    fn the_producer_needs_the_pinned_key_from_the_activation_position() {
+        let rule = testing::rule();
+        let stranger = SigningKey::<Sha2_128s>::slh_keygen_internal(&[9; N], &[8; N], &[7; N]);
+        let before = rule.from_position - 1;
+        ensure_key_for(&rule, None, before).unwrap();
+        ensure_key_for(&rule, Some(&stranger), before).unwrap();
+        ensure_key_for(&rule, Some(testing::key()), rule.from_position).unwrap();
+        assert!(ensure_key_for(&rule, None, rule.from_position).is_err());
+        assert!(ensure_key_for(&rule, Some(&stranger), rule.from_position + 1).is_err());
+        ensure_can_sign(testing::CHAIN, before).unwrap();
+        assert!(ensure_can_sign(testing::CHAIN, rule.from_position).is_err());
+        // The producer signs only on a chain with a rule (`chain()` covers signing with one).
+        let mut block = testing::ecdsa_block(0, "GENESIS");
+        sign_if_ruled(&mut block, testing::CHAIN, None, Some(testing::key())).unwrap();
+        sign_if_ruled(&mut block, testing::CHAIN, Some(&rule), None).unwrap();
+        assert_eq!(block.producer_pq_signature, None);
+    }
+
+    /// The rule at the activation position on the checks behind every path: the follower ledger
+    /// (live and catching-up followers, the archive, `--verify-peer`, `--restore-from` and the
+    /// producer's own ledger) and the producer's startup check of its stored chain (also run by
+    /// `--restore-from`). The last block before the position needs no SLH-DSA signature.
+    #[test]
+    fn the_activation_position_on_the_ledger_and_the_startup_check() {
+        use crate::{ledger::LedgerVerifier, state::validate_block_sequence};
+
+        let chain = testing::chain();
+        let at = testing::POSITION as usize;
+        assert!(chain[at - 1].producer_pq_signature.is_none());
+        assert!(chain[at..]
+            .iter()
+            .all(|block| block.producer_pq_signature.is_some()));
+        let mut ledger = LedgerVerifier::new(testing::CHAIN);
+        for (position, block) in chain.iter().enumerate() {
+            ledger.apply(position as u64, block).unwrap();
+        }
+        validate_block_sequence(&chain, testing::CHAIN).unwrap();
+
+        for (broken, blocks) in testing::broken_at_activation() {
+            let mut ledger = LedgerVerifier::new(testing::CHAIN);
+            for (position, block) in blocks[..at].iter().enumerate() {
+                ledger.apply(position as u64, block).unwrap();
+            }
+            let error = format!("{:#}", ledger.apply(at as u64, &blocks[at]).unwrap_err());
+            assert!(
+                error.contains(&format!("position {at}")),
+                "{broken}: {error}"
+            );
+            validate_block_sequence(&blocks[..at], testing::CHAIN).unwrap();
+            let error = format!(
+                "{:#}",
+                validate_block_sequence(&blocks, testing::CHAIN).unwrap_err()
+            );
+            assert!(
+                error.contains(&format!("position {at}")),
+                "{broken}: {error}"
+            );
+        }
+    }
+
+    /// A node with the rule replays a history from before the activation position to the same
+    /// hashes and ledger as a node on a chain without it.
+    #[test]
+    fn history_before_the_activation_position_replays_unchanged() {
+        use crate::{ledger::LedgerVerifier, state::validate_block_sequence};
+
+        let history = &testing::chain()[..testing::POSITION as usize];
+        let replay = |chain_id: &str| {
+            let mut ledger = LedgerVerifier::new(chain_id);
+            for (position, block) in history.iter().enumerate() {
+                assert_eq!(block.compute_hash().unwrap(), block.hash);
+                ledger.apply(position as u64, block).unwrap();
+            }
+            validate_block_sequence(history, chain_id).unwrap();
+            serde_json::to_value(ledger.report()).unwrap()
+        };
+        assert_eq!(replay(testing::CHAIN), replay("anet-pq-free-test"));
+    }
+
+    /// The producer's and a follower's cost of the rule through ANET Core's own code, and the
+    /// bytes it adds to a block:
+    /// `cargo test --release --locked --lib -- --ignored measure_block_authentication --nocapture`
+    #[test]
+    #[ignore]
+    fn measure_block_authentication() {
+        use std::time::{Duration, Instant};
+
+        fn median(mut runs: Vec<Duration>) -> Duration {
+            runs.sort();
+            runs[runs.len() / 2]
+        }
+        fn time(runs: usize, mut work: impl FnMut()) -> Vec<Duration> {
+            (0..runs)
+                .map(|_| {
+                    let start = Instant::now();
+                    work();
+                    start.elapsed()
+                })
+                .collect()
+        }
+
+        let started = Instant::now();
+        let key = SigningKey::<Sha2_128s>::slh_keygen_internal(&[1; N], &[2; N], &[3; N]);
+        let keygen = started.elapsed();
+        let public = key.verifying_key().to_bytes().to_vec();
+        let rule = Rule {
+            from_position: 0,
+            public_key: public.clone(),
+        };
+        let ecdsa = SecretKey::from_slice(&[7; 32]).unwrap();
+        let mut block = block(1);
+        block.sign_as_producer(CHAIN, &ecdsa).unwrap();
+        let unsigned = serde_json::to_vec(&block).unwrap().len();
+
+        let mut signed = block.clone();
+        let sign_runs = time(30, || sign(&mut signed, CHAIN, &key).unwrap());
+        let with_pq = serde_json::to_vec(&signed).unwrap().len();
+        let verify_runs = time(1_000, || verify(&signed, CHAIN, &public).unwrap());
+        let check_runs = time(1_000, || {
+            check_with(&rule, None, CHAIN, 1, &signed).unwrap();
+        });
+        let ecdsa_sign_runs = time(1_000, || {
+            block.sign_as_producer(CHAIN, &ecdsa).unwrap();
+        });
+        let ecdsa_check_runs = time(1_000, || {
+            block.signed_by(CHAIN).unwrap().unwrap();
+        });
+
+        println!("SLH-DSA-SHA2-128s key generation: {keygen:?}");
+        println!(
+            "SLH-DSA sign (pq::sign, {} runs): median {:?}, min {:?}, max {:?}",
+            sign_runs.len(),
+            median(sign_runs.clone()),
+            sign_runs.iter().min().unwrap(),
+            sign_runs.iter().max().unwrap()
+        );
+        println!(
+            "SLH-DSA verify from the block field (pq::verify, 1,000 runs): median {:?}",
+            median(verify_runs)
+        );
+        println!(
+            "Both signatures from the block (ECDSA recovery + SLH-DSA, 1,000 runs): median {:?}",
+            median(check_runs)
+        );
+        println!(
+            "ECDSA alone: sign median {:?}, recover signer median {:?}",
+            median(ecdsa_sign_runs),
+            median(ecdsa_check_runs)
+        );
+        println!(
+            "block JSON: {unsigned} bytes with ECDSA only, {with_pq} with both (+{} bytes)",
+            with_pq - unsigned
+        );
+        assert_eq!(with_pq - unsigned, 10_502);
     }
 
     #[test]

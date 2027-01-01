@@ -8,7 +8,15 @@ use std::path::Path;
 use anyhow::{anyhow, Context, Result};
 use sha2::{Digest, Sha256};
 
-use crate::{activation::GenesisConfig, authority, db, ledger::LedgerVerifier, state, sync};
+use crate::{
+    activation::GenesisConfig,
+    authority,
+    block::Block,
+    db,
+    ledger::LedgerVerifier,
+    state::{self, SyncHead},
+    sync,
+};
 
 pub async fn run(dir: &Path, genesis_path: &Path) -> Result<()> {
     let (head, blocks) = sync::read_history(dir)?;
@@ -51,21 +59,7 @@ pub async fn run(dir: &Path, genesis_path: &Path) -> Result<()> {
         ));
     }
 
-    // Every block, with the follower rules and the producer's startup checks.
-    let mut ledger = LedgerVerifier::new(&head.chain_id);
-    let mut previous_hash = "GENESIS".to_owned();
-    let mut previous_epoch_end = None;
-    for (position, block) in blocks.iter().enumerate() {
-        sync::verify_block_against_prev(block, &previous_hash, previous_epoch_end, &head.chain_id)
-            .and_then(|_| ledger.apply(position as u64, block))
-            .with_context(|| format!("block at position {position} failed verification"))?;
-        previous_hash = block.hash.clone();
-        previous_epoch_end = Some(block.epoch_end);
-    }
-    if genesis_block.hash != head.genesis_hash || previous_hash != head.tip_hash {
-        return Err(anyhow!("the blocks do not match head.json"));
-    }
-    state::validate_block_sequence(&blocks, &head.chain_id)?;
+    verify(&head, &blocks)?;
 
     let client = db::connect().await?;
     db::restore_chain(client.as_ref(), &head.chain_id, &blocks).await?;
@@ -88,4 +82,47 @@ pub async fn run(dir: &Path, genesis_path: &Path) -> Result<()> {
         head.tip_hash
     );
     Ok(())
+}
+
+/// Every block, with the follower rules and the producer's startup checks, and the history
+/// against its `head.json`.
+fn verify(head: &SyncHead, blocks: &[Block]) -> Result<()> {
+    let mut ledger = LedgerVerifier::new(&head.chain_id);
+    let mut previous_hash = "GENESIS".to_owned();
+    let mut previous_epoch_end = None;
+    for (position, block) in blocks.iter().enumerate() {
+        sync::verify_block_against_prev(block, &previous_hash, previous_epoch_end, &head.chain_id)
+            .and_then(|_| ledger.apply(position as u64, block))
+            .with_context(|| format!("block at position {position} failed verification"))?;
+        previous_hash = block.hash.clone();
+        previous_epoch_end = Some(block.epoch_end);
+    }
+    let genesis_hash = blocks.first().map(|block| block.hash.as_str());
+    if genesis_hash != Some(head.genesis_hash.as_str()) || previous_hash != head.tip_hash {
+        return Err(anyhow!("the blocks do not match head.json"));
+    }
+    state::validate_block_sequence(blocks, &head.chain_id)
+}
+
+#[cfg(test)]
+mod tests {
+    use crate::pq::testing;
+
+    /// `--restore-from` at the AIP-9 activation position: nothing is restored
+    /// from a history whose first block under the rule lacks either signature
+    /// or has an invalid one.
+    #[test]
+    fn restore_needs_both_signatures_from_the_activation_position() {
+        let chain = testing::chain();
+        super::verify(&testing::head(&chain), &chain).unwrap();
+        for (broken, blocks) in testing::broken_at_activation() {
+            let error = super::verify(&testing::head(&blocks), &blocks).unwrap_err();
+            let error = format!("{error:#}");
+            let expected = format!(
+                "block at position {} failed verification",
+                testing::POSITION
+            );
+            assert!(error.contains(&expected), "{broken}: {error}");
+        }
+    }
 }

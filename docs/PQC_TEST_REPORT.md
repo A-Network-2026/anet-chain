@@ -2,6 +2,9 @@
 
 Two levels of evidence:
 
+- **Node level, 1 January 2027** (below, first): the activation boundary on every validation path, real
+  history replays and node-level timings, on ANET Core 0.12.3 plus the uncommitted changes of
+  [PQC_CHANGELOG.md](PQC_CHANGELOG.md) (2027-01-01).
 - **Node level, 27 December 2026.** ANET Core 0.12.0 implements Phase 1, hybrid block authentication
   ([AIP-9](aips/aip-9.md), [`src/pq.rs`](../src/pq.rs)), active on the public testnet `anet-testnet-1` from
   position 110. Repository `A-Network-2026/anet-chain`, release tag `v0.12.0`.
@@ -10,6 +13,41 @@ Two levels of evidence:
 
 Nothing post-quantum is active on mainnet: 0.12.0 has no mainnet activation position and ignores the testnet
 settings there.
+
+## Node level, 1 January 2027: every validation path
+
+Same machine as below (Mac17,5, Apple A18 Pro), release build, load averages 17–20 from other work.
+
+```bash
+cargo test --release --locked                    # the activation-boundary tests listed below
+cargo test --release --locked --lib -- --ignored measure_block_authentication --nocapture
+ANET_VERIFY_DIR=<unpacked chain-archive> cargo test --release --locked --lib -- --ignored verify_downloaded_history
+```
+
+| Check | Result |
+|---|---|
+| Tests | 281 library tests passed (271 before, 10 new), 6 ignored (the replays and the timing run below), 2 binary tests, and 1 integration test (`tests/pq_testnet_settings.rs`, new); 0 failed; also in a debug build |
+| Activation boundary (test chain, rule from position 2) | On the follower ledger, the producer's startup check, `--restore-from`, `--verify-peer`, a follower syncing from a peer, the chain archive and a follower restart: the last block before the position passes without an SLH-DSA signature; the first block under the rule is refused without it, with one bit flipped, with the next block's signature, or without the ECDSA signature; a valid hybrid history is accepted whole |
+| Live and catching-up followers | A follower verifying each block as it is sealed and one verifying the history in one pass end with the same head, ledger report and stored blocks, and both refuse the same next block without (or with a replayed) SLH-DSA signature |
+| Tests fail without the rule | With `pq::check` removed from `authority::check`, the 5 path tests fail |
+| Same block data as ECDSA | ECDSA signs SHA-256 of `anet-block-v1\|chain_id\|height\|hash`, SLH-DSA `anet-block-v2\|0302\|chain_id\|height\|hash`: the same chain id, height and block hash (which commits to every consensus field); a changed block voids both; neither is in the hash |
+| Settings | A malformed or half-set `ANET_TEST_PQ_*` is refused on every block and seal (0.12.3 ran without the rule: `--verify-peer` with a truncated key passed the testnet); a lower-case `ANET_PRODUCER_ADDRESS` works as on the follower |
+| Mainnet | Neither needs nor takes the rule: settings ignored, no signature required at any position, the producer adds none even with a key, blocks serialize and hash as before AIP-9. All 54,454 archived mainnet blocks (tip height 54,446, archive SHA-256 `15f521a9…4b75`) replay to the same ledger report as 0.12.3; the producer restart replay gives the same state digest (5,395 accounts, `c898848e…24be5`) |
+| Public testnet | `--verify-peer` PASSED: 2,080 blocks (1,970 under the rule). Offline replay of 2,067 downloaded blocks: same report as 0.12.3; with the SLH-DSA signature of position 109 removed it passes, of position 110 it fails ("the block has no SLH-DSA signature") |
+
+Timings through ANET Core's own code (`measure_block_authentication`, three runs):
+
+| Operation | Median |
+|---|---:|
+| SLH-DSA-SHA2-128s signing (`pq::sign`, 30 runs) | 98.7–99.6 ms (min 94.4, max 127.9) |
+| SLH-DSA verification from the block field (`pq::verify`, 1,000 runs) | 101–108 µs |
+| Both signatures (ECDSA recovery + SLH-DSA) | 125–130 µs |
+| ECDSA alone: sign / recover the signer | 19–21 µs / 22–25 µs |
+| SLH-DSA key generation | 12–20 ms |
+
+Block size: the signature adds exactly 10,502 bytes to a block's JSON (10,475 base64url characters and the
+field name), on every one of the 1,979 signed testnet blocks; the median testnet block is 15,958 bytes with it
+and 3,241 without. At about 335 blocks a day that is about 3.5 MB a day.
 
 ## Node level: ANET Core 0.12.0 and the public testnet
 
@@ -93,16 +131,16 @@ The exit criteria of Phase 1 and Phase 2 in [PQC_MIGRATION_SPEC.md](PQC_MIGRATIO
 | NIST known-answer tests through the node's own encoder/decoder | In part: ANET Core's pinned known answers match the independent `fips205` crate; the upstream ACVP suites pass at library level |
 | Malformed public keys, truncated and oversized signatures at the node's parser | Done for block signatures (`src/pq.rs`; the length is checked before decoding) |
 | Cross-chain replay (mainnet ⇄ testnet chain-id binding of the post-quantum signature) | Done for block signatures: the chain id is in the signed message and in the FIPS 205 context, and a signature does not verify under another chain id |
-| Algorithm downgrade and hybrid-signature bypass (block without the SLH-DSA part after activation) | Done: unit tests and the live testnet (block 112 without, or with a modified, SLH-DSA signature is refused) |
+| Algorithm downgrade and hybrid-signature bypass (block without the SLH-DSA part after activation) | Done: unit tests and the live testnet (block 112 without, or with a modified, SLH-DSA signature is refused); from 1 January 2027 on every validation path at the activation position |
 | Nonce replay with post-quantum authorizations | Phase 2 (accounts): not yet performed |
 | Wallet migration (key-transition transaction) | Phase 2: not yet performed |
 | Supply and vesting invariants across migration | Phase 2: not yet performed |
-| Full historical mainnet replay with the new rules | Done for Phase 1: ANET Core 0.12.0 re-verified all 52,564 mainnet blocks (to height 52,556) on 27 December 2026; mainnet rules unchanged |
-| Multi-node devnet and public testnet compatibility | Done for Phase 1: the testnet producer and an independent 0.12.0 follower, across ECDSA-only blocks before position 110 and hybrid blocks after it |
+| Full historical mainnet replay with the new rules | Done for Phase 1: ANET Core 0.12.0 re-verified all 52,564 mainnet blocks (to height 52,556) on 27 December 2026; again on 1 January 2027, 54,454 blocks (to height 54,446) with the same ledger report and producer state digest as 0.12.3; mainnet rules unchanged |
+| Multi-node devnet and public testnet compatibility | Done for Phase 1: the testnet producer and an independent 0.12.0 follower, across ECDSA-only blocks before position 110 and hybrid blocks after it; a live and a catching-up follower agree across the position (tests, 1 January 2027) |
 | Fuzzing of the new encodings | Not yet performed |
 | Mobile CPU, memory and battery | Not yet performed (the phone node runs the same follower code; Apple A18 Pro numbers only) |
-| Block size and bandwidth with real blocks | Done on the testnet: 10,510 more bytes per block as JSON |
-| Denial-of-service resistance (verification cost per block) | In part: one SLH-DSA verification per block (94.9 µs median on an Apple A18 Pro, [PQC_BENCHMARKS.md](PQC_BENCHMARKS.md)); the input length is checked first |
+| Block size and bandwidth with real blocks | Done on the testnet: exactly 10,502 more bytes per block as JSON (all 1,979 signed blocks to position 2,066; the 10,510 measured on 27 December compared two different blocks) |
+| Denial-of-service resistance (verification cost per block) | In part: one SLH-DSA verification per block (94.9 µs median on an Apple A18 Pro, [PQC_BENCHMARKS.md](PQC_BENCHMARKS.md); 101–108 µs through ANET Core's own code, 1 January 2027); the input length is checked first |
 | Cross-platform deterministic verification (x86-64, ARM64, Windows) | Done: the pinned known answers pass in CI on Linux x86-64, macOS ARM64 and Windows x86-64 |
 | Independent review of AIP-9 and `src/pq.rs` | Not started |
 

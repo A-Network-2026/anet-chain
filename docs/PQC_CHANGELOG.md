@@ -5,6 +5,28 @@ https://a-network.net/post-quantum-roadmap/, generated from
 [`security/pqc-status.json`](https://a-network.net/security/pqc-status.json), whose SHA-256 is sealed on
 Layer 1 ([`security/pqc-seal.json`](https://a-network.net/security/pqc-seal.json)).
 
+## 2027-01-01: Phase 1 hardening and evidence on every validation path (not released)
+
+Owner approval of 1 January 2027: post-quantum consensus work stays on the testnet (directive of
+29 December 2026). The hybrid block rule requested as "AIP-10" is AIP-9 in this repository
+([aips/aip-9.md](aips/aip-9.md)); `docs/aips/aip-10.md` is a different draft (the AIP-5 claim deadline).
+Not committed, released or deployed.
+
+- Fixed: a testnet or devnet node with a malformed `ANET_TEST_PQ_BLOCK_POSITION` or
+  `ANET_TEST_PQ_BLOCK_KEY`, or only one of them, silently ran **without** the rule (a 0.12.3 `--verify-peer`
+  with a truncated key passes the testnet without checking any SLH-DSA signature). Such settings are now
+  an error: every block and every seal is refused, a follower refuses to start and keeps its store, and
+  `/network/consensus` reports the error.
+- Fixed: the check pinned `ANET_PRODUCER_ADDRESS` as typed, while the follower pins it in upper case; a
+  lower-case setting would have stopped a testnet follower at the activation position.
+- Tests on every path at the activation position: the follower ledger, the producer's startup check,
+  `--restore-from`, `--verify-peer`, a follower syncing live and one catching up (same chain and
+  ledger), the chain archive and a follower restart; mainnet neither needs nor takes the rule.
+- Mainnet unchanged: all 54,454 archived mainnet blocks (tip height 54,446) replay to the same ledger
+  report, and the producer restart replay to the same state digest, as with 0.12.3.
+- Measured in ANET Core: SLH-DSA signing about 99 ms, verification about 0.1 ms per block; 10,502 bytes
+  more per block as JSON ([PQC_TEST_REPORT.md](PQC_TEST_REPORT.md)).
+
 ## 2026-12-27: Phase 1 on the public testnet (ANET Core 0.12.0)
 
 - Implemented hybrid block authentication, [AIP-9](aips/aip-9.md) (`src/pq.rs`): from a chain's activation
