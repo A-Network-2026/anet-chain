@@ -1480,8 +1480,23 @@ mod tests {
         ))
     }
 
+    /// Opens `path`, waiting briefly while sled releases the lock of a handle
+    /// just dropped (macOS runners are slow to), so reopening tests never race.
+    fn open(path: &std::path::Path) -> FollowerStore {
+        for _ in 0..50 {
+            match FollowerStore::open(path) {
+                Ok(store) => return store,
+                Err(err) if format!("{err:#}").contains("could not acquire lock") => {
+                    std::thread::sleep(std::time::Duration::from_millis(40));
+                }
+                Err(err) => panic!("{err:#}"),
+            }
+        }
+        FollowerStore::open(path).unwrap()
+    }
+
     fn follower(path: &std::path::Path) -> Follower {
-        let mut follower = unreplayed(FollowerStore::open(path).unwrap());
+        let mut follower = unreplayed(open(path));
         follower.replay_local().unwrap();
         follower
     }
